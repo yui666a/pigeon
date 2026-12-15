@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use rusqlite::Connection;
 
-use crate::classifier::{factory, LlmClassifier};
+use crate::classifier::LlmClassifier;
 use crate::db::{assignments, mails, projects};
 use crate::error::AppError;
 use crate::models::classifier::{
@@ -282,10 +282,10 @@ pub async fn classify_one(
                 result: not_classifiable(0.0),
             });
         }
-        // クラウドプロバイダ設定時は allow_cloud_context 許可済み案件のみ
+        // クラウドの分類器には allow_cloud_context 許可済み案件のみ
         // cached_context を注入する（スペック§5不変条件2）。判定は呼び出し元に
         // 任せず、LLM へ送る入力を組むこの場所で強制する
-        let for_cloud = factory::is_cloud_provider_configured(&conn)?;
+        let for_cloud = classifier.is_cloud();
         let project_summaries =
             projects::build_project_summaries(&conn, &mail.account_id, for_cloud)?;
         let corrections =
@@ -864,13 +864,15 @@ mod tests {
     /// 受け取った user_prompt を記録するスタブ（送信境界のテスト用）。
     struct CapturingLlm {
         result: ClassifyResult,
+        cloud: bool,
         prompts: Mutex<Vec<String>>,
     }
 
     impl CapturingLlm {
-        fn returning(result: ClassifyResult) -> Self {
+        fn returning(result: ClassifyResult, cloud: bool) -> Self {
             Self {
                 result,
+                cloud,
                 prompts: Mutex::new(Vec::new()),
             }
         }
@@ -882,6 +884,10 @@ mod tests {
 
     #[async_trait]
     impl TextGenerator for CapturingLlm {
+        fn is_cloud(&self) -> bool {
+            self.cloud
+        }
+
         async fn generate_text(
             &self,
             _system_prompt: &str,
@@ -922,31 +928,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_classify_one_cloud_provider_excludes_unallowed_context_from_prompt() {
-        // クラウドプロバイダ設定では、allow_cloud_context=false の案件の
-        // cached_context をプロンプトに含めない（スペック§5不変条件2）
-        for provider in ["claude", "claude_vertex", "gemini_vertex"] {
-            let db = Mutex::new(setup_db());
-            let pending = PendingClassifications::new();
-            setup_context_boundary(&db, provider, false);
-            let llm = CapturingLlm::returning(unclassified_result());
+    async fn test_classify_one_cloud_classifier_excludes_unallowed_context_from_prompt() {
+        // クラウドの分類器には allow_cloud_context=false の案件の cached_context を
+        // 含めない（スペック§5不変条件2）
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        setup_context_boundary(&db, "claude", false);
+        let llm = CapturingLlm::returning(unclassified_result(), true);
 
-            classify_one(&db, &llm, &pending, "m1").await.unwrap();
+        classify_one(&db, &llm, &pending, "m1").await.unwrap();
 
-            assert!(
-                !llm.captured_prompt().contains(SECRET_CONTEXT),
-                "{provider}: 未許可の案件コンテキストがクラウド向けプロンプトに漏れている"
-            );
-        }
+        assert!(!llm.captured_prompt().contains(SECRET_CONTEXT));
     }
 
     #[tokio::test]
-    async fn test_classify_one_cloud_provider_includes_allowed_context() {
+    async fn test_classify_one_boundary_follows_classifier_not_saved_setting() {
+        // バッチ中に設定が cloud→ollama へ切り替わっても、実際に送る先の
+        // 分類器がクラウドなら未許可コンテキストを含めない
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        setup_context_boundary(&db, "ollama", false);
+        let llm = CapturingLlm::returning(unclassified_result(), true);
+
+        classify_one(&db, &llm, &pending, "m1").await.unwrap();
+
+        assert!(!llm.captured_prompt().contains(SECRET_CONTEXT));
+    }
+
+    #[tokio::test]
+    async fn test_classify_one_cloud_classifier_includes_allowed_context() {
         // allow_cloud_context=true の案件はクラウドでもコンテキストを注入する
         let db = Mutex::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "claude", true);
-        let llm = CapturingLlm::returning(unclassified_result());
+        let llm = CapturingLlm::returning(unclassified_result(), true);
 
         classify_one(&db, &llm, &pending, "m1").await.unwrap();
 
@@ -954,12 +969,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_classify_one_local_provider_includes_all_context() {
-        // ローカル（Ollama）は許可設定に関わらず全コンテキストを注入する（従来挙動）
+    async fn test_classify_one_local_classifier_includes_all_context() {
+        // ローカルの分類器は許可設定に関わらず全コンテキストを注入する
         let db = Mutex::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "ollama", false);
-        let llm = CapturingLlm::returning(unclassified_result());
+        let llm = CapturingLlm::returning(unclassified_result(), false);
 
         classify_one(&db, &llm, &pending, "m1").await.unwrap();
 

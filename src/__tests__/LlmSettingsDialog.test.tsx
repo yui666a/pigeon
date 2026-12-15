@@ -140,4 +140,23 @@ describe("LlmSettingsDialog", () => {
       expect.anything(),
     );
   });
+
+  it("Ollama のエンドポイントがローカルでなければクラウド送信の警告が出る", async () => {
+    render(<LlmSettingsDialog onClose={() => {}} />);
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_llm_settings"));
+    expect(screen.queryByText(/このマシンの外/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("エンドポイント"), {
+      target: { value: "http://192.168.1.10:11434" },
+    });
+    expect(screen.getByText(/このマシンの外/)).toBeInTheDocument();
+  });
+
+  it("Ollama のクラウドモデルを指定するとクラウド送信の警告が出る", async () => {
+    render(<LlmSettingsDialog onClose={() => {}} />);
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("get_llm_settings"));
+    fireEvent.change(screen.getByLabelText("モデル"), {
+      target: { value: "gpt-oss:120b-cloud" },
+    });
+    expect(screen.getByText(/このマシンの外/)).toBeInTheDocument();
+  });
 });
