@@ -33,7 +33,7 @@ pub async fn rescan_project(
 ) -> Result<RescanOutcome, AppError> {
     let cloud = generator.is_cloud();
     // --- 1. スナップショット取得（ロック内） ---
-    let (dir, project_name, prev_inventory_hash, rules) = {
+    let (dir, project_name, prev_inventory_hash, prev_digest_policy, rules) = {
         let conn = db.lock().map_err(AppError::lock_err)?;
         let dir = match directories::get_directory_by_project(&conn, project_id)? {
             Some(d) => d,
@@ -46,9 +46,15 @@ pub async fn rescan_project(
             }
         };
         let project = projects::get_project(&conn, project_id)?;
-        let prev = project_contexts::get_context(&conn, project_id)?.and_then(|c| c.inventory_hash);
+        let prev = project_contexts::get_context(&conn, project_id)?;
         let rules = cloud_rules::list_rules(&conn, &dir.id)?;
-        (dir, project.name, prev, rules)
+        (
+            dir,
+            project.name,
+            prev.as_ref().and_then(|c| c.inventory_hash.clone()),
+            prev.and_then(|c| c.digest_policy),
+            rules,
+        )
     };
 
     let root = Path::new(&dir.path);
@@ -85,12 +91,20 @@ pub async fn rescan_project(
         directories::touch_scanned(&conn, &dir.id)?;
     }
 
-    // --- 4. 構成不変なら自己修復のみ（md外部編集の取り込み） ---
-    if prev_inventory_hash.as_deref() == Some(scan.inventory_hash.as_str()) {
+    // --- 4. 自己修復（md外部編集の取り込み）。構成不変ならここで終わる ---
+    // 取り込みは作り直すかどうかに関係なく毎回行う。この後の早期 return（許可ファイル
+    // 0 件・生成失敗）で取り込まずに終わると、次のノート保存の書き出しで外部の編集が消える
+    {
         let conn = db.lock().map_err(AppError::lock_err)?;
         // 正本は project_notes。外部エディタでの md 編集を DB へ取り込んでからキャッシュを再生成する
         crate::project_notes_sync::import_note_from_disk(&conn, project_id)?;
         crate::project_notes_sync::refresh_cached_context(&conn, project_id)?;
+    }
+    // クラウドでは、ローカルで作った・ポリシー不明のダイジェストを構成が同じでも作り直す
+    // （注入側はそれをクラウドへ送らないので、作り直さないとコンテキストが使われない）。
+    // クラウドで作ったものは許可ファイルの部分集合なので、ローカルではそのまま使う
+    let policy_ok = !cloud || project_contexts::digest_is_cloud_safe(prev_digest_policy.as_deref());
+    if policy_ok && prev_inventory_hash.as_deref() == Some(scan.inventory_hash.as_str()) {
         return Ok(RescanOutcome {
             status: "ok".to_string(),
             regenerated: false,
@@ -167,6 +181,12 @@ pub async fn rescan_project(
 
         // ディレクトリ再スキャンによる差し替えも「AIがダイジェストを再生成した」ことと
         // 同義なので、手編集と同じ履歴退避付きの差し替えを使う（generate_project_note_ai と同じ方針）
+        // 差し替えの後で記録に失敗しても、新しい中身に古いポリシーが残らないよう先に stale にする
+        project_contexts::set_digest_policy(
+            &conn,
+            project_id,
+            Some(project_contexts::DIGEST_STALE),
+        )?;
         project_notes::replace_ai_md_with_history(&mut conn, project_id, &auto_body)?;
 
         let note = project_notes::get_note(&conn, project_id)?;
@@ -186,7 +206,20 @@ pub async fn rescan_project(
             eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
         }
 
-        project_contexts::upsert_generated(&conn, project_id, &cached, &scan.inventory_hash)?;
+        // 生成中（ロック外）に許可ルールが変わっていたら、手順 1 のルールで作ったものを
+        // クラウド向けと記録しない
+        let rules_now = cloud_rules::list_rules(&conn, &dir.id)?;
+        let policy = if !cloud {
+            project_contexts::DIGEST_LOCAL
+        } else if rule_keys(&rules_now) == rule_keys(&rules) {
+            project_contexts::DIGEST_CLOUD
+        } else {
+            project_contexts::DIGEST_STALE
+        };
+        let tx = conn.unchecked_transaction()?;
+        project_contexts::upsert_generated(&tx, project_id, &cached, &scan.inventory_hash)?;
+        project_contexts::set_digest_policy(&tx, project_id, Some(policy))?;
+        tx.commit()?;
     }
 
     Ok(RescanOutcome {
@@ -194,6 +227,16 @@ pub async fn rescan_project(
         regenerated: true,
         file_count: scan.files.len(),
     })
+}
+
+/// 許可ルールの内容の比較用キー（ID・作成日時は見ない）。
+fn rule_keys(rules: &[crate::models::directory::CloudRule]) -> Vec<(&str, &str, bool)> {
+    let mut keys: Vec<_> = rules
+        .iter()
+        .map(|r| (r.scope.as_str(), r.relative_path.as_str(), r.allow))
+        .collect();
+    keys.sort();
+    keys
 }
 
 #[cfg(test)]
@@ -212,6 +255,16 @@ mod tests {
             false
         }
 
+        async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
+            Ok("- 会場: 〇〇ホール".to_string())
+        }
+    }
+
+    /// クラウドの生成器（is_cloud は既定の true）。
+    struct CloudMockGenerator;
+
+    #[async_trait]
+    impl TextGenerator for CloudMockGenerator {
         async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
             Ok("- 会場: 〇〇ホール".to_string())
         }
@@ -540,6 +593,84 @@ mod tests {
             !saw_secret.load(Ordering::SeqCst),
             "cloud=true では未許可ファイルは名前も内容もLLMに渡さない（スペック§5不変条件1）"
         );
+    }
+
+    fn digest_policy(db: &Mutex<rusqlite::Connection>) -> Option<String> {
+        let conn = db.lock().unwrap();
+        crate::db::project_contexts::get_context(&conn, "p1")
+            .unwrap()
+            .and_then(|c| c.digest_policy)
+    }
+
+    #[tokio::test]
+    async fn test_cloud_rescan_imports_external_edit_even_when_digest_cannot_be_regenerated() {
+        // 許可ファイルが無く作り直せない（stale のまま）案件でも、外部編集の取り込みは行う。
+        // 取り込まないと、次のノート保存の書き出しで外部の編集が消える
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "秘密").unwrap();
+        let db = setup(dir.path().to_str().unwrap());
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+        {
+            let conn = db.lock().unwrap();
+            crate::db::project_contexts::set_digest_policy(
+                &conn,
+                "p1",
+                Some(crate::db::project_contexts::DIGEST_STALE),
+            )
+            .unwrap();
+        }
+        let path = dir.path().join("PIGEON-CONTEXT.md");
+        let edited = std::fs::read_to_string(&path).unwrap().replacen(
+            "# 春公演",
+            "# 春公演\n外部で書いたメモ",
+            1,
+        );
+        std::fs::write(&path, edited).unwrap();
+
+        rescan_project(&db, &CloudMockGenerator, "p1")
+            .await
+            .unwrap();
+
+        let conn = db.lock().unwrap();
+        let note = crate::db::project_notes::get_note(&conn, "p1")
+            .unwrap()
+            .unwrap();
+        assert!(note.user_md.contains("外部で書いたメモ"));
+    }
+
+    #[tokio::test]
+    async fn test_rescan_records_digest_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "公開資料").unwrap();
+        let db = setup(dir.path().to_str().unwrap());
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+        assert_eq!(digest_policy(&db).as_deref(), Some("local"));
+    }
+
+    #[tokio::test]
+    async fn test_cloud_rescan_regenerates_local_digest_even_if_inventory_unchanged() {
+        // ローカルで作ったダイジェストは、構成が同じでもクラウドでは作り直す
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "公開資料").unwrap();
+        let db = setup(dir.path().to_str().unwrap());
+        {
+            let conn = db.lock().unwrap();
+            let d = crate::db::directories::get_directory_by_project(&conn, "p1")
+                .unwrap()
+                .unwrap();
+            crate::db::cloud_rules::set_rule(&conn, &d.id, "file", "public.txt", true).unwrap();
+        }
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+
+        let outcome = rescan_project(&db, &CloudMockGenerator, "p1")
+            .await
+            .unwrap();
+
+        assert!(outcome.regenerated);
+        assert_eq!(digest_policy(&db).as_deref(), Some("cloud"));
+        // クラウドで作ったものはローカルでも使えるので、ローカルに戻しても作り直さない
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+        assert!(!outcome.regenerated);
     }
 
     #[tokio::test]

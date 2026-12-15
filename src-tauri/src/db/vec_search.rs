@@ -136,7 +136,8 @@ fn chunk_snippet(content: &str) -> String {
     if body.chars().count() > SNIPPET_MAX_CHARS {
         s.push_str("...");
     }
-    s
+    // フロントは HTML として描画するため、原文由来の文字はエスケープする
+    crate::search_snippet::escape_html(&s)
 }
 
 #[cfg(test)]
@@ -219,6 +220,15 @@ mod tests {
         let results = search_mails_semantic(&conn, "acc1", &axis_vec(0), None, 10).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].mail.account_id, "acc1");
+    }
+
+    #[test]
+    fn test_chunk_snippet_escapes_html() {
+        let s = chunk_snippet("件名: x\n<b style=\"position:fixed\">Taro <taro@x></b>");
+        assert_eq!(
+            s,
+            "&lt;b style=&quot;position:fixed&quot;&gt;Taro &lt;taro@x&gt;&lt;/b&gt;"
+        );
     }
 
     #[test]

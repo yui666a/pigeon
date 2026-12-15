@@ -14,6 +14,8 @@ import DOMPurify from "dompurify";
  * - img要素: src は data:image/ と cid: のみ許可し、外部 http(s) 画像は除去
  *   （トラッキングピクセル・IPリーク対策。CSP img-src が第一防御だが
  *   単独依存にしない）。srcset は外部URLの迂回経路になるため常に除去
+ * - picture/source/video/audio/track/map/area と background/poster 属性:
+ *   img 以外の外部リソース読み込み・外部リンク経路の排除
  *
  * グローバルの DOMPurify にフックを足すと他のサニタイズ呼び出し
  * （SearchResults 等）に影響するため、専用インスタンスを使う。
@@ -49,8 +51,16 @@ const MAIL_SANITIZE_CONFIG: import("dompurify").Config = {
     "iframe",
     "object",
     "embed",
+    // 外部 URL を読み込む経路（img 以外）。CSP 単独依存にしない
+    "picture",
+    "source",
+    "video",
+    "audio",
+    "track",
+    "map",
+    "area",
   ],
-  FORBID_ATTR: ["style"],
+  FORBID_ATTR: ["style", "background", "poster", "srcset"],
 };
 
 export function sanitizeMailHtml(html: string): string {
