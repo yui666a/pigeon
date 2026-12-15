@@ -143,6 +143,20 @@ describe("SearchResults", () => {
     expect(container.querySelector("b")?.textContent).toBe("safe");
   });
 
+  it("<b> の style 属性は除去し、エスケープ済みの <x@y> は文字として表示する", () => {
+    const result: SearchResult = {
+      mail: makeMail({ subject: "attr test" }),
+      project_id: null,
+      project_name: null,
+      snippet: '<b style="position:fixed;inset:0">overlay</b> Taro &lt;taro@x&gt;',
+    };
+    mockSearchStore.query = "overlay";
+    mockSearchStore.results = [result];
+    const { container } = render(<SearchResults />);
+    expect(container.querySelector("b")?.hasAttribute("style")).toBe(false);
+    expect(container.textContent).toContain("Taro <taro@x>");
+  });
+
   it("clears selectedThread and sets selectedMail when selectedIndex is set", () => {
     // クリックは setSelectedIndex を呼び、右ペインへの反映は selectedIndex の
     // 変化を監視する effect が担う（j/k ナビと同じ経路に統一するため）

@@ -132,7 +132,7 @@ fn snippet_for_mail(mail: &crate::models::mail::Mail, norm_query: &str) -> Strin
                 .as_deref()
                 .and_then(|body| crate::search_snippet::make_snippet(body, norm_query))
         })
-        .unwrap_or_else(|| mail.subject.clone())
+        .unwrap_or_else(|| crate::search_snippet::escape_html(&mail.subject))
 }
 
 /// LIKE fallback for queries with < 3 characters (e.g. 2-char Japanese words).
@@ -648,5 +648,14 @@ mod tests {
         let scoped = search_mails(&conn, "acc1", "予算", Some("root"), 50).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].mail.id, "m1");
+    }
+
+    #[test]
+    fn test_snippet_subject_fallback_is_html_escaped() {
+        let mut mail =
+            crate::test_helpers::make_mail("m1", "<m1@ex>", "Taro <taro@x>", "2026-04-13T10:00:00");
+        mail.body_text = Some("本文".into());
+        // 件名にも本文にもマッチしない（from/to だけに一致した場合）
+        assert_eq!(snippet_for_mail(&mail, "zzz"), "Taro &lt;taro@x&gt;");
     }
 }
