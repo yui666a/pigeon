@@ -25,6 +25,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import { useClassifyStore } from "../../stores/classifyStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useMailStore } from "../../stores/mailStore";
+import { useUiStore } from "../../stores/uiStore";
 
 const resetStore = () =>
   useClassifyStore.setState({
@@ -173,6 +174,26 @@ describe("classifyStore batch flow", () => {
     const before = batchCalls().length;
     await useClassifyStore.getState().rejectClassification("m1");
     expect(batchCalls()).toHaveLength(before);
+  });
+
+  it("classify_batch の応答待ちにキャンセルしたら、遅れて届いた paused の提案を出さない", async () => {
+    let resolveBatch: (v: unknown) => void = () => {};
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "classify_batch")
+        return new Promise((resolve) => {
+          resolveBatch = resolve;
+        });
+      return Promise.resolve();
+    });
+
+    const running = useClassifyStore.getState().classifyAll("acc1");
+    await useClassifyStore.getState().cancelClassification();
+    resolveBatch(paused("m1", 1, 3));
+    await running;
+
+    expect(useClassifyStore.getState().pendingProposal).toBeNull();
+    expect(useClassifyStore.getState().classifying).toBe(false);
+    expect(useClassifyStore.getState().progress).toBeNull();
   });
 
   it("already_running は何もしない（進行中のバッチに任せる）", async () => {
@@ -364,6 +385,7 @@ describe("approveClassification", () => {
       selectedMail: thread.mails[0],
     });
     useProjectStore.setState({ selectedProjectId: "p1" });
+    useUiStore.setState({ viewMode: "project" });
 
     await useClassifyStore.getState().approveClassification("m1", "p2");
 

@@ -36,12 +36,10 @@ impl UseCase for SyncAccountUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         // 同一アカウントの同期が進行中なら開始しない（画面遷移等での多重起動対策）。
         // エラーではなく 0 件を返す: 呼び出し側にとって「新規取り込みなし」と等価
-        if !ctx.sync_locks().try_begin(&input.account_id) {
+        let Some(_running) = ctx.sync_locks().try_begin(&input.account_id) else {
             return Ok(0);
-        }
-        let result = run_locked(&input.account_id, ctx).await;
-        ctx.sync_locks().finish(&input.account_id);
-        result
+        };
+        run_locked(&input.account_id, ctx).await
     }
 }
 
@@ -104,7 +102,7 @@ mod tests {
     async fn test_sync_returns_zero_when_lock_is_held() {
         let (db, pending, batches, sync_locks) = build_states();
         // 別の同期が進行中の状況を作る
-        assert!(sync_locks.try_begin("acct-1"));
+        let _running = sync_locks.try_begin("acct-1").expect("begin");
 
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
         let out = SyncAccountUseCase
@@ -134,7 +132,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_lock_is_released_after_run() {
-        // ロック取得に成功した実行は、失敗しても finish でロックを解放する
+        // ロック取得に成功した実行は、失敗してもロックを解放する
         // （アカウント未登録で run_locked は Err になる経路）
         let (db, pending, batches, sync_locks) = build_states();
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
@@ -147,7 +145,7 @@ mod tests {
             )
             .await;
         assert!(
-            sync_locks.try_begin("missing"),
+            sync_locks.try_begin("missing").is_some(),
             "run 後にロックが解放されていること"
         );
     }

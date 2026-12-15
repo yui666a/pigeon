@@ -337,6 +337,13 @@ pub async fn send(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_parse_mailbox_accepts_quoted_display_name_with_comma() {
+        let mb = parse_mailbox(r#""Doe, John" <j@example.com>"#).unwrap();
+        assert_eq!(mb.email.to_string(), "j@example.com");
+        assert_eq!(mb.name.as_deref(), Some("Doe, John"));
+    }
+
     fn base_mail() -> OutgoingMail {
         OutgoingMail {
             from_name: "Hiroshi".into(),

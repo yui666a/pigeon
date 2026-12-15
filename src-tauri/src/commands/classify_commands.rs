@@ -19,6 +19,9 @@ use crate::usecase::{dispatch, Registry};
 /// ユースケースの本体（サマリ構築 → LLM実行 → 確信度ゲート → 振り分け）は
 /// `classifier::service::classify_one` にあり、ここでは分類器の構築と
 /// サービス呼び出しのみを行う。
+///
+/// 対象は一括分類と同じく「INBOX にあり未割り当て」のメールだけ。割り当て済み・
+/// INBOX 外のメールは LLM を呼ばず、反映しない旨の未分類を返す。
 #[tauri::command]
 pub async fn classify_mail(
     db: State<'_, DbState>,
@@ -109,30 +112,47 @@ pub fn approve_new_project(
     description: Option<String>,
     parent_project_id: Option<String>,
 ) -> Result<Project, AppError> {
-    let project = db.with_conn_mut(|conn| {
-        // Load mail to get account_id
-        let mail = mails::get_mail_by_id(conn, &mail_id)?;
-
-        let tx = conn.transaction()?;
-
-        let project = projects::insert_project_with_id(
-            &tx,
-            &uuid::Uuid::new_v4().to_string(),
-            &mail.account_id,
+    db.with_conn_mut(|conn| {
+        approve_new_project_inner(
+            conn,
+            &pending,
+            &mail_id,
             &project_name,
             description.as_deref(),
-            None,
             parent_project_id.as_deref(),
-        )?;
+        )
+    })
+}
 
-        assignments::assign_mail(&tx, &mail_id, &project.id, "user", Some(1.0))?;
-
-        tx.commit()?;
-        Ok(project)
-    })?;
-
-    // Remove from pending map
-    pending.remove(&mail_id)?;
+fn approve_new_project_inner(
+    conn: &mut rusqlite::Connection,
+    pending: &PendingClassifications,
+    mail_id: &str,
+    project_name: &str,
+    description: Option<&str>,
+    parent_project_id: Option<&str>,
+) -> Result<Project, AppError> {
+    // 提案が残っていないのは、提案の後に手で振り分けられた（move_mail が提案を消す）か
+    // 再分類で置き換わったとき。古い提案の承認で今の割り当てを上書きしない
+    if !pending.contains(mail_id)? {
+        return Err(AppError::Validation(
+            "この新規案件の提案はもうありません（メールは振り分け済みです）".into(),
+        ));
+    }
+    let mail = mails::get_mail_by_id(conn, mail_id)?;
+    let tx = conn.transaction()?;
+    let project = projects::insert_project_with_id(
+        &tx,
+        &uuid::Uuid::new_v4().to_string(),
+        &mail.account_id,
+        project_name,
+        description,
+        None,
+        parent_project_id,
+    )?;
+    assignments::assign_mail(&tx, mail_id, &project.id, "user", Some(1.0))?;
+    tx.commit()?;
+    pending.remove(mail_id)?;
     Ok(project)
 }
 
@@ -339,6 +359,35 @@ mod tests {
 
         let projs = projects::list_projects(&conn, "acc1").unwrap();
         assert!(projs.is_empty(), "Transaction should have been rolled back");
+    }
+
+    #[test]
+    fn test_approve_new_project_without_pending_proposal_changes_nothing() {
+        // 停止中に手で振り分けると提案は消える。古い提案の承認で手動の割り当てを上書きしない
+        let mut conn = setup_db();
+        insert_test_mail(&conn, "m1", "Subject");
+        let manual = projects::insert_project(
+            &conn,
+            &CreateProjectRequest {
+                account_id: "acc1".into(),
+                name: "Manual".into(),
+                description: None,
+                color: None,
+                parent_id: None,
+            },
+        )
+        .unwrap();
+        assignments::assign_mail(&conn, "m1", &manual.id, "user", Some(1.0)).unwrap();
+        let pending = PendingClassifications::new();
+
+        let res = approve_new_project_inner(&mut conn, &pending, "m1", "New", None, None);
+
+        assert!(matches!(res, Err(AppError::Validation(_))));
+        assert_eq!(projects::list_projects(&conn, "acc1").unwrap().len(), 1);
+        let (project_id, _, _) = assignments::get_assignment_info(&conn, "m1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(project_id, manual.id);
     }
 
     // --- reject_classification flow ---

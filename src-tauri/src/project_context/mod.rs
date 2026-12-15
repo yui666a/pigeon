@@ -30,8 +30,8 @@ pub async fn rescan_project(
     db: &Mutex<Connection>,
     generator: &dyn TextGenerator,
     project_id: &str,
-    cloud: bool,
 ) -> Result<RescanOutcome, AppError> {
+    let cloud = generator.is_cloud();
     // --- 1. スナップショット取得（ロック内） ---
     let (dir, project_name, prev_inventory_hash, rules) = {
         let conn = db.lock().map_err(AppError::lock_err)?;
@@ -178,7 +178,6 @@ pub async fn rescan_project(
         );
         let cached =
             context_file::build_cached_context(&composed, context_file::MAX_CACHED_CONTEXT_CHARS);
-        let context_hash = extractor::sha256_hex(composed.as_bytes());
 
         // ファイルへの書き出しは sync_note_to_disk 経由のみ（書き込み経路を1つに保つ）。
         // DBが正本なので、ミラー書き出しの失敗はDB側の更新（直後のupsert_generatedに
@@ -187,13 +186,7 @@ pub async fn rescan_project(
             eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
         }
 
-        project_contexts::upsert_generated(
-            &conn,
-            project_id,
-            &cached,
-            &context_hash,
-            &scan.inventory_hash,
-        )?;
+        project_contexts::upsert_generated(&conn, project_id, &cached, &scan.inventory_hash)?;
     }
 
     Ok(RescanOutcome {
@@ -215,6 +208,10 @@ mod tests {
 
     #[async_trait]
     impl TextGenerator for MockGenerator {
+        fn is_cloud(&self) -> bool {
+            false
+        }
+
         async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
             Ok("- 会場: 〇〇ホール".to_string())
         }
@@ -224,6 +221,10 @@ mod tests {
 
     #[async_trait]
     impl TextGenerator for FailGenerator {
+        fn is_cloud(&self) -> bool {
+            false
+        }
+
         async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
             Err(AppError::OllamaConnection("down".to_string()))
         }
@@ -246,9 +247,7 @@ mod tests {
         std::fs::write(dir.path().join("香盤表.md"), "第1幕").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "ok");
         assert!(outcome.regenerated);
         assert_eq!(outcome.file_count, 1);
@@ -273,13 +272,9 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        let first = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let first = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(first.regenerated);
-        let second = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let second = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(!second.regenerated, "構成が同じならLLMを呼ばない");
     }
 
@@ -289,9 +284,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         // ユーザーが自由記入欄を編集
         let md_path = dir.path().join("PIGEON-CONTEXT.md");
@@ -301,9 +294,7 @@ mod tests {
 
         // ファイル追加 → 再生成
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         let md = std::fs::read_to_string(&md_path).unwrap();
         assert!(md.contains("会場担当: 伊藤さん"), "ユーザー欄は不可侵");
@@ -317,9 +308,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         let md_path = dir.path().join("PIGEON-CONTEXT.md");
         let md = std::fs::read_to_string(&md_path).unwrap();
@@ -327,9 +316,7 @@ mod tests {
         std::fs::write(&md_path, edited).unwrap();
 
         // ファイル構成は変えず再スキャン → §4 自己修復のみ
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(!outcome.regenerated);
 
         let conn = db.lock().unwrap();
@@ -350,9 +337,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         let first_ai_md = {
             let conn = db.lock().unwrap();
             crate::db::project_notes::get_note(&conn, "p1")
@@ -365,9 +350,7 @@ mod tests {
 
         // 構成変更 → 再生成
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(outcome.regenerated);
 
         let conn = db.lock().unwrap();
@@ -394,21 +377,15 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
-        let first_outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+        let first_outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(
             !first_outcome.regenerated,
             "inventory_hashが更新されていれば構成不変で再生成しない"
         );
 
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(outcome.regenerated);
 
         let conn = db.lock().unwrap();
@@ -423,15 +400,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         // ディレクトリ消失（外付けHDD未接続を模擬）
         drop(dir);
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "missing");
 
         let conn = db.lock().unwrap();
@@ -449,14 +422,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let outcome = rescan_project(&db, &FailGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &FailGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "ok");
         assert!(!outcome.regenerated, "LLM失敗時は再生成失敗として扱う");
 
@@ -483,9 +452,7 @@ mod tests {
         let db = setup(dir.path().to_str().unwrap());
 
         // 1回目: 通常に生成させ、PIGEON-CONTEXT.md を作らせておく
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         let context_path = dir.path().join("PIGEON-CONTEXT.md");
         assert!(context_path.exists());
 
@@ -495,7 +462,7 @@ mod tests {
         // ファイル構成を変えて再生成を誘発する
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
 
-        let result = rescan_project(&db, &MockGenerator, "p1", false).await;
+        let result = rescan_project(&db, &MockGenerator, "p1").await;
 
         // 後始末: 権限を戻さないとテスト自体のtempdir掃除が失敗する
         std::fs::set_permissions(&context_path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -519,9 +486,7 @@ mod tests {
         drop(conn);
 
         // 3回目: 構成を変えずに再スキャン → inventory_hashが進んでいれば自己修復のみ
-        let third = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let third = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(
             !third.regenerated,
             "inventory_hashが更新されていれば同一構成の再スキャンで再生成しない"
@@ -569,7 +534,7 @@ mod tests {
         let spy = SpyGenerator {
             saw_secret: saw_secret.clone(),
         };
-        rescan_project(&db, &spy, "p1", true).await.unwrap();
+        rescan_project(&db, &spy, "p1").await.unwrap();
 
         assert!(
             !saw_secret.load(Ordering::SeqCst),
@@ -592,9 +557,7 @@ mod tests {
         let db = setup(dir.path().to_str().unwrap());
 
         // 修正前は budget がマルチバイト文字境界に落ちて String::truncate が panic する。
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "ok");
     }
 }
