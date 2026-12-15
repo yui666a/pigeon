@@ -29,6 +29,8 @@ interface ComposeState {
   attachments: ComposeAttachment[];
   /** reply / replyAll の返信元メールID（スレッディングヘッダー導出用） */
   replyToMailId: string | null;
+  /** 送信元アカウントID。開いた時点で確定し、サイドバーの選択切替では変わらない */
+  accountId: string | null;
   /** 対応する下書きのID。自動保存または下書きから復元した場合にセットされる */
   draftId: string | null;
   openCompose: (mode: ComposeMode, sourceMail?: Mail | null) => void;
@@ -51,11 +53,16 @@ const EMPTY_FIELDS = {
   attachments: [] as ComposeAttachment[],
   replyToMailId: null as string | null,
   draftId: null as string | null,
+  accountId: null as string | null,
 };
 
+function findAccount(id: string | null) {
+  const { accounts } = useAccountStore.getState();
+  return accounts.find((a) => a.id === id) ?? null;
+}
+
 function selectedAccount() {
-  const { accounts, selectedAccountId } = useAccountStore.getState();
-  return accounts.find((a) => a.id === selectedAccountId) ?? null;
+  return findAccount(useAccountStore.getState().selectedAccountId);
 }
 
 export const useComposeStore = create<ComposeState>((set, get) => ({
@@ -66,7 +73,8 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   sending: false,
 
   openCompose: (mode, sourceMail = null) => {
-    const account = selectedAccount();
+    // 返信・転送は元メールのアカウントから送る。選択中のアカウントは別のことがある
+    const account = (sourceMail && findAccount(sourceMail.account_id)) ?? selectedAccount();
     const prefill = buildPrefill(mode, sourceMail, account?.email ?? null);
     const isReply = mode === "reply" || mode === "replyAll";
     set({
@@ -74,6 +82,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
       mode,
       ...EMPTY_FIELDS,
       ...prefill,
+      accountId: account?.id ?? null,
       // 引用プリフィルはプレーンテキスト。既定がリッチでも、返信/転送は
       // 引用をプレーンで持ったまま開き、ユーザーが必要ならリッチへ切り替える
       format: isReply || mode === "forward" ? "plain" : getDefaultComposeFormat(),
@@ -88,6 +97,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
       isOpen: true,
       mode: "new",
       ...EMPTY_FIELDS,
+      accountId: draft.account_id,
       to: draft.to_addr,
       cc: draft.cc_addr,
       bcc: draft.bcc_addr,
@@ -102,7 +112,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   },
 
   closeCompose: async () => {
-    const account = selectedAccount();
+    const account = findAccount(get().accountId);
     const { to, cc, bcc, subject, body, format, replyToMailId, draftId } = get();
     const hasInput = [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
 
@@ -153,7 +163,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   },
 
   send: async () => {
-    const account = selectedAccount();
+    const account = findAccount(get().accountId);
     if (!account || get().sending) return;
 
     const { to, cc, bcc, subject, body, format, attachments, replyToMailId, draftId } =

@@ -34,13 +34,17 @@ export function ComposeModal() {
   const format = useComposeStore((s) => s.format);
   const attachments = useComposeStore((s) => s.attachments);
   const sending = useComposeStore((s) => s.sending);
+  const accountId = useComposeStore((s) => s.accountId);
+  const fromEmail = useAccountStore(
+    (s) => s.accounts.find((a) => a.id === accountId)?.email,
+  );
   const setField = useComposeStore((s) => s.setField);
   const setFormat = useComposeStore((s) => s.setFormat);
   const addAttachments = useComposeStore((s) => s.addAttachments);
   const removeAttachment = useComposeStore((s) => s.removeAttachment);
   const send = useComposeStore((s) => s.send);
   const closeCompose = useComposeStore((s) => s.closeCompose);
-  const hasAccount = useAccountStore((s) => s.selectedAccountId !== null);
+  const hasAccount = fromEmail !== undefined;
 
   const totalSize = attachments.reduce((sum, a) => sum + a.size, 0);
   const overLimit = totalSize > MAX_TOTAL_ATTACHMENT_BYTES;
@@ -88,6 +92,12 @@ export function ComposeModal() {
         </div>
 
         <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-4">
+          {fromEmail && (
+            <div className="flex items-center gap-2 text-sm" data-testid="compose-from">
+              <span className="w-10 shrink-0 text-gray-500">From</span>
+              <span className="truncate">{fromEmail}</span>
+            </div>
+          )}
           <label className="flex items-center gap-2 text-sm">
             <span className="w-10 shrink-0 text-gray-500">To</span>
             <input
