@@ -119,21 +119,6 @@ impl Correspondents {
             recipients,
         }
     }
-
-    /// 送信者が同じで宛先が 1 人以上重なる（同じ人から自分宛て、自分から同じ相手へ）か、
-    /// 互いの送信者が相手の宛先に入っている（往復）なら同じやり取り。
-    /// 「送受信者が 1 人でも重なる」にしないのは、受信メールの宛先には必ず自分が入り、
-    /// 別々の送信者からの同じ件名が全部つながってしまうため。自分のアドレスは
-    /// このモジュールでは分からないので、自分を除いて比べる方法は取れない。
-    fn same_conversation(&self, other: &Self) -> bool {
-        let (Some(a), Some(b)) = (&self.from, &other.from) else {
-            return false;
-        };
-        if a == b {
-            return self.recipients.iter().any(|r| other.recipients.contains(r));
-        }
-        other.recipients.contains(a) && self.recipients.contains(b)
-    }
 }
 
 /// アドレスのヘッダ値（"Name <a@b>, c@d" など）からアドレスだけを小文字で取り出す。
@@ -190,28 +175,47 @@ fn compute_thread_groups<T: ThreadSource>(items: &[T]) -> Vec<Vec<usize>> {
         .iter()
         .map(|m| normalize_subject(m.subject()))
         .collect();
+    //
+    // 「やり取りの相手が重なる」は、送信者が同じで宛先が 1 人以上重なるか、互いの送信者が
+    // 相手の宛先に入っていること。「送受信者が 1 人でも重なる」にしないのは、受信メールの
+    // 宛先には必ず自分が入り、別々の送信者からの同じ件名が全部つながってしまうため
+    // （自分のアドレスはこのモジュールでは分からない）。
+    // どちらも（件名, 送信者, 宛先の 1 人）→ 初出添字の索引で引けるので、同じ件名の
+    // 先行メールを総当たりしない。
     let correspondents: Vec<Correspondents> = items.iter().map(Correspondents::of).collect();
-    let mut earlier_by_subject: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut first_by_key: HashMap<(&str, &str, &str), usize> = HashMap::new();
     for i in 0..items.len() {
-        if !has_fallback_subject(&normalized[i]) {
+        let subject = normalized[i].as_str();
+        let Some(sender) = correspondents[i].from.as_deref() else {
+            continue;
+        };
+        if !has_fallback_subject(subject) {
             continue;
         }
+        let recipients = &correspondents[i].recipients;
         if items[i].in_reply_to().is_none() && items[i].references().is_none() {
-            let matched = earlier_by_subject
-                .get(normalized[i].as_str())
-                .and_then(|js| {
-                    js.iter()
-                        .copied()
-                        .find(|&j| correspondents[i].same_conversation(&correspondents[j]))
-                });
+            let matched = recipients
+                .iter()
+                .flat_map(|r| {
+                    [
+                        // 同じ送信者から、同じ人を含む宛先へ
+                        first_by_key.get(&(subject, sender, r.as_str())),
+                        // 宛先の 1 人が送信者で、こちらの送信者を宛先に含む（往復）
+                        first_by_key.get(&(subject, r.as_str(), sender)),
+                    ]
+                })
+                .flatten()
+                .min()
+                .copied();
             if let Some(j) = matched {
                 union(&mut thread_root, i, j);
             }
         }
-        earlier_by_subject
-            .entry(&normalized[i])
-            .or_default()
-            .push(i);
+        for r in recipients {
+            first_by_key
+                .entry((subject, sender, r.as_str()))
+                .or_insert(i);
+        }
     }
 
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
