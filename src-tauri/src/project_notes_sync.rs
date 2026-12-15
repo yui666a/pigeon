@@ -2,7 +2,7 @@ use crate::db::{directories, project_contexts, project_notes};
 use crate::error::AppError;
 use crate::project_context::context_file::{
     build_cached_context, read_context_file, split_at_marker, upsert_auto_section,
-    write_context_file, MAX_CACHED_CONTEXT_CHARS,
+    write_context_file, MAX_CACHED_CONTEXT_CHARS, USER_SECTION_TEMPLATE_NOTE,
 };
 use crate::project_context::extractor::sha256_hex;
 use rusqlite::Connection;
@@ -21,8 +21,19 @@ pub fn compose_markdown(user_md: &str, ai_md: Option<&str>, project_name: &str) 
 
 /// PIGEON-CONTEXT.md 形式を (user_md, ai_md) へ分解する。
 /// マーカー無しのファイル（ユーザーの自作）は全体をユーザー欄として扱う。
+/// ユーザー欄が書き出し時のひな形（見出し 1 行 + 説明行）のままなら空とみなす。
 pub fn decompose_markdown(full_md: &str) -> (String, Option<String>) {
-    split_at_marker(full_md)
+    let (user, ai) = split_at_marker(full_md);
+    let is_template = user
+        .trim()
+        .strip_suffix(USER_SECTION_TEMPLATE_NOTE)
+        .map(str::trim)
+        .is_some_and(|head| head.starts_with("# ") && !head.contains('\n'));
+    if is_template {
+        (String::new(), ai)
+    } else {
+        (user, ai)
+    }
 }
 
 /// 案件ノートをディレクトリの PIGEON-CONTEXT.md へ書き出す（DB→ファイルのミラー）。
@@ -38,7 +49,10 @@ pub fn sync_note_to_disk(conn: &Connection, project_id: &str) -> Result<(), AppE
     };
     let project_name = crate::db::projects::get_project(conn, project_id)?.name;
     let composed = compose_markdown(&note.user_md, note.ai_md.as_deref(), &project_name);
-    write_context_file(Path::new(&dir.path), &composed)
+    write_context_file(Path::new(&dir.path), &composed)?;
+    // 書き出しに成功したときだけ記録する。失敗時に記録すると、古いファイルが
+    // 外部編集に見えず、逆に成功扱いのハッシュで本当の外部編集を見落とす
+    project_contexts::set_context_hash(conn, project_id, &sha256_hex(composed.as_bytes()))
 }
 
 /// 案件ノートから分類プロンプト注入用キャッシュ (project_contexts.cached_context) を再生成する。
@@ -50,12 +64,16 @@ pub fn refresh_cached_context(conn: &Connection, project_id: &str) -> Result<(),
     let project_name = crate::db::projects::get_project(conn, project_id)?.name;
     let composed = compose_markdown(&note.user_md, note.ai_md.as_deref(), &project_name);
     let cached = build_cached_context(&composed, MAX_CACHED_CONTEXT_CHARS);
-    let hash = sha256_hex(composed.as_bytes());
-    project_contexts::update_cache_only(conn, project_id, &cached, &hash)
+    project_contexts::update_cache_only(conn, project_id, &cached)
 }
 
 /// ディレクトリ上の PIGEON-CONTEXT.md をDBへ取り込む（ファイル→DB、自己修復・初期移行用）。
-/// 外部エディタでの編集を DB 正本へ反映する。
+/// 外部エディタでの編集を DB 正本へ反映する。取り込んだら true。
+///
+/// 取り込むのは、アプリが最後に書き出した・取り込んだ内容（`context_hash`）から
+/// ファイルが変わったときと、同期の記録が無くノートも空のとき（初期移行）だけ。
+/// 同期の記録が無くノートがあるときは DB を正とし、ファイルでは置き換えない
+/// （user_md には履歴が無く、置き換えると戻せない）。
 pub fn import_note_from_disk(conn: &Connection, project_id: &str) -> Result<bool, AppError> {
     let dir = match directories::get_directory_by_project(conn, project_id)? {
         Some(d) => d,
@@ -65,12 +83,36 @@ pub fn import_note_from_disk(conn: &Connection, project_id: &str) -> Result<bool
         Some(md) => md,
         None => return Ok(false),
     };
-    let (user_md, ai_md) = decompose_markdown(&full_md);
-    project_notes::upsert_user_md(conn, project_id, user_md.trim())?;
-    if let Some(ai) = ai_md {
-        // ファイル由来の取り込みは「AI生成そのまま」とみなし edited は立てない
-        project_notes::upsert_ai_md(conn, project_id, ai.trim(), false)?;
+    let file_hash = sha256_hex(full_md.as_bytes());
+    let synced_hash = project_contexts::get_context(conn, project_id)?.and_then(|c| c.context_hash);
+    let note = project_notes::get_note(conn, project_id)?;
+    match synced_hash {
+        Some(h) if h == file_hash => return Ok(false),
+        Some(_) => {}
+        None => {
+            let has_note = note
+                .as_ref()
+                .is_some_and(|n| !n.user_md.trim().is_empty() || n.ai_md.is_some());
+            if has_note {
+                return Ok(false);
+            }
+        }
     }
+
+    let (user_md, ai_md) = decompose_markdown(&full_md);
+    let tx = conn.unchecked_transaction()?;
+    project_notes::upsert_user_md(&tx, project_id, user_md.trim())?;
+    if let Some(ai) = ai_md {
+        let ai = ai.trim();
+        let current = note.as_ref().and_then(|n| n.ai_md.as_deref());
+        // AI 要約が変わっていなければ触らない（手修正の印を保つ）。外部で書き換えられて
+        // いれば手修正とみなす。初期移行で取り込む要約は生成されたままとみなす
+        if current != Some(ai) {
+            project_notes::upsert_ai_md(&tx, project_id, ai, current.is_some())?;
+        }
+    }
+    project_contexts::set_context_hash(&tx, project_id, &file_hash)?;
+    tx.commit()?;
     Ok(true)
 }
 
@@ -172,5 +214,128 @@ mod tests {
         assert!(note.user_md.contains("担当: 伊藤"));
         assert_eq!(note.ai_md.as_deref(), Some("- 公演: 春公演"));
         assert!(!note.ai_edited);
+    }
+
+    /// 案件 p1 をディレクトリへ連携し、そのパスを返す。
+    fn link(conn: &mut Connection) -> tempfile::TempDir {
+        create_project(conn);
+        let dir = tempfile::tempdir().unwrap();
+        directories::link_directory(conn, "p1", dir.path().to_str().unwrap()).unwrap();
+        dir
+    }
+
+    fn context_file(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("PIGEON-CONTEXT.md")).unwrap()
+    }
+
+    #[test]
+    fn test_import_ignores_file_unchanged_since_last_sync() {
+        // 書き出しに失敗して DB の方が新しい状態で再スキャンしても、古いファイルで巻き戻さない
+        let mut conn = setup_db();
+        let _dir = link(&mut conn);
+        project_notes::upsert_user_md(&conn, "p1", "古いメモ").unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        project_notes::upsert_user_md(&conn, "p1", "新しいメモ").unwrap();
+
+        assert!(!import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.user_md, "新しいメモ");
+    }
+
+    #[test]
+    fn test_import_takes_external_edit() {
+        let mut conn = setup_db();
+        let dir = link(&mut conn);
+        project_notes::upsert_user_md(&conn, "p1", "古いメモ").unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        let edited = context_file(&dir).replace("古いメモ", "外部エディタで書いたメモ");
+        std::fs::write(dir.path().join("PIGEON-CONTEXT.md"), edited).unwrap();
+
+        assert!(import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.user_md, "外部エディタで書いたメモ");
+        // 取り込んだ内容は同期済みになり、次の再スキャンでは取り込まない
+        assert!(!import_note_from_disk(&conn, "p1").unwrap());
+    }
+
+    #[test]
+    fn test_import_does_not_replace_existing_note_on_first_link() {
+        // アプリで書いたノートがある案件に、既存の PIGEON-CONTEXT.md を持つディレクトリを後から連携する
+        let mut conn = setup_db();
+        create_project(&conn);
+        project_notes::upsert_user_md(&conn, "p1", "アプリで書いたメモ").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("PIGEON-CONTEXT.md"), "# 既存ファイル\n").unwrap();
+        directories::link_directory(&mut conn, "p1", dir.path().to_str().unwrap()).unwrap();
+
+        assert!(!import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.user_md, "アプリで書いたメモ");
+    }
+
+    #[test]
+    fn test_import_keeps_ai_edited_when_ai_section_unchanged() {
+        let mut conn = setup_db();
+        let dir = link(&mut conn);
+        project_notes::upsert_user_md(&conn, "p1", "メモ").unwrap();
+        project_notes::upsert_ai_md(&conn, "p1", "- 手で直した要約", true).unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        let edited = context_file(&dir).replace("メモ", "外部で直したメモ");
+        std::fs::write(dir.path().join("PIGEON-CONTEXT.md"), edited).unwrap();
+
+        assert!(import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert!(
+            note.ai_edited,
+            "AI 要約を変えていない取り込みで手修正の印を消さない"
+        );
+    }
+
+    #[test]
+    fn test_import_external_edit_of_ai_section_marks_edited() {
+        let mut conn = setup_db();
+        let dir = link(&mut conn);
+        project_notes::upsert_ai_md(&conn, "p1", "- 生成された要約", false).unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        let edited = context_file(&dir).replace("生成された要約", "外部で直した要約");
+        std::fs::write(dir.path().join("PIGEON-CONTEXT.md"), edited).unwrap();
+
+        assert!(import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.ai_md.as_deref(), Some("- 外部で直した要約"));
+        assert!(note.ai_edited);
+    }
+
+    #[test]
+    fn test_import_does_not_take_template_as_user_note() {
+        // user_md が空だと書き出しにひな形が入る。取り込みでひな形をノートにしない
+        let mut conn = setup_db();
+        let dir = link(&mut conn);
+        project_notes::upsert_ai_md(&conn, "p1", "- 生成された要約", false).unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        let edited = context_file(&dir).replace("生成された要約", "外部で直した要約");
+        std::fs::write(dir.path().join("PIGEON-CONTEXT.md"), edited).unwrap();
+
+        assert!(import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.user_md, "");
+    }
+
+    #[test]
+    fn test_decompose_drops_template_but_keeps_user_text() {
+        let (user, _) = decompose_markdown(&compose_markdown("", Some("- 要約"), "春公演"));
+        assert_eq!(user.trim(), "");
+        let (user, _) = decompose_markdown(&compose_markdown(
+            "# 春公演\n担当: 伊藤",
+            Some("- 要約"),
+            "春公演",
+        ));
+        assert!(user.contains("担当: 伊藤"));
     }
 }
