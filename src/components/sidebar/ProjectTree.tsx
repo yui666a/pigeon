@@ -106,7 +106,6 @@ function ProjectListInner({
   const draggingMailIds = useDragStore((s) => s.draggingMailIds);
   const endDrag = useDragStore((s) => s.endDrag);
   const bulkMoveMails = useMailStore((s) => s.bulkMoveMails);
-  const removeUnclassifiedMail = useMailStore((s) => s.removeUnclassifiedMail);
   const unreadByProject = useMailStore((s) => s.unreadCounts.by_project);
   const { startRename } = useProjectRenameContext();
   const [contextMenu, setContextMenu] = useState<{
@@ -136,12 +135,9 @@ function ProjectListInner({
     if (!draggingMailIds) return;
     const mailIds = [...draggingMailIds];
     endDrag();
-    // 一括移動。結果はトーストで要約され、部分失敗もエラーとして通知される
-    const result = await bulkMoveMails(mailIds, projectId);
-    // 成功したメールだけを未分類一覧から除去する（失敗分は残して再操作できるようにする）
-    for (const mailId of result?.succeeded ?? []) {
-      removeUnclassifiedMail(mailId);
-    }
+    // 一括移動。結果はトーストで要約され、部分失敗もエラーとして通知される。
+    // 成功分の一覧からの除去・未読の更新は bulkMoveMails（onMailsMoved）が行い、失敗分は残る
+    await bulkMoveMails(mailIds, projectId);
   };
 
   const handleLinkDirectory = async (projectId: string) => {

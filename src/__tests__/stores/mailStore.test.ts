@@ -185,6 +185,36 @@ describe("mailStore", () => {
     });
   });
 
+  describe("メールの案件移動の反映（#363）", () => {
+    const unreadCalls = () => mockInvoke.mock.calls.filter((c) => c[0] === "get_unread_counts");
+
+    beforeEach(() => {
+      useAccountStore.setState({ selectedAccountId: "acc1" });
+      mockInvoke.mockImplementation((cmd: unknown) => {
+        if (cmd === "bulk_move_mails") return Promise.resolve({ succeeded: ["m1"], failed: [] });
+        if (cmd === "get_unread_counts") return Promise.resolve({ by_project: {}, unclassified: 0 });
+        return Promise.resolve(null);
+      });
+    });
+
+    it("一括移動は未読バッジを取り直す", async () => {
+      await useMailStore.getState().bulkMoveMails(["m1"], "p2");
+      expect(unreadCalls()).toHaveLength(1);
+    });
+
+    it("マップからの割り当て（mail-assigned）は表示中の一覧から移動元のメールを除き、未読を取り直す", () => {
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+      useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p2" });
+      expect(useMailStore.getState().threads).toHaveLength(0);
+      expect(unreadCalls()).toHaveLength(1);
+    });
+
+    it("分類の承認で別案件へ修正したときも未読を取り直す", () => {
+      useMailStore.getState().applyAssignmentApproved("m1", "p2");
+      expect(unreadCalls()).toHaveLength(1);
+    });
+  });
+
   describe("fetchThreads", () => {
     it("sets threads on success", async () => {
       const threads = [
