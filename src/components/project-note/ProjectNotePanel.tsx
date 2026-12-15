@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useProjectNoteStore } from "../../stores/projectNoteStore";
+import { useDebouncedSave } from "../../hooks/useDebouncedSave";
 import { ProjectNoteEditor } from "./ProjectNoteEditor";
 import { Modal } from "../common/Modal";
 
@@ -15,12 +16,16 @@ type Tab = "note" | "ai";
  * （設計書 2026-07-19-project-notes-design.md §3-5）。
  * エラーはトースト（グローバルの errorStore）経由で表示され、本コンポーネントは関与しない。
  */
+const SAVE_DEBOUNCE_MS = 800;
+
 export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
   const {
     note,
     history,
     generating,
     load,
+    editUser,
+    editAi,
     saveUser,
     saveAi,
     generate,
@@ -32,11 +37,22 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
 
+  const userSave = useDebouncedSave(
+    (md: string) => void saveUser(projectId, md),
+    SAVE_DEBOUNCE_MS,
+  );
+  const aiSave = useDebouncedSave(
+    (md: string) => void saveAi(projectId, md),
+    SAVE_DEBOUNCE_MS,
+  );
+
   useEffect(() => {
     void load(projectId);
   }, [projectId, load]);
 
   const onRegenerate = () => {
+    // 保存待ちの手修正が再生成の結果を後から上書きしないよう、先に確定させる
+    aiSave.flush();
     if (note?.ai_edited) {
       setConfirmOpen(true);
       return;
@@ -83,7 +99,10 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
       {tab === "note" && (
         <ProjectNoteEditor
           value={note?.user_md ?? ""}
-          onChange={(md) => void saveUser(projectId, md)}
+          onChange={(md) => {
+            editUser(projectId, md);
+            userSave.schedule(md);
+          }}
           ariaLabel="案件ノート"
         />
       )}
@@ -115,7 +134,10 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
 
           <ProjectNoteEditor
             value={note?.ai_md ?? ""}
-            onChange={(md) => void saveAi(projectId, md)}
+            onChange={(md) => {
+              editAi(projectId, md);
+              aiSave.schedule(md);
+            }}
             ariaLabel="AI要約"
           />
         </div>
