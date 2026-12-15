@@ -104,19 +104,39 @@ pub async fn generate_project_note_ai(
         crate::project_note_digest::generate_mail_digest(classifier.as_ref(), &input).await?;
 
     // 3. 書き込み（ロック内）。既存要約は履歴へ退避される
-    db.with_conn_mut(|conn| {
-        project_notes::replace_ai_md_with_history(conn, &project_id, &ai_md)?;
-        project_notes_sync::refresh_cached_context(conn, &project_id)?;
-        if let Err(e) = project_notes_sync::sync_note_to_disk(conn, &project_id) {
-            eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
-        }
-        Ok(())
-    })?;
+    db.with_conn_mut(|conn| apply_generated_note_ai(conn, &project_id, &ai_md))?;
 
     Ok(GenerateNoteOutcome {
         ai_md,
         dropped_mails: dropped,
     })
+}
+
+/// メール由来の AI 要約で差し替える。要約にディレクトリ由来のダイジェストはもう
+/// 含まれないので、生成ポリシーの記録を消す（ADR 0002。クラウドへの注入を妨げない）。
+fn apply_generated_note_ai(
+    conn: &mut Connection,
+    project_id: &str,
+    ai_md: &str,
+) -> Result<(), AppError> {
+    project_notes::replace_ai_md_with_history(conn, project_id, ai_md)?;
+    crate::db::project_contexts::set_digest_policy(conn, project_id, None)?;
+    project_notes_sync::refresh_cached_context(conn, project_id)?;
+    if let Err(e) = project_notes_sync::sync_note_to_disk(conn, project_id) {
+        eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
+    }
+    Ok(())
+}
+
+/// 履歴の要約を戻す。その要約をどのポリシーで作ったかは記録していないので、
+/// ローカルで作ったダイジェストの可能性を考えてクラウドへは注入しない（stale）。
+fn restore_note_ai_inner(conn: &mut Connection, history_id: &str) -> Result<(), AppError> {
+    let project_id = project_notes::restore_ai_from_history(conn, history_id)?;
+    crate::db::project_contexts::set_digest_policy(
+        conn,
+        &project_id,
+        Some(crate::db::project_contexts::DIGEST_STALE),
+    )
 }
 
 #[tauri::command]
@@ -129,7 +149,7 @@ pub fn list_project_note_ai_history(
 
 #[tauri::command]
 pub fn restore_project_note_ai(db: State<DbState>, history_id: String) -> Result<(), AppError> {
-    db.with_conn_mut(|conn| project_notes::restore_ai_from_history(conn, &history_id))
+    db.with_conn_mut(|conn| restore_note_ai_inner(conn, &history_id))
 }
 
 #[cfg(test)]
@@ -169,5 +189,46 @@ mod tests {
         save_ai_note_inner(&conn, "p1", "手で直したAI要約").unwrap();
         let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
         assert!(note.ai_edited, "手編集保存は ai_edited を立てる");
+    }
+
+    #[test]
+    fn test_mail_digest_clears_directory_digest_policy() {
+        // メール由来の要約で置き換えたら、ディレクトリ由来のダイジェストはもう含まない
+        use crate::db::project_contexts::{get_context, set_digest_policy, DIGEST_LOCAL};
+        let mut conn = setup_db();
+        create_project(&conn);
+        set_digest_policy(&conn, "p1", Some(DIGEST_LOCAL)).unwrap();
+
+        apply_generated_note_ai(&mut conn, "p1", "- メールの要約").unwrap();
+
+        assert_eq!(
+            get_context(&conn, "p1").unwrap().unwrap().digest_policy,
+            None
+        );
+    }
+
+    #[test]
+    fn test_restore_marks_digest_policy_stale() {
+        // 履歴の要約はどのポリシーで作ったか分からないので、クラウドへ注入しない
+        use crate::db::project_contexts::{get_context, set_digest_policy, DIGEST_CLOUD};
+        let mut conn = setup_db();
+        create_project(&conn);
+        project_notes::replace_ai_md_with_history(&mut conn, "p1", "- 古い要約").unwrap();
+        project_notes::replace_ai_md_with_history(&mut conn, "p1", "- 新しい要約").unwrap();
+        set_digest_policy(&conn, "p1", Some(DIGEST_CLOUD)).unwrap();
+        let history_id = project_notes::list_ai_history(&conn, "p1").unwrap()[0]
+            .id
+            .clone();
+
+        restore_note_ai_inner(&mut conn, &history_id).unwrap();
+
+        assert_eq!(
+            get_context(&conn, "p1")
+                .unwrap()
+                .unwrap()
+                .digest_policy
+                .as_deref(),
+            Some("stale")
+        );
     }
 }

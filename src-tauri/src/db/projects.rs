@@ -272,7 +272,8 @@ pub fn archive_project(conn: &Connection, id: &str) -> Result<(), AppError> {
 /// Build ProjectSummary list for LLM classification context.
 ///
 /// `for_cloud=true` のときは allow_cloud_context が付いた案件のみ context を注入する
-/// （スペック§5不変条件2）。Ollama（ローカル）は false で全案件注入。
+/// （スペック§5不変条件2）。ダイジェストがクラウドで作られていない（未許可ファイルを
+/// 含みうる）案件は、ユーザーのノート（user_md）だけを注入する（ADR 0002 §3）。Ollama（ローカル）は false で全案件注入。
 pub fn build_project_summaries(
     conn: &Connection,
     account_id: &str,
@@ -315,10 +316,29 @@ pub fn build_project_summaries(
     for p in projs {
         let recent_subjects = assignments::get_recent_subjects(conn, &p.id, 10)?;
         let top_senders = assignments::get_top_senders(conn, &p.id, 5)?;
-        let context = crate::db::project_contexts::get_context(conn, &p.id)?
-            .filter(|c| !for_cloud || c.allow_cloud_context)
-            .and_then(|c| c.cached_context)
-            .map(|c| c.chars().take(800).collect::<String>());
+        let context = match crate::db::project_contexts::get_context(conn, &p.id)? {
+            None => None,
+            Some(c) if !for_cloud => c.cached_context,
+            Some(c) if !c.allow_cloud_context => None,
+            Some(c)
+                if crate::db::project_contexts::digest_is_cloud_safe(
+                    c.digest_policy.as_deref(),
+                ) =>
+            {
+                c.cached_context
+            }
+            // ダイジェストがクラウド向けでないときは、ユーザーが書いたノートだけを送る
+            Some(_) => crate::db::project_notes::get_note(conn, &p.id)?
+                .map(|n| n.user_md)
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| {
+                    crate::project_context::context_file::build_cached_context(
+                        &u,
+                        crate::project_context::context_file::MAX_CACHED_CONTEXT_CHARS,
+                    )
+                }),
+        }
+        .map(|c| c.chars().take(800).collect::<String>());
         summaries.push(ProjectSummary {
             path: path_of(&p.id),
             id: p.id,
@@ -672,6 +692,38 @@ mod tests {
         crate::db::project_contexts::set_allow_cloud_context(&conn, &p.id, true).unwrap();
         let summaries = build_project_summaries(&conn, "acc1", true).unwrap();
         assert!(summaries[0].context.is_some());
+    }
+
+    #[test]
+    fn test_build_project_summaries_cloud_injects_only_cloud_generated_digest() {
+        // ローカル LLM で作ったダイジェストは未許可ファイルの内容を含みうるので、
+        // 案件を許可していてもクラウドには注入しない
+        use crate::db::project_contexts::{
+            set_digest_policy, DIGEST_CLOUD, DIGEST_LOCAL, DIGEST_STALE,
+        };
+        let conn = setup_db();
+        let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "コンテキスト", "i").unwrap();
+        crate::db::project_contexts::set_allow_cloud_context(&conn, &p.id, true).unwrap();
+
+        // ユーザーが書いたノートは許可した案件なら常に注入し、止めるのはダイジェストだけ
+        crate::db::project_notes::upsert_user_md(&conn, &p.id, "手書きメモ").unwrap();
+
+        for (policy, expected) in [
+            (Some(DIGEST_LOCAL), "手書きメモ"),
+            (Some(DIGEST_STALE), "手書きメモ"),
+            (Some(DIGEST_CLOUD), "コンテキスト"),
+            (None, "コンテキスト"),
+        ] {
+            set_digest_policy(&conn, &p.id, policy).unwrap();
+            let cloud = build_project_summaries(&conn, "acc1", true).unwrap();
+            assert_eq!(cloud[0].context.as_deref(), Some(expected), "{policy:?}");
+            let local = build_project_summaries(&conn, "acc1", false).unwrap();
+            assert!(
+                local[0].context.is_some(),
+                "ローカルは常に注入する: {policy:?}"
+            );
+        }
     }
 
     #[test]

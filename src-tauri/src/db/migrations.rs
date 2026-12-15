@@ -178,6 +178,7 @@ const MIGRATIONS: &[Migration] = &[
     (22, migrate_v22),
     (23, migrate_v23),
     (24, migrate_v24),
+    (25, migrate_v25),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -726,6 +727,20 @@ fn migrate_v24(conn: &Connection) -> Result<(), AppError> {
            SET date = strftime('%Y-%m-%dT%H:%M:%SZ', date)
          WHERE strftime('%Y-%m-%dT%H:%M:%SZ', date) IS NOT NULL
            AND date <> strftime('%Y-%m-%dT%H:%M:%SZ', date);
+        ",
+    )?;
+    Ok(())
+}
+
+/// ダイジェスト（cached_context の auto 部）をどの送信ポリシーで生成したかを記録する
+/// （ADR 0002）。値は `db::project_contexts::DIGEST_*`。NULL はディレクトリ由来の
+/// ダイジェストを含まない。既存のダイジェストは生成時のポリシーが分からないので、
+/// クラウドへ注入せず次のクラウドでの再スキャンで作り直すよう stale にする。
+fn migrate_v25(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        ALTER TABLE project_contexts ADD COLUMN digest_policy TEXT;
+        UPDATE project_contexts SET digest_policy = 'stale' WHERE inventory_hash IS NOT NULL;
         ",
     )?;
     Ok(())
@@ -2296,6 +2311,46 @@ mod tests {
         assert!(
             plan.contains("idx_mails_unread"),
             "未読件名プレビューが新索引を使うこと: {plan}"
+        );
+    }
+
+    /// v25: 既存のダイジェストは生成時の送信ポリシーが分からないので stale にする
+    #[test]
+    fn test_migration_v25_marks_existing_digests_stale() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let upto_v23: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v <= 23)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &upto_v23).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+                 VALUES ('acc1', 'T', 't@e.com', 'i', 's', 'plain', 'other');
+             INSERT INTO projects (id, account_id, name) VALUES ('p1', 'acc1', 'A'), ('p2', 'acc1', 'B');
+             INSERT INTO project_contexts (project_id, cached_context, inventory_hash)
+                 VALUES ('p1', 'ダイジェスト', 'ih');
+             INSERT INTO project_contexts (project_id, cached_context) VALUES ('p2', 'ノートのみ');",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let policy = |id: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT digest_policy FROM project_contexts WHERE project_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(policy("p1").as_deref(), Some("stale"));
+        assert_eq!(
+            policy("p2"),
+            None,
+            "ディレクトリ由来のダイジェストが無い案件は対象外"
         );
     }
 
