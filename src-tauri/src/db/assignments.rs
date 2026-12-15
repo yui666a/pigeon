@@ -139,6 +139,19 @@ fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppEr
     Ok(())
 }
 
+/// 一括分類の対象のままか（INBOX にあり、どの案件にも未割り当て）。
+/// メールが存在しなければ false。条件は `get_unclassified_mails` と揃える。
+pub fn is_unclassified(conn: &Connection, mail_id: &str) -> Result<bool, AppError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM mails m
+             LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
+             WHERE m.id = ?1 AND mpa.mail_id IS NULL AND m.folder = 'INBOX')",
+        params![mail_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Get mails that have no project assignment for a given account.
 /// 分類対象は受信メールのみ（INBOX）。自分の送信済み（Sent）や
 /// アーカイブ済み（Archive）を未分類として扱わない
