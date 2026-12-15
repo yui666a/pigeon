@@ -39,7 +39,7 @@ pub(crate) fn is_local_only_folder(folder: &str) -> bool {
 pub(crate) fn ensure_raw_fetchable(folder: &str) -> Result<(), AppError> {
     if is_archived_folder(folder) {
         return Err(AppError::Validation(
-            "アーカイブ済みメールはサーバー上の位置が分からないため、添付を取得できません".into(),
+            "アーカイブ済みメールはサーバー上の位置が分からないため、添付・インライン画像を取得できません".into(),
         ));
     }
     Ok(())
