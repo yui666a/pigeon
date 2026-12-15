@@ -45,7 +45,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
     const seq = ++loadSeq;
     // 前の案件のノートを残すと、新案件の読込中に編集が前案件へ書き込まれうる
     const keep = get().note?.project_id === projectId ? get().note : null;
-    set({ loading: true, note: keep });
+    set({ loading: true, note: keep, ...(keep ? {} : { history: [] }) });
     try {
       const note = await projectNoteApi.fetchNote(projectId);
       if (seq !== loadSeq) return;

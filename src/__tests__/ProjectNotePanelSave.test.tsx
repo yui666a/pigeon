@@ -68,4 +68,9 @@ describe("ProjectNotePanel 保存", () => {
     fireEvent.click(screen.getByRole("button", { name: "生成" }));
     expect(saveAi).toHaveBeenCalledWith("p1", "手修正");
   });
+
+  it("表示中のノートが別案件の間はエディタを出さない（編集が保存だけ走るのを防ぐ）", () => {
+    render(<ProjectNotePanel projectId="p2" />);
+    expect(screen.queryByLabelText("案件ノート")).not.toBeInTheDocument();
+  });
 });

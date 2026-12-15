@@ -33,6 +33,8 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
     restore,
   } = useProjectNoteStore();
 
+  // 読込中は表示中の note が別案件のため、編集がどこにも反映されず保存だけが走るのを防ぐ
+  const ready = note?.project_id === projectId;
   const [tab, setTab] = useState<Tab>("note");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -96,7 +98,7 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
         </button>
       </div>
 
-      {tab === "note" && (
+      {ready && tab === "note" && (
         <ProjectNoteEditor
           value={note?.user_md ?? ""}
           onChange={(md) => {
@@ -107,7 +109,7 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
         />
       )}
 
-      {tab === "ai" && (
+      {ready && tab === "ai" && (
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-2">
             <button
@@ -190,7 +192,10 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
                   <pre className="whitespace-pre-wrap text-xs">{h.ai_md}</pre>
                   <button
                     type="button"
-                    onClick={() => void restore(projectId, h.id)}
+                    onClick={() => {
+                      aiSave.flush();
+                      void restore(projectId, h.id);
+                    }}
                     className="mt-1 rounded border px-2 py-0.5 text-xs"
                   >
                     この版に戻す

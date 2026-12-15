@@ -127,6 +127,16 @@ describe("projectNoteStore", () => {
     expect(useProjectNoteStore.getState().generating).toBe(false);
   });
 
+  it("別案件を load すると前案件の履歴を捨てる", async () => {
+    useProjectNoteStore.setState({
+      note: { ...emptyNote },
+      history: [{ id: "h1", project_id: "p1", ai_md: "x", replaced_at: "" }],
+    });
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote, project_id: "p2" });
+    await useProjectNoteStore.getState().load("p2");
+    expect(useProjectNoteStore.getState().history).toEqual([]);
+  });
+
   it("editAi は ai_md を更新し ai_edited を true にする", async () => {
     vi.mocked(projectNoteApi.fetchNote).mockResolvedValue(emptyNote);
     await useProjectNoteStore.getState().load("p1");
