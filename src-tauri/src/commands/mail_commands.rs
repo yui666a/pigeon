@@ -234,14 +234,29 @@ pub async fn mark_read(
     Ok(())
 }
 
+/// サーバー反映（既読・未読・スター）を、`background` なら投げっぱなしで、
+/// そうでなければ完了まで待って実行する。どちらでも失敗はログだけで、DB の更新は
+/// 戻さない（次回同期のフラグ再同期で収束する）。
+pub(crate) async fn run_server_push(
+    background: bool,
+    push: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    if background {
+        tauri::async_runtime::spawn(push);
+    } else {
+        push.await;
+    }
+}
+
 /// mark_read の本体（Ctx 非依存な service 関数。use case と command が共用）。
 /// DB 更新と資格情報の解決は同期的に行い、IMAP への \Seen 反映のみ
-/// バックグラウンドでベストエフォート実行する。
+/// ベストエフォートで実行する（`background` は run_server_push を参照）。
 pub(crate) async fn mark_read_service(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
     account_id: &str,
     mail_id: &str,
+    background: bool,
 ) -> Result<(), AppError> {
     let (folder, uid) = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
 
@@ -255,7 +270,7 @@ pub(crate) async fn mark_read_service(
 
     // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
     let mail_id = mail_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    run_server_push(background, async move {
         if let Err(e) = push_flag_remote(
             &account,
             &auth_type,
@@ -272,7 +287,8 @@ pub(crate) async fn mark_read_service(
                 mail_id, uid, e
             );
         }
-    });
+    })
+    .await;
     Ok(())
 }
 
