@@ -47,6 +47,7 @@ describe("ComposeModal", () => {
       attachments: [],
       sending: false,
       replyToMailId: null,
+      accountId: "acc1",
     });
     useAccountStore.setState({
       accounts: [makeAccount()],
@@ -71,6 +72,12 @@ describe("ComposeModal", () => {
     expect(
       screen.getByRole("button", { name: "キャンセル" }),
     ).toBeInTheDocument();
+  });
+
+  it("送信元アカウントのアドレスを From に表示する", () => {
+    useComposeStore.setState({ isOpen: true });
+    render(<ComposeModal />);
+    expect(screen.getByTestId("compose-from")).toHaveTextContent("me@example.com");
   });
 
   it("shows prefilled values from the store", () => {
@@ -143,8 +150,7 @@ describe("ComposeModal", () => {
   });
 
   it("disables 送信 when no account is selected", () => {
-    useAccountStore.setState({ selectedAccountId: null });
-    useComposeStore.setState({ isOpen: true, to: "a@ex.com" });
+    useComposeStore.setState({ isOpen: true, to: "a@ex.com", accountId: null });
     render(<ComposeModal />);
     expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
   });
