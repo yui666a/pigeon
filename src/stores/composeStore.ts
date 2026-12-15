@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { Draft, Mail, SendMailRequest } from "../types/mail";
 import type { ComposeAttachment, ComposeMode } from "../types/compose";
 import { mailApi } from "../api/mailApi";
@@ -35,7 +36,10 @@ interface ComposeState {
   draftId: string | null;
   openCompose: (mode: ComposeMode, sourceMail?: Mail | null) => void;
   openComposeFromDraft: (draft: Draft) => void;
+  /** 下書きとして保存して閉じる。保存に失敗したら閉じず入力を保持する */
   closeCompose: () => Promise<void>;
+  /** 下書きを保存せずに閉じる。入力があれば確認する */
+  discardCompose: () => Promise<void>;
   setField: (field: ComposeField, value: string) => void;
   /** 本文形式を切り替える（rich⇔plain で body の表現を相互変換する） */
   setFormat: (format: ComposeFormat) => void;
@@ -64,6 +68,9 @@ function findAccount(id: string | null) {
 function selectedAccount() {
   return findAccount(useAccountStore.getState().selectedAccountId);
 }
+
+/** closeCompose の再入ガード */
+let closing = false;
 
 export const useComposeStore = create<ComposeState>((set, get) => ({
   isOpen: false,
@@ -113,30 +120,56 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   },
 
   closeCompose: async () => {
-    const account = findAccount(get().accountId);
-    const { to, cc, bcc, subject, body, format, replyToMailId, draftId } = get();
-    const hasInput = [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
+    // Esc 連打などで下書き保存が並走すると、draftId 確定前に二重保存されて下書きが重複する
+    if (closing) return;
+    closing = true;
+    try {
+      const account = findAccount(get().accountId);
+      const { to, cc, bcc, subject, body, format, replyToMailId, draftId, attachments } = get();
+      const hasInput = [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
 
-    if (account && hasInput) {
-      // v1: 下書きはプレーンで保存する（drafts テーブルは body_text のみ）。
-      // リッチ本文は plain に落として保存する
-      const bodyForDraft = format === "rich" ? htmlToPlain(body) : body;
-      const saved = await useDraftStore.getState().saveDraft({
-        id: draftId,
-        account_id: account.id,
-        to_addr: to,
-        cc_addr: cc,
-        bcc_addr: bcc,
-        subject,
-        body_text: bodyForDraft,
-        in_reply_to: replyToMailId,
-      });
-      // 保存失敗時（saved === null）は draftId を維持し、次回クローズ時に再試行させる
-      if (saved) {
-        set({ draftId: saved.id });
+      // 下書きには添付が保存されないため、添付があるまま閉じるときは明示的に確認する
+      if (attachments.length > 0) {
+        const ok = await ask(
+          "添付ファイルは下書きに保存されず、閉じると失われます。閉じますか？",
+          { kind: "warning" },
+        );
+        if (!ok) return;
       }
-    }
 
+      if (account && hasInput) {
+        // v1: 下書きはプレーンで保存する（drafts テーブルは body_text のみ）。
+        // リッチ本文は plain に落として保存する
+        const bodyForDraft = format === "rich" ? htmlToPlain(body) : body;
+        const saved = await useDraftStore.getState().saveDraft({
+          id: draftId,
+          account_id: account.id,
+          to_addr: to,
+          cc_addr: cc,
+          bcc_addr: bcc,
+          subject,
+          body_text: bodyForDraft,
+          in_reply_to: replyToMailId,
+        });
+        // 保存失敗時（saved === null）は閉じない。閉じると入力が失われる（トーストは通知済み）
+        if (!saved) return;
+      }
+
+      set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
+    } finally {
+      closing = false;
+    }
+  },
+
+  discardCompose: async () => {
+    const { to, cc, bcc, subject, body, attachments } = get();
+    const hasInput =
+      attachments.length > 0 ||
+      [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
+    if (hasInput) {
+      const ok = await ask("入力内容を破棄しますか？", { kind: "warning" });
+      if (!ok) return;
+    }
     set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
   },
 

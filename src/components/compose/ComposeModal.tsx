@@ -44,6 +44,7 @@ export function ComposeModal() {
   const removeAttachment = useComposeStore((s) => s.removeAttachment);
   const send = useComposeStore((s) => s.send);
   const closeCompose = useComposeStore((s) => s.closeCompose);
+  const discardCompose = useComposeStore((s) => s.discardCompose);
   const hasAccount = fromEmail !== undefined;
 
   const totalSize = attachments.reduce((sum, a) => sum + a.size, 0);
@@ -86,6 +87,7 @@ export function ComposeModal() {
             disabled={sending}
             className="text-gray-400 hover:text-gray-600 disabled:opacity-40"
             aria-label="閉じる"
+            title="閉じる（下書きとして保存）"
           >
             ✕
           </button>
@@ -231,11 +233,11 @@ export function ComposeModal() {
 
         <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
           <button
-            onClick={() => void closeCompose()}
+            onClick={() => void discardCompose()}
             disabled={sending}
             className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100 disabled:opacity-40"
           >
-            キャンセル
+            破棄
           </button>
           <button
             onClick={() => void send()}

@@ -7,6 +7,8 @@ import type { Account } from "../../types/account";
 import type { Draft, Mail } from "../../types/mail";
 
 const mockInvoke = vi.fn();
+const mockAsk = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: mockAsk }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
@@ -414,6 +416,96 @@ describe("composeStore", () => {
       expect(mockInvoke).toHaveBeenLastCalledWith("save_draft", {
         req: expect.objectContaining({ id: "draft-1" }),
       });
+    });
+  });
+
+  describe("closeCompose の失敗・再入・添付", () => {
+    const saved: Draft = {
+      id: "draft-1", account_id: "acc1", to_addr: "a@ex.com", cc_addr: "", bcc_addr: "",
+      subject: "S", body_text: "B", in_reply_to: null,
+      created_at: "2026-07-13T00:00:00Z", updated_at: "2026-07-13T00:00:00Z",
+    };
+
+    it("下書き保存に失敗したらモーダルを閉じず入力を保持する", async () => {
+      mockInvoke.mockRejectedValue("save failed");
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com", subject: "S", body: "B", draftId: "d0" });
+
+      await useComposeStore.getState().closeCompose();
+
+      const s = useComposeStore.getState();
+      expect(s.isOpen).toBe(true);
+      expect(s.to).toBe("a@ex.com");
+      expect(s.body).toBe("B");
+      expect(s.draftId).toBe("d0");
+    });
+
+    it("同時に 2 回閉じても下書きを 1 回しか保存しない（Esc 連打で重複しない）", async () => {
+      let resolve: (v: Draft) => void = () => {};
+      mockInvoke.mockReturnValue(new Promise<Draft>((r) => (resolve = r)));
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com" });
+
+      const first = useComposeStore.getState().closeCompose();
+      const second = useComposeStore.getState().closeCompose();
+      resolve(saved);
+      await Promise.all([first, second]);
+
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "save_draft")).toHaveLength(1);
+    });
+
+    it("添付があるときは確認し、キャンセルされたら閉じない", async () => {
+      mockAsk.mockResolvedValue(false);
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com", attachments: [{ path: "/tmp/a.pdf", name: "a.pdf", size: 1 }] });
+
+      await useComposeStore.getState().closeCompose();
+
+      expect(mockAsk).toHaveBeenCalled();
+      expect(useComposeStore.getState().isOpen).toBe(true);
+      expect(mockInvoke).not.toHaveBeenCalledWith("save_draft", expect.anything());
+    });
+
+    it("添付だけの作成でも確認なしに無通知で破棄しない", async () => {
+      mockAsk.mockResolvedValue(false);
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ attachments: [{ path: "/tmp/a.pdf", name: "a.pdf", size: 1 }] });
+
+      await useComposeStore.getState().closeCompose();
+
+      expect(mockAsk).toHaveBeenCalled();
+      expect(useComposeStore.getState().isOpen).toBe(true);
+    });
+  });
+
+  describe("discardCompose", () => {
+    it("下書きを保存せずに閉じて入力を消す", async () => {
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com" });
+      mockAsk.mockResolvedValue(true);
+
+      await useComposeStore.getState().discardCompose();
+
+      expect(mockInvoke).not.toHaveBeenCalledWith("save_draft", expect.anything());
+      expect(useComposeStore.getState().isOpen).toBe(false);
+      expect(useComposeStore.getState().to).toBe("");
+    });
+
+    it("入力があるとき確認でキャンセルされたら閉じない", async () => {
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com" });
+      mockAsk.mockResolvedValue(false);
+
+      await useComposeStore.getState().discardCompose();
+
+      expect(useComposeStore.getState().isOpen).toBe(true);
+    });
+
+    it("入力が空なら確認なしで閉じる", async () => {
+      useComposeStore.getState().openCompose("new");
+      await useComposeStore.getState().discardCompose();
+      expect(mockAsk).not.toHaveBeenCalled();
+      expect(useComposeStore.getState().isOpen).toBe(false);
     });
   });
 
