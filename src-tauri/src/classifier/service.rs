@@ -464,7 +464,9 @@ pub fn apply_result(
     // assign や、割り当て行を作らない create / unclassified もここでしか
     // 観測できない（設計: 2026-07-20-classification-observability-design.md）
     // LLM 待ちの間にユーザーが振り分け・移動したメールは AI の結果で上書きしない。
-    // DB ロック内で確かめてから書くので、確認と書き込みの間に割り込まれない
+    // DB ロック内で確かめてから書くので、確認と書き込みの間に割り込まれない。
+    // 反映しなかった判断は判断ログにも残さない（persisted の分析に、競合で
+    // 捨てた判断を混ぜない）
     if !assignments::is_unclassified(conn, mail_id)? {
         return Ok(not_classifiable(result.confidence));
     }

@@ -108,8 +108,10 @@ pub(crate) fn reassign_with_correction(
 pub fn reject_classification(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     // 割り当て解除と除外トゥームストーンの記録を原子的に行う
     let tx = conn.unchecked_transaction()?;
+    // 却下できるのは AI の割り当てだけ。却下ボタンは提案の表示が古いまま押せるので、
+    // その間に手で振り分けた割り当てを消さない
     let affected = tx.execute(
-        "DELETE FROM mail_project_assignments WHERE mail_id = ?1",
+        "DELETE FROM mail_project_assignments WHERE mail_id = ?1 AND assigned_by = 'ai'",
         params![mail_id],
     )?;
     if affected == 0 {
@@ -781,6 +783,24 @@ mod tests {
         let unclassified = get_unclassified_mails(&conn, "acc1").unwrap();
         assert_eq!(unclassified.len(), 1);
         assert_eq!(unclassified[0].id, "m1");
+    }
+
+    #[test]
+    fn test_reject_does_not_remove_manual_assignment() {
+        // 提案が出たまま手で振り分けたメールを却下しても、手動の割り当ては消さない
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_mail(
+            &conn,
+            &make_mail("m1", "acc1", "Subject", "2026-04-13T10:00:00"),
+        );
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+
+        assert!(matches!(
+            reject_classification(&conn, "m1"),
+            Err(AppError::MailNotFound(_))
+        ));
+        assert!(get_assignment_info(&conn, "m1").unwrap().is_some());
     }
 
     #[test]
