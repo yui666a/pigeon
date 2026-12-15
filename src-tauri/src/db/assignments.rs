@@ -420,6 +420,10 @@ pub fn move_mail_to_project(
 /// その案件へ自動的に追従割り当てする。スレッド仲間が複数の異なる案件に割り当てられている
 /// 場合は曖昧なので追従しない。
 ///
+/// 追従元にするのは、ユーザーが割り当てたものと、確信度が自動割り当ての閾値以上の
+/// AI 割り当てだけ。要確認（⚠）の推測や、追従で入った割り当て（確信度なし）から
+/// 広げると、確認を経ない推測がスレッド全体と将来の返信へ伝わる。
+///
 /// 判定は `mails::build_threads` と同じロジック（In-Reply-To/References + 件名フォールバック）
 /// をアカウント全フォルダのメールに対して適用する。設計:
 /// docs/archive/specs/2026-07-13-thread-follow-classify-design.md
@@ -446,12 +450,15 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
     let tx = conn.unchecked_transaction()?;
     let mut followed = Vec::new();
     for mail_ids in &thread_mail_ids {
-        let assigned_projects: HashSet<&String> =
+        let assignments: Vec<&Assignment> =
             mail_ids.iter().filter_map(|id| assigned.get(id)).collect();
+        let assigned_projects: HashSet<&String> =
+            assignments.iter().map(|a| &a.project_id).collect();
 
         // ちょうど1件の案件に統一されているスレッドのみ追従する。
-        // 0件（誰も割り当てられていない）や複数件（曖昧）は対象外
-        if assigned_projects.len() != 1 {
+        // 0件（誰も割り当てられていない）や複数件（曖昧）は対象外。
+        // 曖昧さの判定には要確認の割り当ても含める（追従元にならなくても別案件の候補）
+        if assigned_projects.len() != 1 || !assignments.iter().any(|a| a.is_follow_source()) {
             continue;
         }
         let target_project = match assigned_projects.into_iter().next() {
@@ -473,21 +480,46 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
     Ok(followed)
 }
 
-/// アカウント配下メールの割り当てを一括で読み出す（mail_id → project_id）。
+/// スレッド追従の判定に使う割り当ての要約。
+struct Assignment {
+    project_id: String,
+    assigned_by: String,
+    confidence: Option<f64>,
+}
+
+impl Assignment {
+    fn is_follow_source(&self) -> bool {
+        self.assigned_by == "user"
+            || self
+                .confidence
+                .is_some_and(|c| c >= crate::classifier::service::CONFIDENCE_AUTO_ASSIGN)
+    }
+}
+
+/// アカウント配下メールの割り当てを一括で読み出す（mail_id → 割り当て）。
 /// `auto_follow_threads` がメール毎に `get_assignment_info` を発行する N+1 を
 /// 避けるための先読み用。
 fn get_assignment_map_by_account(
     conn: &Connection,
     account_id: &str,
-) -> Result<HashMap<String, String>, AppError> {
+) -> Result<HashMap<String, Assignment>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT mpa.mail_id, mpa.project_id
+        "SELECT mpa.mail_id, mpa.project_id, mpa.assigned_by, mpa.confidence
          FROM mail_project_assignments mpa
          JOIN mails m ON m.id = mpa.mail_id
          WHERE m.account_id = ?1",
     )?;
     let map = stmt
-        .query_map(params![account_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![account_id], |row| {
+            Ok((
+                row.get(0)?,
+                Assignment {
+                    project_id: row.get(1)?,
+                    assigned_by: row.get(2)?,
+                    confidence: row.get(3)?,
+                },
+            ))
+        })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     Ok(map)
 }
@@ -1312,6 +1344,77 @@ mod tests {
 
         let info = get_assignment_info(&conn, "m2").unwrap().unwrap();
         assert_eq!(info.0, "proj1");
+    }
+
+    /// m1 と、その返信 m2 を入れる。
+    fn insert_reply_pair(conn: &Connection) {
+        let mut m1 = make_mail("m1", "acc1", "Re: Test", "2026-04-13T10:00:00");
+        m1.message_id = "<m1@example.com>".into();
+        let mut m2 = make_mail("m2", "acc1", "Re: Test", "2026-04-13T11:00:00");
+        m2.in_reply_to = Some("<m1@example.com>".into());
+        insert_mail(conn, &m1);
+        insert_mail(conn, &m2);
+    }
+
+    #[test]
+    fn test_auto_follow_only_from_confirmed_or_confident_assignment() {
+        // 要確認（0.4〜0.7）の AI の推測や、追従で入った割り当て（確信度なし）は
+        // 追従元にしない。確認なしにスレッド全体と将来の返信へ広げない
+        for (assigned_by, confidence, follows) in [
+            ("ai", Some(0.55), false),
+            ("ai", None, false),
+            ("ai", Some(0.7), true),
+            ("ai", Some(0.9), true),
+            ("user", Some(1.0), true),
+            ("user", None, true),
+        ] {
+            let conn = setup_db();
+            create_project(&conn, "proj1", "acc1", "Project Alpha");
+            insert_reply_pair(&conn);
+            assign_mail(&conn, "m1", "proj1", assigned_by, confidence).unwrap();
+
+            let followed = auto_follow_threads(&conn, "acc1").unwrap();
+
+            assert_eq!(
+                !followed.is_empty(),
+                follows,
+                "{assigned_by} {confidence:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_auto_follow_skips_when_uncertain_assignment_points_elsewhere() {
+        // 要確認の割り当ては追従元にならなくても、別案件の候補として曖昧さの判定に入る
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        create_project(&conn, "proj2", "acc1", "Project Beta");
+        insert_reply_pair(&conn);
+        let mut m3 = make_mail("m3", "acc1", "Re: Test", "2026-04-13T12:00:00");
+        m3.in_reply_to = Some("<m1@example.com>".into());
+        insert_mail(&conn, &m3);
+        assign_mail(&conn, "m1", "proj1", "ai", Some(0.9)).unwrap();
+        assign_mail(&conn, "m2", "proj2", "ai", Some(0.55)).unwrap();
+
+        assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_auto_follow_continues_from_source_alongside_followed_mails() {
+        // 追従元と追従済み（確信度なし）が同じ案件に混在するスレッドへ、新しい返信が追従する
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_reply_pair(&conn);
+        let mut m3 = make_mail("m3", "acc1", "Re: Test", "2026-04-13T12:00:00");
+        m3.in_reply_to = Some("<m1@example.com>".into());
+        insert_mail(&conn, &m3);
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+        assign_mail(&conn, "m2", "proj1", "ai", None).unwrap();
+
+        assert_eq!(
+            auto_follow_threads(&conn, "acc1").unwrap(),
+            vec!["m3".to_string()]
+        );
     }
 
     #[test]
