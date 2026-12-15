@@ -29,5 +29,6 @@ export interface CreateAccountRequest {
   smtp_host: string;
   smtp_port: number;
   auth_type: "plain" | "oauth2";
+  provider: AccountProvider;
   password: string;
 }

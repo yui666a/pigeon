@@ -16,7 +16,8 @@ interface AccountState {
   oauthError: string | null;
   reauthAccountId: string | null;
   fetchAccounts: () => Promise<void>;
-  createAccount: (req: CreateAccountRequest) => Promise<void>;
+  /** 成功したか。失敗時はトーストで通知済みで、呼び出し側はフォームを開いたままにする */
+  createAccount: (req: CreateAccountRequest) => Promise<boolean>;
   removeAccount: (id: string) => Promise<void>;
   selectAccount: (id: string | null) => void;
   startOAuth: (provider: string) => Promise<void>;
@@ -49,12 +50,21 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     set({ loading: true });
     try {
       await accountApi.createAccount(req);
-      const accounts = await accountApi.fetchAccounts();
-      set({ accounts, loading: false });
     } catch (e) {
       set({ loading: false });
       useErrorStore.getState().addError(errorMessage(e));
+      return false;
     }
+    // 作成後の再取得に失敗しても作成自体は成功している。false を返すと
+    // フォームが残り、再送信で二重作成になる
+    try {
+      set({ accounts: await accountApi.fetchAccounts() });
+    } catch (e) {
+      useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      set({ loading: false });
+    }
+    return true;
   },
 
   removeAccount: async (id) => {
@@ -62,7 +72,11 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     try {
       await accountApi.removeAccount(id);
       const accounts = await accountApi.fetchAccounts();
-      set({ accounts, loading: false, selectedAccountId: null });
+      set((s) => ({
+        accounts,
+        loading: false,
+        selectedAccountId: s.selectedAccountId === id ? null : s.selectedAccountId,
+      }));
     } catch (e) {
       set({ loading: false });
       useErrorStore.getState().addError(errorMessage(e));

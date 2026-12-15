@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { useBulkActions } from "../hooks/useBulkActions";
 import { useMailStore } from "../stores/mailStore";
 import { useSelectionStore } from "../stores/selectionStore";
 import type { Mail, Thread } from "../types/mail";
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(() => Promise.resolve(null)),
 }));
@@ -56,7 +58,7 @@ describe("useBulkActions", () => {
     vi.clearAllMocks();
     useMailStore.setState({ bulkDeleteMails, bulkArchiveMails, bulkMoveMails });
     useSelectionStore.setState({ selectedThreadIds: new Set(["t1"]) });
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.mocked(ask).mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -72,8 +74,9 @@ describe("useBulkActions", () => {
 
     await act(() => result.current.handleBulkDelete());
 
-    expect(window.confirm).toHaveBeenCalledWith(
+    expect(ask).toHaveBeenCalledWith(
       "選択した 1 スレッドを削除しますか？サーバーにゴミ箱があればゴミ箱へ移動し、無い場合は完全に削除されます。",
+      expect.objectContaining({ kind: "warning" }),
     );
     expect(bulkDeleteMails).toHaveBeenCalledWith("acc1", ["m1", "m2"]);
     expect(useSelectionStore.getState().selectedThreadIds.size).toBe(0);
@@ -81,7 +84,7 @@ describe("useBulkActions", () => {
   });
 
   it("確認ダイアログでキャンセルすると削除しない", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(false);
+    vi.mocked(ask).mockResolvedValue(false);
     const reload = vi.fn();
     const { result } = renderHook(() =>
       useBulkActions({ accountId: "acc1", threads, reload }),
@@ -102,7 +105,7 @@ describe("useBulkActions", () => {
 
     await act(() => result.current.handleBulkArchive());
 
-    expect(window.confirm).not.toHaveBeenCalled();
+    expect(ask).not.toHaveBeenCalled();
     expect(bulkArchiveMails).toHaveBeenCalledWith("acc1", ["m1", "m2"]);
     expect(useSelectionStore.getState().selectedThreadIds.size).toBe(0);
     expect(reload).toHaveBeenCalledTimes(1);

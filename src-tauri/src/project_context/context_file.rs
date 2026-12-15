@@ -4,6 +4,9 @@ use std::path::Path;
 pub const AUTO_MARKER: &str = "<!-- pigeon:auto -->";
 pub const MAX_CACHED_CONTEXT_CHARS: usize = 800;
 const FILE_NAME: &str = "PIGEON-CONTEXT.md";
+/// ユーザー欄が空のときに書き出すひな形の説明行。取り込み時にノート本文と区別するために公開する。
+pub const USER_SECTION_TEMPLATE_NOTE: &str =
+    "（ここから上は自由記入欄です。Pigeon は書き換えません）";
 
 /// マーカーで (ユーザー欄, auto部) に分割する。マーカー無しは (全文, None)。
 /// 複数マーカーは最初のものを正とする（スペック§3 更新規約）。
@@ -22,10 +25,7 @@ pub fn split_at_marker(content: &str) -> (String, Option<String>) {
 pub fn upsert_auto_section(existing: Option<&str>, project_name: &str, auto_body: &str) -> String {
     let user_section = match existing {
         Some(content) => split_at_marker(content).0,
-        None => format!(
-            "# {}\n\n（ここから上は自由記入欄です。Pigeon は書き換えません）\n\n",
-            project_name
-        ),
+        None => format!("# {project_name}\n\n{USER_SECTION_TEMPLATE_NOTE}\n\n"),
     };
     let user_trimmed = user_section.trim_end();
     format!(
@@ -67,6 +67,15 @@ pub fn read_context_file(dir: &Path) -> Result<Option<String>, AppError> {
             e
         ))),
     }
+}
+
+/// PIGEON-CONTEXT.md を PIGEON-CONTEXT.md.bak へ複製する（既存の .bak は置き換える）。
+pub fn backup_context_file(dir: &Path) -> Result<(), AppError> {
+    let path = dir.join(FILE_NAME);
+    let backup = dir.join(format!("{FILE_NAME}.bak"));
+    std::fs::copy(&path, &backup)
+        .map(|_| ())
+        .map_err(|e| AppError::DirectoryScan(format!("{}: {}", backup.display(), e)))
 }
 
 pub fn write_context_file(dir: &Path, content: &str) -> Result<(), AppError> {

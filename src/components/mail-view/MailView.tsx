@@ -8,6 +8,7 @@ import { MailBody } from "./MailBody";
 import { MailActions } from "./MailActions";
 import { ClassifyApprovalBar } from "./ClassifyApprovalBar";
 import { EmptyState } from "../common/EmptyState";
+import { useViewingProjectId } from "../../utils/viewingProject";
 import { needsConfirmation } from "../../utils/classifyConfidence";
 import type { Mail } from "../../types/mail";
 
@@ -16,7 +17,7 @@ export function MailView() {
   const selectedMail = useMailStore((s) => s.selectedMail);
   const selectMail = useMailStore((s) => s.selectMail);
   const projects = useProjectStore((s) => s.projects);
-  const selectedProjectId = useProjectStore((s) => s.selectedProjectId);
+  const viewingProjectId = useViewingProjectId();
   const approveClassification = useClassifyStore((s) => s.approveClassification);
   const [confirmingMailId, setConfirmingMailId] = useState<string | null>(null);
 
@@ -32,7 +33,7 @@ export function MailView() {
   const showApprovalBar = canConfirm && confirmingMailId === mail.id;
   // 割り当て先は案件ビューなら選択中の案件。INBOX 等では確定先が一意に
   // 決まらないため「修正する」で明示的に選ばせる
-  const currentProjectId = selectedProjectId ?? "";
+  const currentProjectId = viewingProjectId ?? "";
 
   const approvalBar = showApprovalBar ? (
     <ClassifyApprovalBar

@@ -25,6 +25,53 @@ describe("accountStore", () => {
     });
   });
 
+  describe("createAccount", () => {
+    const req = {
+      name: "n", email: "e@example.com", imap_host: "i", imap_port: 993,
+      smtp_host: "s", smtp_port: 587, auth_type: "plain" as const,
+      provider: "other" as const, password: "pw",
+    };
+
+    it("成功すると true を返す", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        Promise.resolve(cmd === "get_accounts" ? [] : null),
+      );
+      expect(await useAccountStore.getState().createAccount(req)).toBe(true);
+    });
+
+    it("作成後の再取得だけ失敗しても true を返す（二重作成を防ぐ）", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "get_accounts" ? Promise.reject("fetch failed") : Promise.resolve(null),
+      );
+      expect(await useAccountStore.getState().createAccount(req)).toBe(true);
+    });
+
+    it("失敗すると false を返し、呼び出し側がフォームを閉じずに済む", async () => {
+      mockInvoke.mockRejectedValue("boom");
+      expect(await useAccountStore.getState().createAccount(req)).toBe(false);
+    });
+  });
+
+  describe("removeAccount", () => {
+    beforeEach(() => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        Promise.resolve(cmd === "get_accounts" ? [] : null),
+      );
+    });
+
+    it("選択中でないアカウントを削除しても選択は維持する", async () => {
+      useAccountStore.setState({ selectedAccountId: "keep" });
+      await useAccountStore.getState().removeAccount("other");
+      expect(useAccountStore.getState().selectedAccountId).toBe("keep");
+    });
+
+    it("選択中のアカウントを削除すると選択を外す", async () => {
+      useAccountStore.setState({ selectedAccountId: "gone" });
+      await useAccountStore.getState().removeAccount("gone");
+      expect(useAccountStore.getState().selectedAccountId).toBeNull();
+    });
+  });
+
   describe("handleOAuthCallback", () => {
     it("sets oauthStatus to 'success' when the callback succeeds", async () => {
       mockInvoke.mockImplementation((cmd: unknown) => {
