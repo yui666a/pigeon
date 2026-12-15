@@ -8,6 +8,23 @@ use crate::search_normalize::{normalize_for_search, normalize_with_offsets};
 /// マッチ位置の前後に残す最大文字数
 const CONTEXT_CHARS: usize = 30;
 
+/// スニペットは `<b>` ハイライトを含む HTML としてフロントが描画するため、
+/// 原文（メール本文・件名）由来の文字は必ずエスケープしてから連結する。
+pub fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn make_snippet(original: &str, query: &str) -> Option<String> {
     let norm_query = normalize_for_search(query);
     if norm_query.is_empty() {
@@ -48,11 +65,11 @@ pub fn make_snippet(original: &str, query: &str) -> Option<String> {
     if head_truncated {
         snippet.push_str("...");
     }
-    snippet.push_str(&prefix);
+    snippet.push_str(&escape_html(&prefix));
     snippet.push_str("<b>");
-    snippet.push_str(matched);
+    snippet.push_str(&escape_html(matched));
     snippet.push_str("</b>");
-    snippet.push_str(&suffix);
+    snippet.push_str(&escape_html(&suffix));
     if tail_truncated {
         snippet.push_str("...");
     }
@@ -95,6 +112,29 @@ mod tests {
             make_snippet("サトーの端末", "さとー"),
             Some("<b>サトー</b>の端末".into())
         );
+    }
+
+    #[test]
+    fn test_original_text_is_html_escaped_around_highlight() {
+        // メール本文由来の < > & " はタグや属性として解釈されないようエスケープする
+        let snip = make_snippet(
+            r#"Taro <taro@x> & <b style="a">見積もり</b> "q""#,
+            "見積もり",
+        )
+        .unwrap();
+        assert!(snip.contains("Taro &lt;taro@x&gt; &amp; &lt;b style=&quot;a&quot;&gt;<b>見積もり</b>&lt;/b&gt; &quot;q&quot;"));
+        assert!(!snip.contains("<taro"));
+    }
+
+    #[test]
+    fn test_matched_text_is_escaped_too() {
+        let snip = make_snippet("a <script> b", "<script>").unwrap();
+        assert_eq!(snip, "a <b>&lt;script&gt;</b> b");
+    }
+
+    #[test]
+    fn test_escape_html_escapes_markup_characters() {
+        assert_eq!(escape_html(r#"<&>"'"#), "&lt;&amp;&gt;&quot;&#39;");
     }
 
     #[test]
