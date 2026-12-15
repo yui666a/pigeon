@@ -171,17 +171,16 @@ fn compute_thread_groups<T: ThreadSource>(items: &[T]) -> Vec<Vec<usize>> {
     // 同じ正規化件名で、やり取りの相手が重なる先行メールのうち最初のものと結合する。
     // 照合先はヘッダの有無を問わない。件名が無い（空・"(no subject)"）メールは
     // 話題の手がかりにならないので対象外。
-    let normalized: Vec<String> = items
-        .iter()
-        .map(|m| normalize_subject(m.subject()))
-        .collect();
-    //
     // 「やり取りの相手が重なる」は、送信者が同じで宛先が 1 人以上重なるか、互いの送信者が
     // 相手の宛先に入っていること。「送受信者が 1 人でも重なる」にしないのは、受信メールの
     // 宛先には必ず自分が入り、別々の送信者からの同じ件名が全部つながってしまうため
     // （自分のアドレスはこのモジュールでは分からない）。
     // どちらも（件名, 送信者, 宛先の 1 人）→ 初出添字の索引で引けるので、同じ件名の
     // 先行メールを総当たりしない。
+    let normalized: Vec<String> = items
+        .iter()
+        .map(|m| normalize_subject(m.subject()))
+        .collect();
     let correspondents: Vec<Correspondents> = items.iter().map(Correspondents::of).collect();
     let mut first_by_key: HashMap<(&str, &str, &str), usize> = HashMap::new();
     for i in 0..items.len() {
