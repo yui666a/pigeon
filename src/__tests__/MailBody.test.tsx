@@ -64,6 +64,20 @@ describe("MailBody", () => {
     ).toBeInTheDocument();
   });
 
+  it("サイズ上限を超えて本文を取得していないメールではその旨を表示する", () => {
+    render(
+      <MailBody
+        mail={makeMail({ body_text: null, has_attachments: true, raw_size: 30 * 1024 * 1024 })}
+      />,
+    );
+    expect(screen.getByText(/本文を取得していません/)).toBeInTheDocument();
+  });
+
+  it("上限以下のメールには本文未取得の表示を出さない", () => {
+    render(<MailBody mail={makeMail({ raw_size: 1024 })} />);
+    expect(screen.queryByText(/本文を取得していません/)).not.toBeInTheDocument();
+  });
+
   it("添付がないメールでは添付セクションを表示しない", () => {
     render(<MailBody mail={makeMail({ has_attachments: false })} />);
     expect(
