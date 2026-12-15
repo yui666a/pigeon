@@ -54,7 +54,7 @@ function App() {
             <summary className="cursor-pointer px-2 py-1 text-sm font-semibold">
               案件ノート
             </summary>
-            <ProjectNotePanel projectId={selectedProjectId} />
+            <ProjectNotePanel key={selectedProjectId} projectId={selectedProjectId} />
           </details>
         )}
         <div className="min-h-0 flex-1">
