@@ -52,4 +52,6 @@ pub struct ProjectContext {
     pub inventory_hash: Option<String>,
     pub allow_cloud_context: bool,
     pub generated_at: Option<String>,
+    /// ダイジェストを生成したときの送信ポリシー（`db::project_contexts::DIGEST_*`）。
+    pub digest_policy: Option<String>,
 }

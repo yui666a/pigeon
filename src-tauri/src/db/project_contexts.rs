@@ -2,9 +2,22 @@ use crate::error::AppError;
 use crate::models::directory::ProjectContext;
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// ダイジェストをローカルの生成器で作った。未許可ファイルの内容を含みうる。
+pub const DIGEST_LOCAL: &str = "local";
+/// ダイジェストをクラウドの生成器で、許可ルールを適用して作った。
+pub const DIGEST_CLOUD: &str = "cloud";
+/// 生成時のポリシーが分からない、または許可ルールがその後変わった。
+pub const DIGEST_STALE: &str = "stale";
+
+/// クラウドの分類器へ cached_context を注入してよいか（許可フラグは別に見る）。
+/// ディレクトリ由来のダイジェストを含まない（None）か、クラウドで作ったものだけ。
+pub fn digest_is_cloud_safe(digest_policy: Option<&str>) -> bool {
+    digest_policy.is_none_or(|p| p == DIGEST_CLOUD)
+}
+
 /// project_contexts テーブルの1行を ProjectContext へ変換する共通マッパー。
 /// カラム順は `SELECT project_id, cached_context, context_hash, inventory_hash,
-/// allow_cloud_context, generated_at` に一致させること。
+/// allow_cloud_context, generated_at, digest_policy` に一致させること。
 fn row_to_project_context(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectContext> {
     Ok(ProjectContext {
         project_id: row.get(0)?,
@@ -13,6 +26,7 @@ fn row_to_project_context(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectCo
         inventory_hash: row.get(3)?,
         allow_cloud_context: row.get(4)?,
         generated_at: row.get(5)?,
+        digest_policy: row.get(6)?,
     })
 }
 
@@ -22,7 +36,7 @@ pub fn get_context(
 ) -> Result<Option<ProjectContext>, AppError> {
     conn.query_row(
         "SELECT project_id, cached_context, context_hash, inventory_hash,
-                allow_cloud_context, generated_at
+                allow_cloud_context, generated_at, digest_policy
          FROM project_contexts WHERE project_id = ?1",
         params![project_id],
         row_to_project_context,
@@ -76,6 +90,35 @@ pub fn set_context_hash(
          VALUES (?1, ?2)
          ON CONFLICT(project_id) DO UPDATE SET context_hash = ?2",
         params![project_id, context_hash],
+    )?;
+    Ok(())
+}
+
+pub fn set_digest_policy(
+    conn: &Connection,
+    project_id: &str,
+    digest_policy: Option<&str>,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO project_contexts (project_id, digest_policy)
+         VALUES (?1, ?2)
+         ON CONFLICT(project_id) DO UPDATE SET digest_policy = ?2",
+        params![project_id, digest_policy],
+    )?;
+    Ok(())
+}
+
+/// 許可ルールが変わったディレクトリの案件で、クラウドで作ったダイジェストを stale にする。
+/// 取り消した許可のファイル内容を、作り直すまでクラウドへ注入し続けないため。
+pub fn mark_cloud_digest_stale_for_directory(
+    conn: &Connection,
+    directory_id: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE project_contexts SET digest_policy = ?2
+         WHERE digest_policy = ?3
+           AND project_id = (SELECT project_id FROM project_directories WHERE id = ?1)",
+        params![directory_id, DIGEST_STALE, DIGEST_CLOUD],
     )?;
     Ok(())
 }

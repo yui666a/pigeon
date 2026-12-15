@@ -271,8 +271,9 @@ pub fn archive_project(conn: &Connection, id: &str) -> Result<(), AppError> {
 
 /// Build ProjectSummary list for LLM classification context.
 ///
-/// `for_cloud=true` のときは allow_cloud_context が付いた案件のみ context を注入する
-/// （スペック§5不変条件2）。Ollama（ローカル）は false で全案件注入。
+/// `for_cloud=true` のときは allow_cloud_context が付き、ダイジェストがクラウドで
+/// 作られた（またはディレクトリ由来のダイジェストを含まない）案件のみ context を注入する
+/// （スペック§5不変条件2、ADR 0002）。Ollama（ローカル）は false で全案件注入。
 pub fn build_project_summaries(
     conn: &Connection,
     account_id: &str,
@@ -316,7 +317,13 @@ pub fn build_project_summaries(
         let recent_subjects = assignments::get_recent_subjects(conn, &p.id, 10)?;
         let top_senders = assignments::get_top_senders(conn, &p.id, 5)?;
         let context = crate::db::project_contexts::get_context(conn, &p.id)?
-            .filter(|c| !for_cloud || c.allow_cloud_context)
+            .filter(|c| {
+                !for_cloud
+                    || (c.allow_cloud_context
+                        && crate::db::project_contexts::digest_is_cloud_safe(
+                            c.digest_policy.as_deref(),
+                        ))
+            })
             .and_then(|c| c.cached_context)
             .map(|c| c.chars().take(800).collect::<String>());
         summaries.push(ProjectSummary {
@@ -603,6 +610,35 @@ mod tests {
         crate::db::project_contexts::set_allow_cloud_context(&conn, &p.id, true).unwrap();
         let summaries = build_project_summaries(&conn, "acc1", true).unwrap();
         assert!(summaries[0].context.is_some());
+    }
+
+    #[test]
+    fn test_build_project_summaries_cloud_injects_only_cloud_generated_digest() {
+        // ローカル LLM で作ったダイジェストは未許可ファイルの内容を含みうるので、
+        // 案件を許可していてもクラウドには注入しない
+        use crate::db::project_contexts::{
+            set_digest_policy, DIGEST_CLOUD, DIGEST_LOCAL, DIGEST_STALE,
+        };
+        let conn = setup_db();
+        let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "コンテキスト", "i").unwrap();
+        crate::db::project_contexts::set_allow_cloud_context(&conn, &p.id, true).unwrap();
+
+        for (policy, injected) in [
+            (Some(DIGEST_LOCAL), false),
+            (Some(DIGEST_STALE), false),
+            (Some(DIGEST_CLOUD), true),
+            (None, true),
+        ] {
+            set_digest_policy(&conn, &p.id, policy).unwrap();
+            let cloud = build_project_summaries(&conn, "acc1", true).unwrap();
+            assert_eq!(cloud[0].context.is_some(), injected, "{policy:?}");
+            let local = build_project_summaries(&conn, "acc1", false).unwrap();
+            assert!(
+                local[0].context.is_some(),
+                "ローカルは常に注入する: {policy:?}"
+            );
+        }
     }
 
     #[test]

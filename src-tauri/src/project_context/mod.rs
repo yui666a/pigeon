@@ -33,7 +33,7 @@ pub async fn rescan_project(
     cloud: bool,
 ) -> Result<RescanOutcome, AppError> {
     // --- 1. スナップショット取得（ロック内） ---
-    let (dir, project_name, prev_inventory_hash, rules) = {
+    let (dir, project_name, prev_inventory_hash, prev_digest_policy, rules) = {
         let conn = db.lock().map_err(AppError::lock_err)?;
         let dir = match directories::get_directory_by_project(&conn, project_id)? {
             Some(d) => d,
@@ -46,9 +46,15 @@ pub async fn rescan_project(
             }
         };
         let project = projects::get_project(&conn, project_id)?;
-        let prev = project_contexts::get_context(&conn, project_id)?.and_then(|c| c.inventory_hash);
+        let prev = project_contexts::get_context(&conn, project_id)?;
         let rules = cloud_rules::list_rules(&conn, &dir.id)?;
-        (dir, project.name, prev, rules)
+        (
+            dir,
+            project.name,
+            prev.as_ref().and_then(|c| c.inventory_hash.clone()),
+            prev.and_then(|c| c.digest_policy),
+            rules,
+        )
     };
 
     let root = Path::new(&dir.path);
@@ -86,7 +92,11 @@ pub async fn rescan_project(
     }
 
     // --- 4. 構成不変なら自己修復のみ（md外部編集の取り込み） ---
-    if prev_inventory_hash.as_deref() == Some(scan.inventory_hash.as_str()) {
+    // クラウドでは、ローカルで作った・ポリシー不明のダイジェストを構成が同じでも作り直す
+    // （注入側はそれをクラウドへ送らないので、作り直さないとコンテキストが使われない）。
+    // クラウドで作ったものは許可ファイルの部分集合なので、ローカルではそのまま使う
+    let policy_ok = !cloud || project_contexts::digest_is_cloud_safe(prev_digest_policy.as_deref());
+    if policy_ok && prev_inventory_hash.as_deref() == Some(scan.inventory_hash.as_str()) {
         let conn = db.lock().map_err(AppError::lock_err)?;
         // 正本は project_notes。外部エディタでの md 編集を DB へ取り込んでからキャッシュを再生成する
         crate::project_notes_sync::import_note_from_disk(&conn, project_id)?;
@@ -187,6 +197,12 @@ pub async fn rescan_project(
         }
 
         project_contexts::upsert_generated(&conn, project_id, &cached, &scan.inventory_hash)?;
+        let policy = if cloud {
+            project_contexts::DIGEST_CLOUD
+        } else {
+            project_contexts::DIGEST_LOCAL
+        };
+        project_contexts::set_digest_policy(&conn, project_id, Some(policy))?;
     }
 
     Ok(RescanOutcome {
@@ -568,6 +584,54 @@ mod tests {
             !saw_secret.load(Ordering::SeqCst),
             "cloud=true では未許可ファイルは名前も内容もLLMに渡さない（スペック§5不変条件1）"
         );
+    }
+
+    fn digest_policy(db: &Mutex<rusqlite::Connection>) -> Option<String> {
+        let conn = db.lock().unwrap();
+        crate::db::project_contexts::get_context(&conn, "p1")
+            .unwrap()
+            .and_then(|c| c.digest_policy)
+    }
+
+    #[tokio::test]
+    async fn test_rescan_records_digest_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "公開資料").unwrap();
+        let db = setup(dir.path().to_str().unwrap());
+        rescan_project(&db, &MockGenerator, "p1", false)
+            .await
+            .unwrap();
+        assert_eq!(digest_policy(&db).as_deref(), Some("local"));
+    }
+
+    #[tokio::test]
+    async fn test_cloud_rescan_regenerates_local_digest_even_if_inventory_unchanged() {
+        // ローカルで作ったダイジェストは、構成が同じでもクラウドでは作り直す
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "公開資料").unwrap();
+        let db = setup(dir.path().to_str().unwrap());
+        {
+            let conn = db.lock().unwrap();
+            let d = crate::db::directories::get_directory_by_project(&conn, "p1")
+                .unwrap()
+                .unwrap();
+            crate::db::cloud_rules::set_rule(&conn, &d.id, "file", "public.txt", true).unwrap();
+        }
+        rescan_project(&db, &MockGenerator, "p1", false)
+            .await
+            .unwrap();
+
+        let outcome = rescan_project(&db, &MockGenerator, "p1", true)
+            .await
+            .unwrap();
+
+        assert!(outcome.regenerated);
+        assert_eq!(digest_policy(&db).as_deref(), Some("cloud"));
+        // クラウドで作ったものはローカルでも使えるので、ローカルに戻しても作り直さない
+        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
+            .await
+            .unwrap();
+        assert!(!outcome.regenerated);
     }
 
     #[tokio::test]

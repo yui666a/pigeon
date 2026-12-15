@@ -31,9 +31,10 @@ pub(crate) fn apply_cloud_rule(
     allow: Option<bool>,
 ) -> Result<(), AppError> {
     match allow {
-        Some(allow) => cloud_rules::set_rule(conn, directory_id, scope, relative_path, allow),
-        None => cloud_rules::delete_rule(conn, directory_id, scope, relative_path),
+        Some(allow) => cloud_rules::set_rule(conn, directory_id, scope, relative_path, allow)?,
+        None => cloud_rules::delete_rule(conn, directory_id, scope, relative_path)?,
     }
+    crate::db::project_contexts::mark_cloud_digest_stale_for_directory(conn, directory_id)
 }
 
 #[tauri::command]
@@ -137,6 +138,25 @@ mod tests {
 
         super::apply_cloud_rule(&conn, &dir.id, "file", "a.txt", None).unwrap();
         assert!(cloud_rules::list_rules(&conn, &dir.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_changing_cloud_rule_makes_cloud_digest_stale() {
+        // 許可を取り消したファイルの内容が、作り直すまでクラウドへ注入され続けないようにする
+        use crate::db::project_contexts::{get_context, set_digest_policy, DIGEST_CLOUD};
+        let mut conn = setup_db();
+        conn.execute(
+            "INSERT INTO projects (id, account_id, name) VALUES ('p1', 'acc1', 'P')",
+            [],
+        )
+        .unwrap();
+        let dir = directories::link_directory(&mut conn, "p1", "/tmp/x").unwrap();
+        set_digest_policy(&conn, "p1", Some(DIGEST_CLOUD)).unwrap();
+
+        super::apply_cloud_rule(&conn, &dir.id, "file", "a.txt", Some(false)).unwrap();
+
+        let ctx = get_context(&conn, "p1").unwrap().unwrap();
+        assert_eq!(ctx.digest_policy.as_deref(), Some("stale"));
     }
 
     #[test]
