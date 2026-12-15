@@ -138,4 +138,47 @@ describe("splitRecipients", () => {
     expect(splitRecipients("a@ex.com,, ,")).toEqual(["a@ex.com"]);
     expect(splitRecipients("")).toEqual([]);
   });
+
+  it("does not split on a comma inside a quoted display name", () => {
+    expect(splitRecipients('"Doe, John" <j@ex.com>, b@ex.com')).toEqual([
+      '"Doe, John" <j@ex.com>',
+      "b@ex.com",
+    ]);
+  });
+
+  it("honors escaped quotes inside a quoted display name", () => {
+    expect(splitRecipients('"a \\" , b" <a@ex.com>, c@ex.com')).toEqual([
+      '"a \\" , b" <a@ex.com>',
+      "c@ex.com",
+    ]);
+  });
+});
+
+describe("buildPrefill replyAll with display names", () => {
+  it("keeps a sender whose display name contains a comma as one recipient", () => {
+    const p = buildPrefill(
+      "replyAll",
+      makeMail({
+        from_addr: '"Doe, John" <j@ex.com>',
+        to_addr: "me@example.com, b@ex.com",
+      }),
+      "me@example.com",
+    );
+    expect(splitRecipients(p.to)).toEqual([
+      '"Doe, John" <j@ex.com>',
+      "b@ex.com",
+    ]);
+  });
+
+  it("excludes self by the trailing address, not one inside the display name", () => {
+    const p = buildPrefill(
+      "replyAll",
+      makeMail({
+        from_addr: '"x <me@example.com>" <other@ex.com>',
+        to_addr: "me@example.com",
+      }),
+      "me@example.com",
+    );
+    expect(p.to).toBe('"x <me@example.com>" <other@ex.com>');
+  });
 });
