@@ -81,8 +81,7 @@ export function Sidebar() {
   }, [initDeepLinkListener]);
 
   const handleSubmit = async (req: CreateAccountRequest) => {
-    await createAccount(req);
-    setShowForm(false);
+    if (await createAccount(req)) setShowForm(false);
   };
 
   const handleSelectAccount = (id: string) => {

@@ -15,7 +15,8 @@ interface AccountState {
   oauthError: string | null;
   reauthAccountId: string | null;
   fetchAccounts: () => Promise<void>;
-  createAccount: (req: CreateAccountRequest) => Promise<void>;
+  /** 成功したか。失敗時はトーストで通知済みで、呼び出し側はフォームを開いたままにする */
+  createAccount: (req: CreateAccountRequest) => Promise<boolean>;
   removeAccount: (id: string) => Promise<void>;
   selectAccount: (id: string | null) => void;
   startOAuth: (provider: string) => Promise<void>;
@@ -50,9 +51,11 @@ export const useAccountStore = create<AccountState>((set, get) => ({
       await accountApi.createAccount(req);
       const accounts = await accountApi.fetchAccounts();
       set({ accounts, loading: false });
+      return true;
     } catch (e) {
       set({ loading: false });
       useErrorStore.getState().addError(errorMessage(e));
+      return false;
     }
   },
 

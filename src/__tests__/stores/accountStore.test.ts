@@ -25,6 +25,26 @@ describe("accountStore", () => {
     });
   });
 
+  describe("createAccount", () => {
+    const req = {
+      name: "n", email: "e@example.com", imap_host: "i", imap_port: 993,
+      smtp_host: "s", smtp_port: 587, auth_type: "plain" as const,
+      provider: "other" as const, password: "pw",
+    };
+
+    it("成功すると true を返す", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        Promise.resolve(cmd === "get_accounts" ? [] : null),
+      );
+      expect(await useAccountStore.getState().createAccount(req)).toBe(true);
+    });
+
+    it("失敗すると false を返し、呼び出し側がフォームを閉じずに済む", async () => {
+      mockInvoke.mockRejectedValue("boom");
+      expect(await useAccountStore.getState().createAccount(req)).toBe(false);
+    });
+  });
+
   describe("handleOAuthCallback", () => {
     it("sets oauthStatus to 'success' when the callback succeeds", async () => {
       mockInvoke.mockImplementation((cmd: unknown) => {
