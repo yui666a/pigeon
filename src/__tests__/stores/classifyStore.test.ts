@@ -25,6 +25,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import { useClassifyStore } from "../../stores/classifyStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useMailStore } from "../../stores/mailStore";
+import { useUiStore } from "../../stores/uiStore";
 
 const resetStore = () =>
   useClassifyStore.setState({
@@ -384,6 +385,7 @@ describe("approveClassification", () => {
       selectedMail: thread.mails[0],
     });
     useProjectStore.setState({ selectedProjectId: "p1" });
+    useUiStore.setState({ viewMode: "project" });
 
     await useClassifyStore.getState().approveClassification("m1", "p2");
 
