@@ -66,9 +66,7 @@ pub fn save_project_note_ai(
 }
 
 /// 案件所属メールから AI 要約を生成し、既存要約を履歴へ退避して差し替える。
-/// メール0件の場合は生成せずエラーを返す。クラウド送信可否はフロントから
-/// 受け取らず `is_cloud_provider_configured` でサーバー側から導出する
-/// （`rescan_project_directory` と同じ方針）。
+/// メール0件の場合は生成せずエラーを返す。
 #[tauri::command]
 pub async fn generate_project_note_ai(
     db: State<'_, DbState>,

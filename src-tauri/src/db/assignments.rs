@@ -241,7 +241,7 @@ pub fn get_mails_by_projects(
     // 割り当て注釈（assigned_by / confidence）は MAIL_COLUMNS の直後に並べ、
     // row_to_mail_with_assignment がオフセットで読む
     let sql = format!(
-        "SELECT {}, mpa.assigned_by, mpa.confidence FROM mails m
+        "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
          JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE mpa.project_id IN ({placeholders})
          ORDER BY m.date DESC",
@@ -568,6 +568,7 @@ mod tests {
             uid_confirmed: true,
             assigned_by: None,
             confidence: None,
+            assigned_project_id: None,
         }
     }
 
@@ -598,6 +599,22 @@ mod tests {
         let m2 = result.iter().find(|m| m.id == "m2").unwrap();
         assert_eq!(m2.assigned_by.as_deref(), Some("user"));
         assert_eq!(m2.confidence, None);
+    }
+
+    /// 階層案件の集約表示で「正しい」の確定先を、選択中のノードではなく
+    /// メール自身の割り当て先にするため、割り当て先 project_id も載せる
+    #[test]
+    fn test_get_mails_by_projects_carries_assigned_project_id() {
+        let conn = setup_db();
+        create_project(&conn, "parent", "acc1", "Parent");
+        create_project(&conn, "child", "acc1", "Child");
+        insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
+        assign_mail(&conn, "m1", "child", "ai", Some(0.55)).unwrap();
+
+        let result =
+            get_mails_by_projects(&conn, &["parent".to_string(), "child".to_string()]).unwrap();
+
+        assert_eq!(result[0].assigned_project_id.as_deref(), Some("child"));
     }
 
     #[test]

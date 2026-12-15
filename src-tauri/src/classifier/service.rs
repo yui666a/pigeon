@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use rusqlite::Connection;
 
-use crate::classifier::{factory, LlmClassifier};
+use crate::classifier::LlmClassifier;
 use crate::db::{assignments, mails, projects};
 use crate::error::AppError;
 use crate::models::classifier::{
@@ -166,6 +166,15 @@ impl ClassifyBatches {
         Ok(())
     }
 
+    /// 実行中のまま抜けた（panic・Future の破棄）バッチを破棄する。
+    /// pause 済み（running=false）と finish 済み（エントリなし）には何もしない。
+    fn abandon_if_running(&self, account_id: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(account_id).is_some_and(|e| e.running) {
+            map.remove(account_id);
+        }
+    }
+
     /// キャンセル要求。実行中ならフラグのみ立て（ループが次のメール処理前に
     /// 検知して中断）、停止中（承認待ち）ならバッチを即破棄する。
     pub fn cancel(&self, account_id: &str) -> Result<(), AppError> {
@@ -192,6 +201,20 @@ impl ClassifyBatches {
 /// 1 件分の処理は `classify_one` に委譲するため、LLM 呼び出し中に DB ロックを
 /// 保持しない方針もそのまま維持される（`ClassifyBatches` のロックも
 /// メール間の状態更新時のみ短く取る）。
+/// classify_batch の実行中を表すガード。finish / pause を通らずに抜けたとき
+/// （panic・Future の破棄）に running が残り、再起動まで AlreadyRunning を
+/// 返し続けるのを防ぐ。
+struct RunningBatch<'a> {
+    batches: &'a ClassifyBatches,
+    account_id: &'a str,
+}
+
+impl Drop for RunningBatch<'_> {
+    fn drop(&mut self) {
+        self.batches.abandon_if_running(self.account_id);
+    }
+}
+
 /// 進捗は `on_progress(処理済み件数, キュー全長, 案件に確定割り当てされた mail_id)`
 /// で都度通知する。第3引数は、そのステップで案件へ確定割り当て（Assign）された
 /// メールの ID（フロントが未分類一覧から即座に消すために使う）。確信度不足で
@@ -211,6 +234,10 @@ pub async fn classify_batch(
     })?;
     let Some((queue, start)) = begun else {
         return Ok(ClassifyBatchOutcome::AlreadyRunning);
+    };
+    let _running = RunningBatch {
+        batches,
+        account_id,
     };
 
     let total = queue.len();
@@ -282,10 +309,10 @@ pub async fn classify_one(
                 result: not_classifiable(0.0),
             });
         }
-        // クラウドプロバイダ設定時は allow_cloud_context 許可済み案件のみ
+        // クラウドの分類器には allow_cloud_context 許可済み案件のみ
         // cached_context を注入する（スペック§5不変条件2）。判定は呼び出し元に
         // 任せず、LLM へ送る入力を組むこの場所で強制する
-        let for_cloud = factory::is_cloud_provider_configured(&conn)?;
+        let for_cloud = classifier.is_cloud();
         let project_summaries =
             projects::build_project_summaries(&conn, &mail.account_id, for_cloud)?;
         let corrections =
@@ -864,13 +891,15 @@ mod tests {
     /// 受け取った user_prompt を記録するスタブ（送信境界のテスト用）。
     struct CapturingLlm {
         result: ClassifyResult,
+        cloud: bool,
         prompts: Mutex<Vec<String>>,
     }
 
     impl CapturingLlm {
-        fn returning(result: ClassifyResult) -> Self {
+        fn returning(result: ClassifyResult, cloud: bool) -> Self {
             Self {
                 result,
+                cloud,
                 prompts: Mutex::new(Vec::new()),
             }
         }
@@ -882,6 +911,10 @@ mod tests {
 
     #[async_trait]
     impl TextGenerator for CapturingLlm {
+        fn is_cloud(&self) -> bool {
+            self.cloud
+        }
+
         async fn generate_text(
             &self,
             _system_prompt: &str,
@@ -922,31 +955,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_classify_one_cloud_provider_excludes_unallowed_context_from_prompt() {
-        // クラウドプロバイダ設定では、allow_cloud_context=false の案件の
-        // cached_context をプロンプトに含めない（スペック§5不変条件2）
-        for provider in ["claude", "claude_vertex", "gemini_vertex"] {
-            let db = Mutex::new(setup_db());
-            let pending = PendingClassifications::new();
-            setup_context_boundary(&db, provider, false);
-            let llm = CapturingLlm::returning(unclassified_result());
+    async fn test_classify_one_cloud_classifier_excludes_unallowed_context_from_prompt() {
+        // クラウドの分類器には allow_cloud_context=false の案件の cached_context を
+        // 含めない（スペック§5不変条件2）
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        setup_context_boundary(&db, "claude", false);
+        let llm = CapturingLlm::returning(unclassified_result(), true);
 
-            classify_one(&db, &llm, &pending, "m1").await.unwrap();
+        classify_one(&db, &llm, &pending, "m1").await.unwrap();
 
-            assert!(
-                !llm.captured_prompt().contains(SECRET_CONTEXT),
-                "{provider}: 未許可の案件コンテキストがクラウド向けプロンプトに漏れている"
-            );
-        }
+        assert!(!llm.captured_prompt().contains(SECRET_CONTEXT));
     }
 
     #[tokio::test]
-    async fn test_classify_one_cloud_provider_includes_allowed_context() {
+    async fn test_classify_one_boundary_follows_classifier_not_saved_setting() {
+        // バッチ中に設定が cloud→ollama へ切り替わっても、実際に送る先の
+        // 分類器がクラウドなら未許可コンテキストを含めない
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        setup_context_boundary(&db, "ollama", false);
+        let llm = CapturingLlm::returning(unclassified_result(), true);
+
+        classify_one(&db, &llm, &pending, "m1").await.unwrap();
+
+        assert!(!llm.captured_prompt().contains(SECRET_CONTEXT));
+    }
+
+    #[tokio::test]
+    async fn test_classify_one_cloud_classifier_includes_allowed_context() {
         // allow_cloud_context=true の案件はクラウドでもコンテキストを注入する
         let db = Mutex::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "claude", true);
-        let llm = CapturingLlm::returning(unclassified_result());
+        let llm = CapturingLlm::returning(unclassified_result(), true);
 
         classify_one(&db, &llm, &pending, "m1").await.unwrap();
 
@@ -954,12 +996,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_classify_one_local_provider_includes_all_context() {
-        // ローカル（Ollama）は許可設定に関わらず全コンテキストを注入する（従来挙動）
+    async fn test_classify_one_local_classifier_includes_all_context() {
+        // ローカルの分類器は許可設定に関わらず全コンテキストを注入する
         let db = Mutex::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "ollama", false);
-        let llm = CapturingLlm::returning(unclassified_result());
+        let llm = CapturingLlm::returning(unclassified_result(), false);
 
         classify_one(&db, &llm, &pending, "m1").await.unwrap();
 
@@ -1490,6 +1532,44 @@ mod tests {
         assert!(matches!(
             outcome,
             ClassifyBatchOutcome::Completed { done: 2, total: 2 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_panic_does_not_leave_batch_running() {
+        // async タスク内の panic でもプロセスは生き続ける。running が残ると
+        // そのアカウントの分類は再起動まで AlreadyRunning を返し続ける
+        use futures::FutureExt;
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+            insert_project(&conn, "Proj")
+        };
+
+        // 結果を持たない SeqLlm は最初の分類で panic する
+        let panicking = SeqLlm::new(vec![]);
+        let res = std::panic::AssertUnwindSafe(classify_batch(
+            &db,
+            &panicking,
+            &pending,
+            &batches,
+            "acc1",
+            |_, _, _| {},
+        ))
+        .catch_unwind()
+        .await;
+        assert!(res.is_err());
+
+        let good = SeqLlm::new(vec![assign_result(&proj.id, 0.9); 3]);
+        let outcome = classify_batch(&db, &good, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
         ));
     }
 

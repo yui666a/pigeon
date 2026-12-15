@@ -183,12 +183,13 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
             }
         };
 
-    let mut session = match imap_client::connect(
+    let mut session = match imap_client::connect_with_io_timeout(
         &account.imap_host,
         account.imap_port,
         &auth_type,
         &username,
         &credential,
+        IDLE_REFRESH_INTERVAL + imap_client::IMAP_IO_TIMEOUT,
     )
     .await
     {

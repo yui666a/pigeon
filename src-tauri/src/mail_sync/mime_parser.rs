@@ -69,6 +69,22 @@ fn is_inline_body_part(part: &mail_parser::MessagePart) -> bool {
         .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("text"))
 }
 
+/// `Name <addr>` を組み立てる。表示名に RFC 5322 の specials（`,` `<` `"` など）が
+/// あれば quoted-string にする。そのままだと返信時に宛先リストとして読むとき
+/// 表示名のカンマで割れたり、表示名の `<...>` が宛先として解釈されたりする。
+fn format_mailbox(name: Option<&str>, address: &str) -> String {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return address.to_string();
+    };
+    let needs_quote = name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c));
+    if needs_quote {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\" <{}>", escaped, address)
+    } else {
+        format!("{} <{}>", name, address)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn parse_mime(
     raw: &[u8],
@@ -103,19 +119,19 @@ pub fn parse_mime(
     let from_addr = message
         .from()
         .and_then(|a| a.first())
-        .map(|a| {
-            if let Some(name) = a.name() {
-                format!("{} <{}>", name, a.address().unwrap_or(""))
-            } else {
-                a.address().unwrap_or("").to_string()
-            }
-        })
+        .map(|a| format_mailbox(a.name(), a.address().unwrap_or("")))
         .unwrap_or_default();
 
+    // 返信・全員に返信の宛先に使うため、cc と同じくアドレスだけを全件保存する
     let to_addr = message
         .to()
-        .and_then(|a| a.first())
-        .map(|a| a.address().unwrap_or("").to_string())
+        .map(|addrs| {
+            addrs
+                .iter()
+                .filter_map(|a| a.address())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
         .unwrap_or_default();
 
     let cc_addr = message.cc().and_then(|addrs| {
@@ -167,6 +183,7 @@ pub fn parse_mime(
         // 受信直後のパース結果。案件への割り当てはこの後の分類で決まる
         assigned_by: None,
         confidence: None,
+        assigned_project_id: None,
     })
 }
 
@@ -267,6 +284,48 @@ mod tests {
         let cc = mail.cc_addr.unwrap();
         assert!(cc.contains("cc1@example.com"));
         assert!(cc.contains("cc2@example.com"));
+    }
+
+    #[test]
+    fn test_parse_keeps_every_to_recipient() {
+        // 全員に返信は To 全員を宛先にする。2 人目以降を落とさない
+        let raw = b"From: a@example.com\r\n\
+            To: Bob <b@example.com>, c@example.com\r\n\
+            Subject: x\r\n\
+            \r\n\
+            body";
+        let mail = parse_mime(raw, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert_eq!(mail.to_addr, "b@example.com, c@example.com");
+    }
+
+    #[test]
+    fn test_parse_quotes_display_name_with_comma() {
+        // 表示名のカンマで宛先リストが割れないよう quoted-string にする（RFC 5322）
+        let raw = b"From: \"Doe, John\" <j@example.com>\r\n\
+            To: a@example.com\r\n\
+            Subject: x\r\n\
+            \r\n\
+            body";
+        let mail = parse_mime(raw, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert_eq!(mail.from_addr, "\"Doe, John\" <j@example.com>");
+    }
+
+    #[test]
+    fn test_format_mailbox_quotes_only_when_needed() {
+        assert_eq!(
+            format_mailbox(Some("Alice Smith"), "a@x"),
+            "Alice Smith <a@x>"
+        );
+        assert_eq!(format_mailbox(Some("山田 太郎"), "y@x"), "山田 太郎 <y@x>");
+        assert_eq!(format_mailbox(None, "a@x"), "a@x");
+        assert_eq!(
+            format_mailbox(Some(r#"Evil "x" \ y"#), "e@x"),
+            r#""Evil \"x\" \\ y" <e@x>"#
+        );
+        assert_eq!(
+            format_mailbox(Some("x <attacker@evil>"), "v@x"),
+            r#""x <attacker@evil>" <v@x>"#
+        );
     }
 
     #[test]

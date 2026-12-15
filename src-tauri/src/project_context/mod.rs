@@ -30,8 +30,8 @@ pub async fn rescan_project(
     db: &Mutex<Connection>,
     generator: &dyn TextGenerator,
     project_id: &str,
-    cloud: bool,
 ) -> Result<RescanOutcome, AppError> {
+    let cloud = generator.is_cloud();
     // --- 1. スナップショット取得（ロック内） ---
     let (dir, project_name, prev_inventory_hash, prev_digest_policy, rules) = {
         let conn = db.lock().map_err(AppError::lock_err)?;
@@ -91,16 +91,20 @@ pub async fn rescan_project(
         directories::touch_scanned(&conn, &dir.id)?;
     }
 
-    // --- 4. 構成不変なら自己修復のみ（md外部編集の取り込み） ---
+    // --- 4. 自己修復（md外部編集の取り込み）。構成不変ならここで終わる ---
+    // 取り込みは作り直すかどうかに関係なく毎回行う。この後の早期 return（許可ファイル
+    // 0 件・生成失敗）で取り込まずに終わると、次のノート保存の書き出しで外部の編集が消える
+    {
+        let conn = db.lock().map_err(AppError::lock_err)?;
+        // 正本は project_notes。外部エディタでの md 編集を DB へ取り込んでからキャッシュを再生成する
+        crate::project_notes_sync::import_note_from_disk(&conn, project_id)?;
+        crate::project_notes_sync::refresh_cached_context(&conn, project_id)?;
+    }
     // クラウドでは、ローカルで作った・ポリシー不明のダイジェストを構成が同じでも作り直す
     // （注入側はそれをクラウドへ送らないので、作り直さないとコンテキストが使われない）。
     // クラウドで作ったものは許可ファイルの部分集合なので、ローカルではそのまま使う
     let policy_ok = !cloud || project_contexts::digest_is_cloud_safe(prev_digest_policy.as_deref());
     if policy_ok && prev_inventory_hash.as_deref() == Some(scan.inventory_hash.as_str()) {
-        let conn = db.lock().map_err(AppError::lock_err)?;
-        // 正本は project_notes。外部エディタでの md 編集を DB へ取り込んでからキャッシュを再生成する
-        crate::project_notes_sync::import_note_from_disk(&conn, project_id)?;
-        crate::project_notes_sync::refresh_cached_context(&conn, project_id)?;
         return Ok(RescanOutcome {
             status: "ok".to_string(),
             regenerated: false,
@@ -247,6 +251,20 @@ mod tests {
 
     #[async_trait]
     impl TextGenerator for MockGenerator {
+        fn is_cloud(&self) -> bool {
+            false
+        }
+
+        async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
+            Ok("- 会場: 〇〇ホール".to_string())
+        }
+    }
+
+    /// クラウドの生成器（is_cloud は既定の true）。
+    struct CloudMockGenerator;
+
+    #[async_trait]
+    impl TextGenerator for CloudMockGenerator {
         async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
             Ok("- 会場: 〇〇ホール".to_string())
         }
@@ -256,6 +274,10 @@ mod tests {
 
     #[async_trait]
     impl TextGenerator for FailGenerator {
+        fn is_cloud(&self) -> bool {
+            false
+        }
+
         async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
             Err(AppError::OllamaConnection("down".to_string()))
         }
@@ -278,9 +300,7 @@ mod tests {
         std::fs::write(dir.path().join("香盤表.md"), "第1幕").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "ok");
         assert!(outcome.regenerated);
         assert_eq!(outcome.file_count, 1);
@@ -305,13 +325,9 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        let first = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let first = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(first.regenerated);
-        let second = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let second = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(!second.regenerated, "構成が同じならLLMを呼ばない");
     }
 
@@ -321,9 +337,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         // ユーザーが自由記入欄を編集
         let md_path = dir.path().join("PIGEON-CONTEXT.md");
@@ -333,9 +347,7 @@ mod tests {
 
         // ファイル追加 → 再生成
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         let md = std::fs::read_to_string(&md_path).unwrap();
         assert!(md.contains("会場担当: 伊藤さん"), "ユーザー欄は不可侵");
@@ -349,9 +361,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         let md_path = dir.path().join("PIGEON-CONTEXT.md");
         let md = std::fs::read_to_string(&md_path).unwrap();
@@ -359,9 +369,7 @@ mod tests {
         std::fs::write(&md_path, edited).unwrap();
 
         // ファイル構成は変えず再スキャン → §4 自己修復のみ
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(!outcome.regenerated);
 
         let conn = db.lock().unwrap();
@@ -382,9 +390,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         let first_ai_md = {
             let conn = db.lock().unwrap();
             crate::db::project_notes::get_note(&conn, "p1")
@@ -397,9 +403,7 @@ mod tests {
 
         // 構成変更 → 再生成
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(outcome.regenerated);
 
         let conn = db.lock().unwrap();
@@ -426,21 +430,15 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
 
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
-        let first_outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+        let first_outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(
             !first_outcome.regenerated,
             "inventory_hashが更新されていれば構成不変で再生成しない"
         );
 
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(outcome.regenerated);
 
         let conn = db.lock().unwrap();
@@ -455,15 +453,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         // ディレクトリ消失（外付けHDD未接続を模擬）
         drop(dir);
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "missing");
 
         let conn = db.lock().unwrap();
@@ -481,14 +475,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let db = setup(dir.path().to_str().unwrap());
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
-        let outcome = rescan_project(&db, &FailGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &FailGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "ok");
         assert!(!outcome.regenerated, "LLM失敗時は再生成失敗として扱う");
 
@@ -515,9 +505,7 @@ mod tests {
         let db = setup(dir.path().to_str().unwrap());
 
         // 1回目: 通常に生成させ、PIGEON-CONTEXT.md を作らせておく
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         let context_path = dir.path().join("PIGEON-CONTEXT.md");
         assert!(context_path.exists());
 
@@ -527,7 +515,7 @@ mod tests {
         // ファイル構成を変えて再生成を誘発する
         std::fs::write(dir.path().join("b.txt"), "y").unwrap();
 
-        let result = rescan_project(&db, &MockGenerator, "p1", false).await;
+        let result = rescan_project(&db, &MockGenerator, "p1").await;
 
         // 後始末: 権限を戻さないとテスト自体のtempdir掃除が失敗する
         std::fs::set_permissions(&context_path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -551,9 +539,7 @@ mod tests {
         drop(conn);
 
         // 3回目: 構成を変えずに再スキャン → inventory_hashが進んでいれば自己修復のみ
-        let third = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let third = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(
             !third.regenerated,
             "inventory_hashが更新されていれば同一構成の再スキャンで再生成しない"
@@ -601,7 +587,7 @@ mod tests {
         let spy = SpyGenerator {
             saw_secret: saw_secret.clone(),
         };
-        rescan_project(&db, &spy, "p1", true).await.unwrap();
+        rescan_project(&db, &spy, "p1").await.unwrap();
 
         assert!(
             !saw_secret.load(Ordering::SeqCst),
@@ -617,13 +603,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cloud_rescan_imports_external_edit_even_when_digest_cannot_be_regenerated() {
+        // 許可ファイルが無く作り直せない（stale のまま）案件でも、外部編集の取り込みは行う。
+        // 取り込まないと、次のノート保存の書き出しで外部の編集が消える
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "秘密").unwrap();
+        let db = setup(dir.path().to_str().unwrap());
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
+        {
+            let conn = db.lock().unwrap();
+            crate::db::project_contexts::set_digest_policy(
+                &conn,
+                "p1",
+                Some(crate::db::project_contexts::DIGEST_STALE),
+            )
+            .unwrap();
+        }
+        let path = dir.path().join("PIGEON-CONTEXT.md");
+        let edited = std::fs::read_to_string(&path).unwrap().replacen(
+            "# 春公演",
+            "# 春公演\n外部で書いたメモ",
+            1,
+        );
+        std::fs::write(&path, edited).unwrap();
+
+        rescan_project(&db, &CloudMockGenerator, "p1")
+            .await
+            .unwrap();
+
+        let conn = db.lock().unwrap();
+        let note = crate::db::project_notes::get_note(&conn, "p1")
+            .unwrap()
+            .unwrap();
+        assert!(note.user_md.contains("外部で書いたメモ"));
+    }
+
+    #[tokio::test]
     async fn test_rescan_records_digest_policy() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("public.txt"), "公開資料").unwrap();
         let db = setup(dir.path().to_str().unwrap());
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(digest_policy(&db).as_deref(), Some("local"));
     }
 
@@ -640,20 +660,16 @@ mod tests {
                 .unwrap();
             crate::db::cloud_rules::set_rule(&conn, &d.id, "file", "public.txt", true).unwrap();
         }
-        rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        rescan_project(&db, &MockGenerator, "p1").await.unwrap();
 
-        let outcome = rescan_project(&db, &MockGenerator, "p1", true)
+        let outcome = rescan_project(&db, &CloudMockGenerator, "p1")
             .await
             .unwrap();
 
         assert!(outcome.regenerated);
         assert_eq!(digest_policy(&db).as_deref(), Some("cloud"));
         // クラウドで作ったものはローカルでも使えるので、ローカルに戻しても作り直さない
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(!outcome.regenerated);
     }
 
@@ -672,9 +688,7 @@ mod tests {
         let db = setup(dir.path().to_str().unwrap());
 
         // 修正前は budget がマルチバイト文字境界に落ちて String::truncate が panic する。
-        let outcome = rescan_project(&db, &MockGenerator, "p1", false)
-            .await
-            .unwrap();
+        let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "ok");
     }
 }

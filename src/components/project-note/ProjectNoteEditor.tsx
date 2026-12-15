@@ -8,6 +8,8 @@ interface ProjectNoteEditorProps {
   /** 編集内容が変わるたびに Markdown を返す */
   onChange: (markdown: string) => void;
   ariaLabel: string;
+  /** 読込・生成の応答が入力を巻き戻す／生成結果の後に古い入力が保存されるのを防ぐ */
+  readOnly?: boolean;
 }
 
 /**
@@ -19,6 +21,7 @@ export function ProjectNoteEditor({
   value,
   onChange,
   ariaLabel,
+  readOnly = false,
 }: ProjectNoteEditorProps) {
   const editor = useEditor({
     extensions: NOTE_EXTENSIONS,
@@ -32,6 +35,10 @@ export function ProjectNoteEditor({
       },
     },
   });
+
+  useEffect(() => {
+    editor?.setEditable(!readOnly, false);
+  }, [editor, readOnly]);
 
   // 外部から value がまるごと差し替わった場合（タブ切替・AI生成後）に同期する
   useEffect(() => {

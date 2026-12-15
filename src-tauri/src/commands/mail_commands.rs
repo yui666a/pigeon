@@ -98,16 +98,13 @@ pub async fn backfill_account(
     account_id: String,
     limit: u32,
 ) -> Result<BackfillOutcome, AppError> {
-    if !sync_locks.try_begin(&account_id) {
+    let Some(_running) = sync_locks.try_begin(&account_id) else {
         return Ok(BackfillOutcome {
             fetched: 0,
             exhausted: false,
         });
-    }
-    let result =
-        backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await;
-    sync_locks.finish(&account_id);
-    result
+    };
+    backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await
 }
 
 /// backfill_account のロック取得後の本体。バックフィルのドメインロジックは
@@ -182,13 +179,7 @@ pub(crate) async fn resolve_imap_credentials(
                             &token_data,
                         )?;
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "[warn] Token refresh failed for account {}: {}",
-                            account.id, e
-                        );
-                        return Err(AppError::ReauthRequired(account.id.clone()));
-                    }
+                    Err(e) => return Err(refresh_failure_to_app_error(&account.id, e)),
                 }
             }
 
@@ -199,6 +190,22 @@ pub(crate) async fn resolve_imap_credentials(
                 crate::commands::auth_commands::load_password(secure_store, &account.id)?;
             Ok((AuthType::Plain, account.email.clone(), password))
         }
+    }
+}
+
+/// トークン更新の失敗を呼び出し側へ返すエラーにする。リフレッシュトークンが拒否された
+/// ときだけ再認証を求め、オフライン・タイムアウト・5xx などは再認証では直らないので
+/// そのまま返す（同期はエラー表示、IDLE は backoff で再試行）。
+fn refresh_failure_to_app_error(account_id: &str, e: AppError) -> AppError {
+    match e {
+        AppError::TokenRefreshFailed(detail) => {
+            eprintln!(
+                "[warn] Refresh token rejected for account {}: {}",
+                account_id, detail
+            );
+            AppError::ReauthRequired(account_id.to_string())
+        }
+        other => other,
     }
 }
 
@@ -599,6 +606,21 @@ mod tests {
     use crate::db::{assignments, projects};
     use crate::models::project::CreateProjectRequest;
     use crate::test_helpers::{make_mail, setup_db};
+
+    #[test]
+    fn test_rejected_refresh_token_requires_reauth() {
+        let e = refresh_failure_to_app_error("acc1", AppError::TokenRefreshFailed("400".into()));
+        assert!(matches!(e, AppError::ReauthRequired(id) if id == "acc1"));
+    }
+
+    #[test]
+    fn test_transient_refresh_failure_is_returned_as_is() {
+        // 再認証を案内すると、オフライン復帰を待つだけで直るものに偽の再ログインが出る
+        let e = refresh_failure_to_app_error("acc1", AppError::HttpRequest("offline".into()));
+        assert!(matches!(e, AppError::HttpRequest(_)));
+        let e = refresh_failure_to_app_error("acc1", AppError::OAuth("invalid_client".into()));
+        assert!(matches!(e, AppError::OAuth(_)));
+    }
 
     #[test]
     fn test_load_mail_context_returns_account_and_mail() {
