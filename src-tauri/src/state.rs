@@ -127,9 +127,13 @@ impl SecureStoreState {
 /// スレッド一覧は表示のたびに sync_account を呼ぶため、画面遷移や
 /// React 開発モードの二重 effect で同一アカウントの同期が並行し得る。
 /// 並行すると全員が同期前の max_uid を見て同じメールを多重取り込みするので、
-/// ここで直列化する（2本目以降は開始せず即リターンさせる）。
+/// ここで直列化する。同期は進行中の同期の終了を待ってから走る（同期中に届いた
+/// 新着を取りこぼさないため）。バックフィルは待たずに諦める（`try_begin`）。
 #[derive(Default)]
-pub struct SyncLocks(Mutex<HashSet<String>>);
+pub struct SyncLocks {
+    in_flight: Mutex<HashSet<String>>,
+    released: tokio::sync::Notify,
+}
 
 impl SyncLocks {
     pub fn new() -> Self {
@@ -139,7 +143,7 @@ impl SyncLocks {
     /// 同期を開始できればガードを返す。同じアカウントの同期が進行中なら None。
     /// ガードを落とすと（早期 return・panic を含む）終了が記録される。
     pub fn try_begin(&self, account_id: &str) -> Option<SyncLockGuard<'_>> {
-        let began = match self.0.lock() {
+        let began = match self.in_flight.lock() {
             Ok(mut in_flight) => in_flight.insert(account_id.to_string()),
             // ロックが毒化していたら安全側（開始しない）
             Err(_) => false,
@@ -148,6 +152,20 @@ impl SyncLocks {
             locks: self,
             account_id: account_id.to_string(),
         })
+    }
+
+    /// 同じアカウントの同期が進行中なら、その終了を待ってから開始する。
+    pub async fn begin(&self, account_id: &str) -> SyncLockGuard<'_> {
+        loop {
+            // 判定より先に通知を受け取る登録をしておく（判定と待機のあいだの解放を逃さない）
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(guard) = self.try_begin(account_id) {
+                return guard;
+            }
+            released.await;
+        }
     }
 }
 
@@ -161,8 +179,14 @@ pub struct SyncLockGuard<'a> {
 impl Drop for SyncLockGuard<'_> {
     fn drop(&mut self) {
         // 毒化していても解放する。残すとこのアカウントは再起動まで同期できない
-        let mut in_flight = self.locks.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut in_flight = self
+            .locks
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         in_flight.remove(&self.account_id);
+        drop(in_flight);
+        self.locks.released.notify_waiters();
     }
 }
 
@@ -350,6 +374,25 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(locks.try_begin("acc1").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_begin_waits_for_the_running_sync_instead_of_skipping() {
+        // 同期中に届いた新着の同期を捨てると、次の新着まで取り込まれない
+        let locks = SyncLocks::new();
+        let running = locks.try_begin("acc1").expect("begin");
+        let waiting = locks.begin("acc1");
+        tokio::pin!(waiting);
+        let short = std::time::Duration::from_millis(30);
+        assert!(
+            tokio::time::timeout(short, &mut waiting).await.is_err(),
+            "進行中は待つ"
+        );
+        drop(running);
+        let _next = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("終了後に開始できる");
+        assert!(locks.try_begin("acc1").is_none());
     }
 
     #[test]

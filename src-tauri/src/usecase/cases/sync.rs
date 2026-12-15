@@ -34,11 +34,9 @@ impl UseCase for SyncAccountUseCase {
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        // 同一アカウントの同期が進行中なら開始しない（画面遷移等での多重起動対策）。
-        // エラーではなく 0 件を返す: 呼び出し側にとって「新規取り込みなし」と等価
-        let Some(_running) = ctx.sync_locks().try_begin(&input.account_id) else {
-            return Ok(0);
-        };
+        // 同一アカウントの同期が進行中なら終わるのを待つ。UID 一覧は同期開始時に
+        // 固定されるため、同期中に届いた新着はその同期では取り込まれない
+        let _running = ctx.sync_locks().begin(&input.account_id).await;
         run_locked(&input.account_id, ctx).await
     }
 }
@@ -99,22 +97,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sync_returns_zero_when_lock_is_held() {
+    async fn test_sync_waits_while_another_sync_holds_the_lock() {
+        // 同期中に届いた新着（IDLE）の同期は、進行中の同期の後に実行される
         let (db, pending, batches, sync_locks) = build_states();
-        // 別の同期が進行中の状況を作る
-        let _running = sync_locks.try_begin("acct-1").expect("begin");
+        let running = sync_locks.try_begin("acct-1").expect("begin");
 
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
-        let out = SyncAccountUseCase
-            .run(
-                SyncAccountInput {
-                    account_id: "acct-1".into(),
-                },
-                &ctx,
-            )
+        let run = SyncAccountUseCase.run(
+            SyncAccountInput {
+                account_id: "acct-1".into(),
+            },
+            &ctx,
+        );
+        tokio::pin!(run);
+        let short = std::time::Duration::from_millis(30);
+        assert!(
+            tokio::time::timeout(short, &mut run).await.is_err(),
+            "進行中の同期が終わるまで待つ"
+        );
+        drop(running);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
             .await
-            .expect("run");
-        assert_eq!(out, 0, "進行中なら 0 件を返す（エラーにしない）");
+            .expect("進行中の同期が終われば実行される");
+        // アカウント未登録なので本体は Err。待った後に実行されたことだけを見る
+        assert!(result.is_err());
     }
 
     #[tokio::test]
