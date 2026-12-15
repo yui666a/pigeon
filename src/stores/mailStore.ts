@@ -8,6 +8,7 @@ import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
 import { useProjectStore } from "./projectStore";
 import { useUiStore } from "./uiStore";
+import { buildProjectTree, collectSubtreeIds } from "./projectTree";
 import { getViewingProjectId } from "../utils/viewingProject";
 import { notifyNewMail } from "../utils/notifyNewMail";
 import { INBOX_FOLDER } from "../constants/folders";
@@ -525,9 +526,15 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   applyAssignmentApproved: (mailId, projectId) => {
     const viewing = getViewingProjectId();
-    // 別案件へ修正した場合、今見ている案件ビューにはもう属さないので取り除く
-    // （一括移動と同じ楽観更新の挙動に揃える）
-    if (viewing && viewing !== projectId) {
+    // 確定先が今見ている案件のサブツリーの外へ出た場合だけ取り除く
+    // （一括移動と同じ楽観更新の挙動に揃える）。集約表示では子案件も表示対象
+    const inView =
+      !viewing ||
+      collectSubtreeIds(
+        buildProjectTree(useProjectStore.getState().projects),
+        viewing,
+      ).has(projectId);
+    if (!inView) {
       set((state) => removeMailFromState(state, mailId));
       return;
     }
