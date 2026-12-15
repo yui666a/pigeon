@@ -278,6 +278,17 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_without_date_header_uses_fetch_time_in_the_same_format() {
+        let raw = b"From: a@example.com\r\nSubject: x\r\n\r\nbody";
+        let mail = parse_mime(raw, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(&mail.date, "%Y-%m-%dT%H:%M:%SZ").is_ok(),
+            "date: {}",
+            mail.date
+        );
+    }
+
+    #[test]
     fn test_format_mail_date_is_utc_without_fraction() {
         let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
         let dt = chrono::DateTime::parse_from_rfc3339("2026-04-13T10:00:00.987+09:00")

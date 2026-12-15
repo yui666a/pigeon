@@ -103,6 +103,17 @@ describe("SearchResults", () => {
     expect(screen.getByText("案件A")).toBeInTheDocument();
   });
 
+  it("shows the date in local time, not the stored UTC date", () => {
+    // 保存は UTC。JST 0:00〜8:59 着のメールを UTC の日付で出すと前日になる
+    const localMidnight = new Date(2026, 3, 13, 0, 30).toISOString();
+    mockSearchStore.query = "x";
+    mockSearchStore.results = [
+      { mail: makeMail({ date: localMidnight }), project_id: null, project_name: null, snippet: "" },
+    ];
+    render(<SearchResults />);
+    expect(screen.getByText("2026/4/13")).toBeInTheDocument();
+  });
+
   it("shows unclassified label when no project", () => {
     const result: SearchResult = {
       mail: makeMail({ subject: "Orphan" }),
