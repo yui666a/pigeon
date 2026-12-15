@@ -6,8 +6,9 @@ use crate::models::mail::Mail;
 pub const MAX_MAILS: usize = 50;
 /// 1通あたりの本文送信上限（ADR-0002 のクラウド送信境界と同一）。
 pub const BODY_HEAD_CHARS: usize = 1000;
-/// 入力全体の文字数の上限。ローカル LLM の文脈長（`ollama::DEFAULT_NUM_CTX`）に
-/// システムプロンプトと出力の余地を残して収める。超えるメールは件数上限と同じく切り捨てる。
+/// 入力全体の文字数の上限。日本語 1 字 ≒ 1 トークンの見積もりで、ローカル LLM の
+/// 文脈長（`ollama::DEFAULT_NUM_CTX`）にシステムプロンプトと出力の余地を残す。
+/// 超えるメールは件数上限と同じく切り捨てる。
 pub const MAX_INPUT_CHARS: usize = 20_000;
 
 pub const MAIL_DIGEST_SYSTEM_PROMPT: &str = "\
