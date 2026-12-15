@@ -21,6 +21,8 @@ function mockStore(overrides: Record<string, unknown> = {}) {
     loading: false,
     generating: false,
     load: vi.fn(),
+    editUser: vi.fn(),
+    editAi: vi.fn(),
     saveUser: vi.fn(),
     saveAi: vi.fn(),
     generate: vi.fn(),

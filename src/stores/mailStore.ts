@@ -8,6 +8,7 @@ import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
 import { useProjectStore } from "./projectStore";
 import { useUiStore } from "./uiStore";
+import { getViewingProjectId } from "../utils/viewingProject";
 import { notifyNewMail } from "../utils/notifyNewMail";
 import { INBOX_FOLDER } from "../constants/folders";
 import { THREAD_PAGE_SIZE } from "../constants/paging";
@@ -263,7 +264,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     const { threads, hasMoreThreads } = get();
     if (!hasMoreThreads) return;
     const offset = threads.length;
-    const projectId = useProjectStore.getState().selectedProjectId;
+    const projectId = getViewingProjectId();
     const accountId = useAccountStore.getState().selectedAccountId;
     try {
       const raw = projectId
@@ -523,7 +524,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   applyAssignmentApproved: (mailId, projectId) => {
-    const viewing = useProjectStore.getState().selectedProjectId;
+    const viewing = getViewingProjectId();
     // 別案件へ修正した場合、今見ている案件ビューにはもう属さないので取り除く
     // （一括移動と同じ楽観更新の挙動に揃える）
     if (viewing && viewing !== projectId) {
@@ -580,7 +581,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     // 割り当て済みになったメールを未分類リストから除去する
     get().removeUnclassifiedMail(payload.mail_id);
     // 割り当て先の案件を表示中なら一覧を取り直して新着行を反映する
-    const viewing = useProjectStore.getState().selectedProjectId;
+    const viewing = getViewingProjectId();
     if (viewing === payload.project_id) {
       void get().fetchThreadsByProject(payload.project_id);
     }

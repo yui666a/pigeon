@@ -1,10 +1,13 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { MailActions } from "../components/mail-view/MailActions";
 import { useComposeStore } from "../stores/composeStore";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
 import type { Mail } from "../types/mail";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn() }));
 
 function makeMail(): Mail {
   return {
@@ -113,21 +116,36 @@ describe("MailActions", () => {
       );
     });
 
-    it("deletes the mail after the user confirms", () => {
-      vi.spyOn(window, "confirm").mockReturnValue(true);
+    it("deletes the mail after the user confirms", async () => {
+      vi.mocked(ask).mockResolvedValue(true);
       render(<MailActions mail={makeMail()} />);
       fireEvent.click(screen.getByRole("button", { name: "削除" }));
-      expect(window.confirm).toHaveBeenCalled();
-      expect(deleteMail).toHaveBeenCalledWith(
-        expect.objectContaining({ id: "m1" }),
+      await waitFor(() =>
+        expect(deleteMail).toHaveBeenCalledWith(
+          expect.objectContaining({ id: "m1" }),
+        ),
       );
+      expect(ask).toHaveBeenCalled();
     });
 
-    it("does not delete when the user cancels the confirmation", () => {
-      vi.spyOn(window, "confirm").mockReturnValue(false);
+    it("does not delete when the user cancels the confirmation", async () => {
+      vi.mocked(ask).mockResolvedValue(false);
       render(<MailActions mail={makeMail()} />);
       fireEvent.click(screen.getByRole("button", { name: "削除" }));
+      await waitFor(() => expect(ask).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 0));
       expect(deleteMail).not.toHaveBeenCalled();
+    });
+
+    it("waits for the confirmation answer before deleting", async () => {
+      let answer: (v: boolean) => void = () => {};
+      vi.mocked(ask).mockReturnValue(new Promise<boolean>((r) => (answer = r)));
+      render(<MailActions mail={makeMail()} />);
+      fireEvent.click(screen.getByRole("button", { name: "削除" }));
+      await Promise.resolve();
+      expect(deleteMail).not.toHaveBeenCalled();
+      answer(true);
+      await waitFor(() => expect(deleteMail).toHaveBeenCalled());
     });
 
     it("does not show the unarchive button for a non-archived mail", () => {
