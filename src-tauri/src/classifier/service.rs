@@ -947,7 +947,7 @@ mod tests {
         let conn = db.lock().unwrap();
         insert_test_mail(&conn, "m1", "Subject");
         let proj = insert_project(&conn, "Proj");
-        crate::db::project_contexts::upsert_generated(&conn, &proj.id, SECRET_CONTEXT, "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, &proj.id, SECRET_CONTEXT, "i")
             .unwrap();
         crate::db::project_contexts::set_allow_cloud_context(&conn, &proj.id, allow_cloud).unwrap();
         crate::db::settings::set(&conn, "llm_provider", provider).unwrap();

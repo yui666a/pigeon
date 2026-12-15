@@ -95,16 +95,18 @@ pub fn row_to_mail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
         // `row_to_mail_with_assignment` で埋める
         assigned_by: None,
         confidence: None,
+        assigned_project_id: None,
     })
 }
 
 /// `mail_project_assignments` を JOIN したクエリ用。`MAIL_COLUMNS` の直後に
-/// `mpa.assigned_by, mpa.confidence` を並べた SELECT を前提にする。
-/// LEFT JOIN で未割り当て行が混ざる場合は両方 `None` になる。
+/// `mpa.assigned_by, mpa.confidence, mpa.project_id` を並べた SELECT を前提にする。
+/// LEFT JOIN で未割り当て行が混ざる場合はすべて `None` になる。
 pub fn row_to_mail_with_assignment(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     Ok(Mail {
         assigned_by: row.get(MAIL_COLUMN_COUNT)?,
         confidence: row.get(MAIL_COLUMN_COUNT + 1)?,
+        assigned_project_id: row.get(MAIL_COLUMN_COUNT + 2)?,
         ..row_to_mail(row)?
     })
 }
@@ -174,7 +176,7 @@ pub fn get_mails_by_account(
     // 未分類メールも返す必要があるため LEFT JOIN。割り当てが無い行では
     // assigned_by / confidence が NULL になり、注釈は None になる
     let mut stmt = conn.prepare(&format!(
-        "SELECT {}, mpa.assigned_by, mpa.confidence FROM mails m
+        "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
          LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE m.account_id = ?1 AND m.folder = ?2
          ORDER BY m.date DESC",
@@ -197,7 +199,7 @@ fn get_mails_by_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Mail>, AppE
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {}, mpa.assigned_by, mpa.confidence FROM mails m
+        "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
          LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE m.id IN ({placeholders})
          ORDER BY m.date DESC",

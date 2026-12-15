@@ -141,6 +141,7 @@ mod tests {
             uid_confirmed: true,
             assigned_by: None,
             confidence: None,
+            assigned_project_id: None,
         }
     }
 
