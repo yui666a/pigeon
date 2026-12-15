@@ -1,3 +1,4 @@
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { Account } from "../../types/account";
 import { TrashIcon } from "../common/icons/TrashIcon";
 
@@ -97,9 +98,13 @@ export function AccountList({
               </button>
             )}
             <button
-              onClick={(e) => {
+              onClick={async (e) => {
                 e.stopPropagation();
-                onRemove(account.id);
+                const ok = await ask(
+                  `アカウント「${account.name}」を削除しますか？このアカウントのメール・案件・割り当て・ノートも削除され、元に戻せません。`,
+                  { kind: "warning" },
+                );
+                if (ok) onRemove(account.id);
               }}
               className="ml-1 shrink-0 rounded p-1 text-gray-300 hover:bg-red-50 hover:text-red-500"
               title="アカウントを削除"

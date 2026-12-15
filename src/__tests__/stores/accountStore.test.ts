@@ -25,6 +25,26 @@ describe("accountStore", () => {
     });
   });
 
+  describe("removeAccount", () => {
+    beforeEach(() => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        Promise.resolve(cmd === "get_accounts" ? [] : null),
+      );
+    });
+
+    it("選択中でないアカウントを削除しても選択は維持する", async () => {
+      useAccountStore.setState({ selectedAccountId: "keep" });
+      await useAccountStore.getState().removeAccount("other");
+      expect(useAccountStore.getState().selectedAccountId).toBe("keep");
+    });
+
+    it("選択中のアカウントを削除すると選択を外す", async () => {
+      useAccountStore.setState({ selectedAccountId: "gone" });
+      await useAccountStore.getState().removeAccount("gone");
+      expect(useAccountStore.getState().selectedAccountId).toBeNull();
+    });
+  });
+
   describe("handleOAuthCallback", () => {
     it("sets oauthStatus to 'success' when the callback succeeds", async () => {
       mockInvoke.mockImplementation((cmd: unknown) => {
