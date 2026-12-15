@@ -1,3 +1,4 @@
+import { ask } from "@tauri-apps/plugin-dialog";
 import { useMailStore } from "../stores/mailStore";
 import { useSelectionStore } from "../stores/selectionStore";
 import type { Thread } from "../types/mail";
@@ -28,13 +29,11 @@ export function useBulkActions({ accountId, threads, reload }: UseBulkActionsOpt
     if (!accountId) return;
     const mailIds = selectedMailIds(threads);
     if (mailIds.length === 0) return;
-    if (
-      !window.confirm(
-        `選択した ${selectedThreadIds.size} スレッドを削除しますか？サーバーにゴミ箱があればゴミ箱へ移動し、無い場合は完全に削除されます。`,
-      )
-    ) {
-      return;
-    }
+    const ok = await ask(
+      `選択した ${selectedThreadIds.size} スレッドを削除しますか？サーバーにゴミ箱があればゴミ箱へ移動し、無い場合は完全に削除されます。`,
+      { kind: "warning" },
+    );
+    if (!ok) return;
     await bulkDeleteMails(accountId, mailIds);
     clearSelection();
     reload();
