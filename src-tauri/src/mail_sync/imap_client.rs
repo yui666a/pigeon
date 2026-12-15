@@ -3,13 +3,104 @@ use async_imap::Session;
 use async_native_tls::TlsStream;
 use futures::TryStreamExt;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 use crate::error::AppError;
 use crate::models::account::AuthType;
 
-pub(crate) type ImapSession = Session<TlsStream<Compat<TcpStream>>>;
+pub(crate) type ImapSession = Session<TlsStream<Compat<InactivityTimeout<TcpStream>>>>;
+
+/// login 後の IMAP コマンドで、サーバーから何も届かない状態をこれ以上待たない。
+/// 応答しないサーバーで同期（SyncLocks を保持したまま）や IDLE の DONE が
+/// 永久に止まるのを防ぐ。コマンドごとの合計時間ではなく無通信時間で切るのは、
+/// 大きな FETCH はデータが届き続ける限り何分かかっても正常だから。
+pub(crate) const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// PLAIN の LOGIN・XOAUTH2 の AUTHENTICATE の上限。
+const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 読み書きが `timeout` のあいだ一度も進まなければ `TimedOut` を返すストリーム。
+#[derive(Debug)]
+pub struct InactivityTimeout<S> {
+    inner: S,
+    timeout: Duration,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> InactivityTimeout<S> {
+    pub(crate) fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            deadline: None,
+        }
+    }
+
+    fn track<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        res: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if res.is_ready() {
+            self.deadline = None;
+            return res;
+        }
+        let timeout = self.timeout;
+        let deadline = self
+            .deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        match deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.deadline = None;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("IMAP server sent nothing for {}s", timeout.as_secs()),
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for InactivityTimeout<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        this.track(cx, res)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for InactivityTimeout<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.track(cx, res)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_flush(cx);
+        this.track(cx, res)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 // FETCH の本文取得は必ず BODY.PEEK[] を使うこと。RFC822 / BODY[] は
 // RFC 3501 の仕様で「取得しただけでサーバー側に \Seen が付く」ため、
@@ -33,16 +124,30 @@ pub async fn connect(
     username: &str,
     credential: &str,
 ) -> Result<ImapSession, AppError> {
+    connect_with_io_timeout(host, port, auth_type, username, credential, IMAP_IO_TIMEOUT).await
+}
+
+/// `io_timeout` は無通信の上限。IDLE の待機はサーバーが何分も黙るのが正常なので、
+/// IDLE 用の接続だけは待機時間より長い値を渡す。
+pub async fn connect_with_io_timeout(
+    host: &str,
+    port: u16,
+    auth_type: &AuthType,
+    username: &str,
+    credential: &str,
+    io_timeout: Duration,
+) -> Result<ImapSession, AppError> {
     match auth_type {
-        AuthType::Plain => connect_plain(host, port, username, credential).await,
-        AuthType::Oauth2 => connect_xoauth2(host, port, username, credential).await,
+        AuthType::Plain => connect_plain(host, port, username, credential, io_timeout).await,
+        AuthType::Oauth2 => connect_xoauth2(host, port, username, credential, io_timeout).await,
     }
 }
 
 async fn establish_tls(
     host: &str,
     port: u16,
-) -> Result<async_imap::Client<TlsStream<Compat<TcpStream>>>, AppError> {
+    io_timeout: Duration,
+) -> Result<async_imap::Client<TlsStream<Compat<InactivityTimeout<TcpStream>>>>, AppError> {
     let tcp = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         TcpStream::connect((host, port)),
@@ -50,7 +155,7 @@ async fn establish_tls(
     .await
     .map_err(|_| AppError::Imap("TCP connection timed out (15s)".into()))?
     .map_err(|e| AppError::Imap(format!("TCP connection failed: {}", e)))?;
-    let tcp_compat = tcp.compat();
+    let tcp_compat = InactivityTimeout::new(tcp, io_timeout).compat();
     let tls = async_native_tls::TlsConnector::new();
     let tls_stream = tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -67,11 +172,12 @@ async fn connect_plain(
     port: u16,
     username: &str,
     password: &str,
+    io_timeout: Duration,
 ) -> Result<ImapSession, AppError> {
-    let client = establish_tls(host, port).await?;
-    let session = client
-        .login(username, password)
+    let client = establish_tls(host, port, io_timeout).await?;
+    let session = tokio::time::timeout(AUTH_TIMEOUT, client.login(username, password))
         .await
+        .map_err(|_| AppError::Imap("PLAIN login timed out (15s)".into()))?
         .map_err(|e| AppError::Imap(format!("PLAIN login failed: {}", e.0)))?;
     Ok(session)
 }
@@ -81,8 +187,9 @@ async fn connect_xoauth2(
     port: u16,
     email: &str,
     access_token: &str,
+    io_timeout: Duration,
 ) -> Result<ImapSession, AppError> {
-    let mut client = establish_tls(host, port).await?;
+    let mut client = establish_tls(host, port, io_timeout).await?;
 
     // Read the server greeting — this is critical!
     // Without consuming the greeting, authenticate() hangs waiting for it.
@@ -97,13 +204,10 @@ async fn connect_xoauth2(
         access_token: access_token.to_string(),
     };
 
-    let session = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        client.authenticate("XOAUTH2", authenticator),
-    )
-    .await
-    .map_err(|_| AppError::Imap("XOAUTH2 authentication timed out (15s)".into()))?
-    .map_err(|e| AppError::Imap(format!("XOAUTH2 authentication failed: {}", e.0)))?;
+    let session = tokio::time::timeout(AUTH_TIMEOUT, client.authenticate("XOAUTH2", authenticator))
+        .await
+        .map_err(|_| AppError::Imap("XOAUTH2 authentication timed out (15s)".into()))?
+        .map_err(|e| AppError::Imap(format!("XOAUTH2 authentication failed: {}", e.0)))?;
     Ok(session)
 }
 
@@ -809,6 +913,35 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<String>, AppE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- 無通信タイムアウト（応答しないサーバーで同期・IDLE が止まらない） ---
+
+    #[tokio::test(start_paused = true)]
+    async fn test_read_times_out_when_server_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (client, _server) = tokio::io::duplex(64);
+        let mut stream = InactivityTimeout::new(client, std::time::Duration::from_secs(30));
+        let mut buf = [0u8; 8];
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_slow_but_progressing_server_is_not_cut() {
+        // 大きな FETCH は合計時間が長くても、データが届き続ける限り切らない
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut stream = InactivityTimeout::new(client, std::time::Duration::from_secs(30));
+        tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                server.write_all(b"x").await.unwrap();
+            }
+        });
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"xxxxx");
+    }
 
     #[test]
     fn test_auth_type_routing_plain() {

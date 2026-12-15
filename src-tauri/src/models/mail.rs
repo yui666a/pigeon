@@ -35,6 +35,10 @@ pub struct Mail {
     pub assigned_by: Option<String>,
     #[serde(default)]
     pub confidence: Option<f64>,
+    /// 階層案件の集約表示では選択ノードとメールの割り当て先が異なるため、
+    /// 「正しい」の確定先はこれを使う
+    #[serde(default)]
+    pub assigned_project_id: Option<String>,
 }
 
 /// アカウント内の未読件数の集計（folder='INBOX' のみ対象）

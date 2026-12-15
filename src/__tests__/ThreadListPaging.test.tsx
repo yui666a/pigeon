@@ -4,6 +4,7 @@ import { ThreadList } from "../components/thread-list/ThreadList";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
 import { useProjectStore } from "../stores/projectStore";
+import { useUiStore } from "../stores/uiStore";
 import type { Thread } from "../types/mail";
 
 const mockInvoke = vi.hoisted(() => vi.fn());
@@ -31,6 +32,7 @@ describe("ThreadList paging", () => {
     mockInvoke.mockReset();
     useAccountStore.setState({ selectedAccountId: "acc1" });
     useProjectStore.setState({ selectedProjectId: "p1" });
+    useUiStore.setState({ viewMode: "project" });
     useMailStore.setState({
       threads: Array.from({ length: 200 }, (_, i) => thread(i)),
       hasMoreThreads: true,

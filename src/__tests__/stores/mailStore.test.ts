@@ -142,6 +142,49 @@ describe("mailStore", () => {
     });
   });
 
+  describe("案件ビュー以外では最後に選んだ案件を参照しない", () => {
+    beforeEach(() => {
+      // 案件ビューを離れても selectedProjectId は残る
+      useProjectStore.setState({ selectedProjectId: "p1" });
+      useUiStore.setState({ viewMode: "threads" });
+      useAccountStore.setState({ selectedAccountId: "acc1" });
+    });
+
+    it("fetchMoreThreads は INBOX の続きを取得する", async () => {
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])], hasMoreThreads: true });
+      mockInvoke.mockResolvedValue({ threads: [], has_more: false });
+      await useMailStore.getState().fetchMoreThreads();
+      expect(mockInvoke).toHaveBeenCalledWith("get_threads", expect.anything());
+      expect(mockInvoke).not.toHaveBeenCalledWith("get_threads_by_project", expect.anything());
+    });
+
+    it("集約表示で子案件への確定は一覧に残し、サブツリー外への修正だけ取り除く", () => {
+      const proj = (id: string, parent: string | null) => ({
+        id, account_id: "acc1", name: id, description: null, color: null,
+        is_archived: false, parent_id: parent, created_at: "", updated_at: "",
+      });
+      useProjectStore.setState({
+        selectedProjectId: "parent",
+        projects: [proj("parent", null), proj("c1", "parent"), proj("c2", "parent"), proj("other", null)],
+      });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+
+      useMailStore.getState().applyAssignmentApproved("m1", "c1");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+      useMailStore.getState().applyAssignmentApproved("m1", "c2");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+      useMailStore.getState().applyAssignmentApproved("m1", "other");
+      expect(useMailStore.getState().threads).toHaveLength(0);
+    });
+
+    it("applyAssignmentApproved は INBOX の一覧からメールを取り除かない", () => {
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+      useMailStore.getState().applyAssignmentApproved("m1", "p2");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+    });
+  });
+
   describe("fetchThreads", () => {
     it("sets threads on success", async () => {
       const threads = [

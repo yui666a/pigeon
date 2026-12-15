@@ -43,6 +43,13 @@ pub trait TextGenerator: Send + Sync {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, AppError>;
+
+    /// 送信先がこのマシンの外か。ADR 0002 の送信境界はこの値だけで判定する。
+    /// 設定値（`llm_provider`）ではなく実際に送るインスタンスから導出するので、
+    /// 処理中に設定が切り替わっても境界がずれない。既定はクラウド（フェイルクローズ）。
+    fn is_cloud(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]
