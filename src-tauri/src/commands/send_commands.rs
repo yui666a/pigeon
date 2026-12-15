@@ -218,6 +218,7 @@ pub(crate) fn build_sent_record(
         assigned_by: None,
         confidence: None,
         assigned_project_id: None,
+        body_omitted: false,
     }
 }
 
