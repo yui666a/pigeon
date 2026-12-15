@@ -590,21 +590,25 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   onMailsMoved: (mailIds, projectId) => {
-    // 移動したメールは表示中の一覧（案件ビュー・未分類）から除く。移動先を表示中なら
-    // 下で取り直して新着行を反映する
-    set((state) => {
-      let next: MailState = state;
-      for (const mailId of mailIds) {
-        next = { ...next, ...removeMailFromState(next, mailId) };
-      }
-      return next;
-    });
+    if (mailIds.length === 0) return;
+    const viewing = getViewingProjectId();
+    const staysInView = viewing !== null && isInProjectSubtree(viewing, projectId);
+    if (staysInView) {
+      // 移動先が表示中の案件（配下を含む）なら一覧に残す。除くと再取得までの間ちらつき、
+      // 右ペインで開いているメールも閉じてしまう。未分類側からだけ除いて取り直す
+      for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
+      void get().fetchThreadsByProject(viewing);
+    } else {
+      set((state) => {
+        let next: MailState = state;
+        for (const mailId of mailIds) {
+          next = { ...next, ...removeMailFromState(next, mailId) };
+        }
+        return next;
+      });
+    }
     const accountId = useAccountStore.getState().selectedAccountId;
     if (accountId) void get().fetchUnreadCounts(accountId);
-    const viewing = getViewingProjectId();
-    if (viewing && isInProjectSubtree(viewing, projectId)) {
-      void get().fetchThreadsByProject(viewing);
-    }
   },
 
   handleMailAssigned: (payload) => {

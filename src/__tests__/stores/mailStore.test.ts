@@ -209,6 +209,33 @@ describe("mailStore", () => {
       expect(unreadCalls()).toHaveLength(1);
     });
 
+    it("移動先が表示中の案件なら一覧から消さず、右ペインのメールも保つ（再取得で最新化）", () => {
+      const m1 = makeMail("m1");
+      useProjectStore.setState({ selectedProjectId: "p2" });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ threads: [makeThread([m1])], selectedMail: m1 });
+      useMailStore.getState().onMailsMoved(["m1"], "p2");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+      expect(useMailStore.getState().selectedMail?.id).toBe("m1");
+      expect(mockInvoke.mock.calls.some((c) => c[0] === "get_threads_by_project")).toBe(true);
+    });
+
+    it("表示中の案件の外へ移したら一覧から除く", () => {
+      useProjectStore.setState({ selectedProjectId: "p1" });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+      useMailStore.getState().onMailsMoved(["m1"], "p2");
+      expect(useMailStore.getState().threads).toHaveLength(0);
+    });
+
+    it("成功が 0 件なら何もしない（未読も取り直さない）", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "bulk_move_mails" ? Promise.resolve({ succeeded: [], failed: [{ id: "m1", error: "x" }] }) : Promise.resolve(null),
+      );
+      await useMailStore.getState().bulkMoveMails(["m1"], "p2");
+      expect(unreadCalls()).toHaveLength(0);
+    });
+
     it("分類の承認で別案件へ修正したときも未読を取り直す", () => {
       useMailStore.getState().applyAssignmentApproved("m1", "p2");
       expect(unreadCalls()).toHaveLength(1);
