@@ -177,24 +177,15 @@ pub fn get_unclassified_thread_metas(
     conn: &Connection,
     account_id: &str,
 ) -> Result<Vec<crate::threading::ThreadMailMeta>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.message_id, m.in_reply_to, m.\"references\", m.subject, m.date
-         FROM mails m
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM mails m
          LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
          WHERE mpa.mail_id IS NULL AND m.account_id = ?1 AND m.folder = 'INBOX'
          ORDER BY m.date DESC",
-    )?;
+        mails::THREAD_META_COLUMNS
+    ))?;
     let metas = stmt
-        .query_map(params![account_id], |row| {
-            Ok(crate::threading::ThreadMailMeta {
-                id: row.get(0)?,
-                message_id: row.get(1)?,
-                in_reply_to: row.get(2)?,
-                references: row.get(3)?,
-                subject: row.get(4)?,
-                date: row.get(5)?,
-            })
-        })?
+        .query_map(params![account_id], mails::row_to_thread_meta)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(metas)
 }

@@ -22,6 +22,9 @@ pub trait ThreadSource {
     fn references(&self) -> Option<&str>;
     fn subject(&self) -> &str;
     fn date(&self) -> &str;
+    fn sender_header(&self) -> &str;
+    fn to_header(&self) -> &str;
+    fn cc_header(&self) -> Option<&str>;
 }
 
 impl ThreadSource for Mail {
@@ -40,6 +43,15 @@ impl ThreadSource for Mail {
     fn date(&self) -> &str {
         &self.date
     }
+    fn sender_header(&self) -> &str {
+        &self.from_addr
+    }
+    fn to_header(&self) -> &str {
+        &self.to_addr
+    }
+    fn cc_header(&self) -> Option<&str> {
+        self.cc_addr.as_deref()
+    }
 }
 
 /// スレッド判定に必要な最小カラムのみの軽量メールデータ。
@@ -53,6 +65,9 @@ pub struct ThreadMailMeta {
     pub references: Option<String>,
     pub subject: String,
     pub date: String,
+    pub from_addr: String,
+    pub to_addr: String,
+    pub cc_addr: Option<String>,
 }
 
 impl ThreadSource for ThreadMailMeta {
@@ -71,12 +86,78 @@ impl ThreadSource for ThreadMailMeta {
     fn date(&self) -> &str {
         &self.date
     }
+    fn sender_header(&self) -> &str {
+        &self.from_addr
+    }
+    fn to_header(&self) -> &str {
+        &self.to_addr
+    }
+    fn cc_header(&self) -> Option<&str> {
+        self.cc_addr.as_deref()
+    }
+}
+
+/// Subject ヘッダの無いメールの保存時の件名（`mail_sync::mime_parser`）を正規化したもの。
+const NO_SUBJECT: &str = "(no subject)";
+
+fn has_fallback_subject(normalized: &str) -> bool {
+    !normalized.is_empty() && normalized != NO_SUBJECT
+}
+
+/// 件名フォールバックで「同じやり取りか」を見るための送受信者。
+struct Correspondents {
+    from: Option<String>,
+    recipients: Vec<String>,
+}
+
+impl Correspondents {
+    fn of<T: ThreadSource>(item: &T) -> Self {
+        let mut recipients = addresses(item.to_header());
+        recipients.extend(item.cc_header().map(addresses).unwrap_or_default());
+        Self {
+            from: addresses(item.sender_header()).into_iter().next(),
+            recipients,
+        }
+    }
+
+    /// 送信者が同じで宛先が 1 人以上重なる（同じ人から自分宛て、自分から同じ相手へ）か、
+    /// 互いの送信者が相手の宛先に入っている（往復）なら同じやり取り。
+    /// 「送受信者が 1 人でも重なる」にしないのは、受信メールの宛先には必ず自分が入り、
+    /// 別々の送信者からの同じ件名が全部つながってしまうため。自分のアドレスは
+    /// このモジュールでは分からないので、自分を除いて比べる方法は取れない。
+    fn same_conversation(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.from, &other.from) else {
+            return false;
+        };
+        if a == b {
+            return self.recipients.iter().any(|r| other.recipients.contains(r));
+        }
+        other.recipients.contains(a) && self.recipients.contains(b)
+    }
+}
+
+/// アドレスのヘッダ値（"Name <a@b>, c@d" など）からアドレスだけを小文字で取り出す。
+/// 表示名にカンマがあると分割で崩れるが、@ を含まない断片は捨てるので誤って
+/// 別のアドレスにはならない。
+fn addresses(header: &str) -> Vec<String> {
+    header
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            let addr = match (part.rfind('<'), part.rfind('>')) {
+                (Some(l), Some(r)) if l < r => &part[l + 1..r],
+                _ => part,
+            };
+            let addr = addr.trim();
+            addr.contains('@').then(|| addr.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 /// 判定コア: メール集合をスレッドへ分割し、添字のグループとして返す。
 ///
 /// - In-Reply-To / References で参照し合うメールを Union-Find で結合する
-/// - ヘッダを持たないメールは正規化件名の一致でフォールバック結合する
+/// - ヘッダを持たないメールは正規化件名の一致とやり取りの相手の重なりでフォールバック結合する
 /// - 各グループ内の添字は date 昇順、グループ同士は最終メールの date 降順
 fn compute_thread_groups<T: ThreadSource>(items: &[T]) -> Vec<Vec<usize>> {
     let mut by_message_id: HashMap<&str, usize> = HashMap::new();
@@ -102,21 +183,35 @@ fn compute_thread_groups<T: ThreadSource>(items: &[T]) -> Vec<Vec<usize>> {
     }
 
     // 件名フォールバック: ヘッダ（In-Reply-To/References）を持たないメールを、
-    // 同じ正規化件名が最初に現れたメールと結合する。照合先はヘッダの有無を問わない。
-    // 「件名 → 初出添字」のマップで先行メールを O(1) 参照する（旧実装は
-    // 先行メールの線形走査で O(n²) だった）
+    // 同じ正規化件名で、やり取りの相手が重なる先行メールのうち最初のものと結合する。
+    // 照合先はヘッダの有無を問わない。件名が無い（空・"(no subject)"）メールは
+    // 話題の手がかりにならないので対象外。
     let normalized: Vec<String> = items
         .iter()
         .map(|m| normalize_subject(m.subject()))
         .collect();
-    let mut first_by_subject: HashMap<&str, usize> = HashMap::new();
+    let correspondents: Vec<Correspondents> = items.iter().map(Correspondents::of).collect();
+    let mut earlier_by_subject: HashMap<&str, Vec<usize>> = HashMap::new();
     for i in 0..items.len() {
+        if !has_fallback_subject(&normalized[i]) {
+            continue;
+        }
         if items[i].in_reply_to().is_none() && items[i].references().is_none() {
-            if let Some(&j) = first_by_subject.get(normalized[i].as_str()) {
+            let matched = earlier_by_subject
+                .get(normalized[i].as_str())
+                .and_then(|js| {
+                    js.iter()
+                        .copied()
+                        .find(|&j| correspondents[i].same_conversation(&correspondents[j]))
+                });
+            if let Some(j) = matched {
                 union(&mut thread_root, i, j);
             }
         }
-        first_by_subject.entry(&normalized[i]).or_insert(i);
+        earlier_by_subject
+            .entry(&normalized[i])
+            .or_default()
+            .push(i);
     }
 
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -396,6 +491,56 @@ mod tests {
         assert_eq!(threads[0].mail_count, 2);
     }
 
+    /// テスト補助: 送受信者を指定したヘッダなしメール
+    fn mail_between(id: &str, subject: &str, from: &str, to: &str) -> Mail {
+        let mut m = make_mail(
+            id,
+            &format!("<{id}@ex.com>"),
+            subject,
+            "2026-04-13T10:00:00",
+        );
+        m.from_addr = from.into();
+        m.to_addr = to.into();
+        m
+    }
+
+    #[test]
+    fn test_subject_fallback_skips_missing_and_empty_subjects() {
+        // Subject ヘッダの無いメールは "(no subject)" で保存される。件名が無いことは
+        // 同じ話題の手がかりにならないので、同じ相手からでも結合しない
+        for subject in ["(no subject)", "", "Re: "] {
+            let m1 = mail_between("m1", subject, "a@ex.com", "me@ex.com");
+            let m2 = mail_between("m2", subject, "a@ex.com", "me@ex.com");
+            assert_eq!(build_threads(vec![m1, m2]).len(), 2, "{subject:?}");
+        }
+    }
+
+    #[test]
+    fn test_subject_fallback_requires_correspondents_to_overlap() {
+        // 同じ汎用件名でも、別々の送信者から自分宛てに届いたメールは結合しない
+        let m1 = mail_between("m1", "ご連絡", "a@ex.com", "me@ex.com");
+        let m2 = mail_between("m2", "ご連絡", "b@ex.com", "me@ex.com");
+        assert_eq!(build_threads(vec![m1, m2]).len(), 2);
+
+        // 自分から別々の相手へ送った同じ件名も結合しない
+        let m1 = mail_between("m1", "ご連絡", "me@ex.com", "a@ex.com");
+        let m2 = mail_between("m2", "ご連絡", "me@ex.com", "b@ex.com");
+        assert_eq!(build_threads(vec![m1, m2]).len(), 2);
+    }
+
+    #[test]
+    fn test_subject_fallback_joins_same_sender_and_exchanges() {
+        // 同じ送信者から同じ宛先へ（表示名や大文字小文字の違いは同じ人）
+        let m1 = mail_between("m1", "見積もり", "Alice <A@ex.com>", "me@ex.com");
+        let m2 = mail_between("m2", "Re: 見積もり", "a@ex.com", "Me <me@ex.com>");
+        assert_eq!(build_threads(vec![m1, m2]).len(), 1);
+
+        // やり取りの往復（互いの送信者が相手の宛先に入っている）
+        let m1 = mail_between("m1", "見積もり", "a@ex.com", "me@ex.com");
+        let m2 = mail_between("m2", "Re: 見積もり", "me@ex.com", "x@ex.com, a@ex.com");
+        assert_eq!(build_threads(vec![m1, m2]).len(), 1);
+    }
+
     #[test]
     fn test_normalize_subject_nested_prefixes() {
         assert_eq!(normalize_subject("Re: Fw: Re: Hello"), "hello");
@@ -424,6 +569,9 @@ mod tests {
             references: m.references.clone(),
             subject: m.subject.clone(),
             date: m.date.clone(),
+            from_addr: m.from_addr.clone(),
+            to_addr: m.to_addr.clone(),
+            cc_addr: m.cc_addr.clone(),
         }
     }
 
