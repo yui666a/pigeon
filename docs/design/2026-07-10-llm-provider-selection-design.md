@@ -92,6 +92,7 @@ build_classifier(conn, secure_store):
 | `llm_provider` | 新規 | `ollama` | `ollama` / `claude` / `openai` |
 | `ollama_endpoint` | 既存 | `http://localhost:11434` | Ollamaエンドポイント |
 | `ollama_model` | 既存 | `llama3.1:8b` | Ollamaモデル |
+| `ollama_num_ctx` | 追加 | `32768` | chat に渡す `options.num_ctx`。Ollama の既定（VRAM 24GiB 未満で 4096）ではプロンプトが黙って切り詰められるため必ず渡す。画面には出さない |
 | `claude_model` | 新規 | `claude-haiku-4-5` | Claudeモデル（自由入力で上書き） |
 | `openai_model` | 新規 | `gpt-4o` | 将来用（口だけ） |
 

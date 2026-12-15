@@ -98,7 +98,7 @@ pub async fn rescan_project(
         });
     }
 
-    // --- 5. ダイジェスト入力の組み立て（送信可否 + 100KB 上限を適用） ---
+    // --- 5. ダイジェスト入力の組み立て（送信可否 + 合計上限を適用） ---
     let visible_files: Vec<ProjectFileEntry> = if cloud {
         // スペック§5不変条件1: 未許可ファイルは名前も含めない
         scan.files
@@ -551,10 +551,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_rescan_does_not_panic_when_budget_splits_multibyte_char() {
-        // MAX_EXTRACT_BYTES_PER_PROJECT (100KB = 102400バイト) は3で割り切れないため、
+        // MAX_EXTRACT_BYTES_PER_PROJECT (50KB = 51200バイト) は3で割り切れないため、
         // 「あ」(3バイト)の繰り返しファイルだけを予算超過まで並べると、最後のファイルで
         // 残り予算がちょうど文字の途中（3の倍数でないバイト位置）に落ちる。
-        // 102400 % 9999 = 2410, 2410 % 3 = 1 → 文字境界ではない。
+        // 51200 % 9999 = 1205, 1205 % 3 = 2 → 文字境界ではない。
+        assert_eq!(
+            extractor::MAX_EXTRACT_BYTES_PER_PROJECT % 9999 % 3,
+            2,
+            "上限を変えたらファイル数と大きさを選び直す"
+        );
         let dir = tempfile::tempdir().unwrap();
         // 「あ」(3バイト) を 3333 回 = 9999バイト/ファイル。10KB上限(MAX_EXTRACT_BYTES_PER_FILE)未満。
         let chunk: String = "あ".repeat(3333);

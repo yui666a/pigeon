@@ -2,12 +2,23 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
+use crate::classifier::{LlmClassifier, TextGenerator};
 use crate::error::AppError;
+
+/// 既定の文脈長（トークン）。分類プロンプトは案件数に比例して伸び、AI 要約と
+/// ダイジェストは入力上限まで使うと 2 万トークン前後になる。Ollama の既定
+/// （VRAM 24GiB 未満では 4096）のままだと黙って切り詰められる。8B モデルで
+/// KV キャッシュ 4GB 程度に収まる値にしている。設定 `ollama_num_ctx` で変えられる。
+pub const DEFAULT_NUM_CTX: u32 = 32768;
+
+/// chat のタイムアウト。モデルのコールドロードと長い入力の評価で 30 秒を超えうる
+/// （埋め込みの 120 秒と揃える）。
+const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct OllamaClassifier {
     endpoint: String,
     model: String,
+    num_ctx: u32,
     client: reqwest::Client,
 }
 
@@ -16,20 +27,28 @@ impl OllamaClassifier {
         let endpoint = endpoint.into();
         let model = model.into();
         let client = if is_local_ollama(&endpoint, &model) {
-            local_http_client(Duration::from_secs(30))?
+            local_http_client(CHAT_TIMEOUT)?
         } else {
-            build_http_client()?
+            reqwest::Client::builder()
+                .timeout(CHAT_TIMEOUT)
+                .build()
+                .map_err(|e| AppError::HttpRequest(e.to_string()))?
         };
         Ok(Self {
             endpoint,
             model,
+            num_ctx: DEFAULT_NUM_CTX,
             client,
         })
     }
 
-    /// /api/chat を呼び、応答テキストを返す（classify と TextGenerator の共通部）。
-    async fn chat(&self, system_prompt: &str, user_prompt: &str) -> Result<String, AppError> {
-        let request_body = OllamaChatRequest {
+    pub fn with_num_ctx(mut self, num_ctx: u32) -> Self {
+        self.num_ctx = num_ctx;
+        self
+    }
+
+    fn chat_request(&self, system_prompt: &str, user_prompt: &str) -> OllamaChatRequest {
+        OllamaChatRequest {
             model: self.model.clone(),
             messages: vec![
                 OllamaMessage {
@@ -42,7 +61,15 @@ impl OllamaClassifier {
                 },
             ],
             stream: false,
-        };
+            options: OllamaOptions {
+                num_ctx: self.num_ctx,
+            },
+        }
+    }
+
+    /// /api/chat を呼び、応答テキストを返す（classify と TextGenerator の共通部）。
+    async fn chat(&self, system_prompt: &str, user_prompt: &str) -> Result<String, AppError> {
+        let request_body = self.chat_request(system_prompt, user_prompt);
 
         let url = format!("{}/api/chat", self.endpoint);
         let response = self
@@ -119,6 +146,12 @@ struct OllamaChatRequest {
     model: String,
     messages: Vec<OllamaMessage>,
     stream: bool,
+    options: OllamaOptions,
+}
+
+#[derive(Debug, Serialize)]
+struct OllamaOptions {
+    num_ctx: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,6 +207,18 @@ impl LlmClassifier for OllamaClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_chat_request_sets_num_ctx() {
+        // 指定しないと Ollama の既定（VRAM によっては 4096）でプロンプトが黙って切り詰められる
+        let c = OllamaClassifier::new("http://localhost:11434", "llama3.1:8b").unwrap();
+        let req = serde_json::to_value(c.chat_request("s", "u")).unwrap();
+        assert_eq!(req["options"]["num_ctx"], DEFAULT_NUM_CTX);
+
+        let c = c.with_num_ctx(8192);
+        let req = serde_json::to_value(c.chat_request("s", "u")).unwrap();
+        assert_eq!(req["options"]["num_ctx"], 8192);
+    }
 
     #[test]
     fn test_loopback_endpoint_with_local_model_is_local() {

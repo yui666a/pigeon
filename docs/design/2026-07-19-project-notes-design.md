@@ -84,6 +84,7 @@ CREATE INDEX idx_project_note_ai_history_project
 - `src-tauri/src/project_context/` に既存の `digest.rs`（案件ダイジェスト生成）があるが、これはディレクトリのファイル一覧が入力。**メール版**の生成ロジックを新設する（`project_notes` 側 or 新モジュール `project_note_digest`）:
   - 入力: 案件に属するメール群（`mail_project_assignments` 経由）。各メールから**件名・送信者・本文冒頭1000文字**を集約（classifier と同一境界）
   - 件数上限: 直近50件でサンプリング。超過分は切り捨て、切り捨てた件数を `log` に残す（サイレント切り捨て禁止）
+  - 文字数上限: 入力全体で 20,000 字（ローカル LLM の文脈長に収めるため）。超える分のメールは件数上限と同じく切り捨てて件数を返す
   - プロンプト: 既存 `digest.rs` を流用しつつメール向けに調整。「主なファイル」は落とし「主なやり取り/論点」等に置換。出力は Markdown（公演・会場・関係者・キーワード等の箇条書き）
   - LLM: 既存 `TextGenerator` 抽象。デフォルト Ollama、`cloud` フラグでクラウド（既存の警告フロー）
   - メール0件: 生成せず「対象メールがありません」を返す
