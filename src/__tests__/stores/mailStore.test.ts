@@ -381,6 +381,35 @@ describe("mailStore", () => {
       expect(useMailStore.getState().unreadCounts).toEqual({ by_project: { p1: 3 }, unclassified: 2 });
     });
 
+    it("アカウントを切り替えた時点で前アカウントの一覧を空にする（応答待ち・取得失敗でも残さない）", () => {
+      useMailStore.setState({
+        threads: [makeThread([makeMail("a0")])],
+        unclassifiedThreads: [makeThread([makeMail("u0")])],
+        unclassifiedMails: [makeMail("u0")],
+        hasMoreThreads: true,
+        hasMoreUnclassified: true,
+      });
+
+      useAccountStore.setState({ selectedAccountId: "accB" });
+
+      const st = useMailStore.getState();
+      expect(st.threads).toEqual([]);
+      expect(st.unclassifiedThreads).toEqual([]);
+      expect(st.unclassifiedMails).toEqual([]);
+      expect(st.hasMoreThreads).toBe(false);
+      expect(st.hasMoreUnclassified).toBe(false);
+    });
+
+    it("切替前に出した取得の応答は、切替後に返っても一覧へ入れない", async () => {
+      const slow = deferred();
+      mockInvoke.mockReturnValueOnce(slow.promise);
+      const pending = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      useAccountStore.setState({ selectedAccountId: "accB" });
+      slow.resolve({ threads: [makeThread([makeMail("a-late")])], has_more: false });
+      await pending;
+      expect(useMailStore.getState().threads).toEqual([]);
+    });
+
     it("古い fetchThreads の応答は新しい取得の結果を上書きしない", async () => {
       const first = deferred();
       const second = deferred();

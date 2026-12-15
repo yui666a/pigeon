@@ -686,3 +686,19 @@ function reportBulkResult(result: BulkResult, actionLabel: string): void {
     useErrorStore.getState().addError(`${actionLabel}に失敗しました（${failed.length}件）`);
   }
 }
+
+// アカウントを切り替えたら前アカウントの一覧を即座に空にする。応答待ちの間や取得失敗時に
+// 前アカウントのメールが残ると、そのまま一括操作が「新アカウント × 前アカウントのメール」で
+// 実行されてしまう。進行中の取得も世代を進めて捨てる。
+useAccountStore.subscribe((state, prev) => {
+  if (state.selectedAccountId === prev.selectedAccountId) return;
+  threadsSeq++;
+  unclassifiedSeq++;
+  useMailStore.setState({
+    threads: [],
+    unclassifiedThreads: [],
+    unclassifiedMails: [],
+    hasMoreThreads: false,
+    hasMoreUnclassified: false,
+  });
+});
