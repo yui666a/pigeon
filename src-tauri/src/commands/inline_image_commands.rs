@@ -72,7 +72,7 @@ pub async fn get_inline_images(
         if let Some(cached) = load_cached_attachments(&conn, &mail_id)? {
             return Ok(to_inline_images(&cached));
         }
-        crate::commands::mail_policy::ensure_raw_fetchable(&mail.folder)?;
+        crate::commands::mail_policy::ensure_raw_fetchable(&mail.folder, mail.uid_confirmed)?;
         let account = accounts::get_account(&conn, &mail.account_id)?;
         (mail, account)
     };

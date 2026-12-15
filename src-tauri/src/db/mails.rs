@@ -366,12 +366,18 @@ fn set_mail_bool_column(
     mail_id: &str,
     column: &str,
     value: bool,
-) -> Result<(String, u32), AppError> {
-    let (folder, uid): (String, u32) = conn
+) -> Result<ServerLocation, AppError> {
+    let location = conn
         .query_row(
-            "SELECT folder, uid FROM mails WHERE id = ?1",
+            "SELECT folder, uid, uid_confirmed FROM mails WHERE id = ?1",
             params![mail_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok(ServerLocation {
+                    folder: row.get(0)?,
+                    uid: row.get(1)?,
+                    uid_confirmed: row.get(2)?,
+                })
+            },
         )
         .optional()?
         .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))?;
@@ -379,16 +385,25 @@ fn set_mail_bool_column(
         &format!("UPDATE mails SET {} = ?1 WHERE id = ?2", column),
         params![value, mail_id],
     )?;
-    Ok((folder, uid))
+    Ok(location)
+}
+
+/// サーバー反映に必要な、行のサーバー上の位置。
+#[derive(Debug, PartialEq)]
+pub struct ServerLocation {
+    pub folder: String,
+    pub uid: u32,
+    /// false なら uid はサーバー上の別メールを指しうる（mail_policy::is_local_only）
+    pub uid_confirmed: bool,
 }
 
 /// メールを既読にし、サーバー反映に必要な (folder, uid) を返す。
-pub fn mark_read(conn: &Connection, mail_id: &str) -> Result<(String, u32), AppError> {
+pub fn mark_read(conn: &Connection, mail_id: &str) -> Result<ServerLocation, AppError> {
     set_mail_bool_column(conn, mail_id, "is_read", true)
 }
 
 /// メールを未読に戻し、サーバー反映に必要な (folder, uid) を返す（mark_read の逆）。
-pub fn mark_unread(conn: &Connection, mail_id: &str) -> Result<(String, u32), AppError> {
+pub fn mark_unread(conn: &Connection, mail_id: &str) -> Result<ServerLocation, AppError> {
     set_mail_bool_column(conn, mail_id, "is_read", false)
 }
 
@@ -397,7 +412,7 @@ pub fn set_flagged(
     conn: &Connection,
     mail_id: &str,
     flagged: bool,
-) -> Result<(String, u32), AppError> {
+) -> Result<ServerLocation, AppError> {
     set_mail_bool_column(conn, mail_id, "is_flagged", flagged)
 }
 
@@ -850,9 +865,15 @@ mod tests {
         mail.uid = 42;
         insert_mail(&conn, &mail).unwrap();
 
-        let (folder, uid) = mark_read(&conn, "m1").unwrap();
-        assert_eq!(folder, "INBOX");
-        assert_eq!(uid, 42);
+        let location = mark_read(&conn, "m1").unwrap();
+        assert_eq!(
+            location,
+            ServerLocation {
+                folder: "INBOX".into(),
+                uid: 42,
+                uid_confirmed: true,
+            }
+        );
 
         let stored = get_mail_by_id(&conn, "m1").unwrap();
         assert!(stored.is_read);
@@ -873,9 +894,15 @@ mod tests {
         mail.is_read = true;
         insert_mail(&conn, &mail).unwrap();
 
-        let (folder, uid) = mark_unread(&conn, "m1").unwrap();
-        assert_eq!(folder, "INBOX");
-        assert_eq!(uid, 42);
+        let location = mark_unread(&conn, "m1").unwrap();
+        assert_eq!(
+            location,
+            ServerLocation {
+                folder: "INBOX".into(),
+                uid: 42,
+                uid_confirmed: true,
+            }
+        );
 
         let stored = get_mail_by_id(&conn, "m1").unwrap();
         assert!(!stored.is_read);
@@ -895,9 +922,15 @@ mod tests {
         mail.uid = 42;
         insert_mail(&conn, &mail).unwrap();
 
-        let (folder, uid) = set_flagged(&conn, "m1", true).unwrap();
-        assert_eq!(folder, "INBOX");
-        assert_eq!(uid, 42);
+        let location = set_flagged(&conn, "m1", true).unwrap();
+        assert_eq!(
+            location,
+            ServerLocation {
+                folder: "INBOX".into(),
+                uid: 42,
+                uid_confirmed: true,
+            }
+        );
         assert!(get_mail_by_id(&conn, "m1").unwrap().is_flagged);
 
         set_flagged(&conn, "m1", false).unwrap();

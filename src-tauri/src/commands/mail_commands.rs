@@ -243,9 +243,13 @@ pub(crate) async fn mark_read_service(
     account_id: &str,
     mail_id: &str,
 ) -> Result<(), AppError> {
-    let (folder, uid) = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
+    let mails::ServerLocation {
+        folder,
+        uid,
+        uid_confirmed,
+    } = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
 
-    if crate::commands::mail_policy::is_local_only_folder(&folder) {
+    if crate::commands::mail_policy::is_local_only(&folder, uid_confirmed) {
         return Ok(());
     }
 
@@ -352,7 +356,7 @@ pub(crate) async fn delete_mail_inner(
     // サーバー処理中は DB ロックを保持しない
     let mail = state.with_conn(|conn| mails::get_mail_by_id(conn, mail_id))?;
 
-    if plan_delete(&mail.folder) == DeletePlan::Server {
+    if plan_delete(&mail.folder, mail.uid_confirmed) == DeletePlan::Server {
         let (auth_type, username, credential) = creds
             .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
             .await?;
@@ -413,7 +417,12 @@ pub(crate) async fn archive_mail_inner(
 ) -> Result<(), AppError> {
     let mail = state.with_conn(|conn| mails::get_mail_by_id(conn, mail_id))?;
 
-    let plan = plan_archive(&account.provider, &mail.folder, archive_folder);
+    let plan = plan_archive(
+        &account.provider,
+        &mail.folder,
+        mail.uid_confirmed,
+        archive_folder,
+    );
     if plan != ArchivePlan::LocalOnly {
         let copy_dest = match &plan {
             ArchivePlan::CopyThenDelete(dest) => Some(dest.as_str()),
