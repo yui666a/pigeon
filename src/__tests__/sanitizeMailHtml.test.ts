@@ -35,3 +35,24 @@ describe("sanitizeMailHtml: 外部画像の除去", () => {
     expect(out).not.toContain("tracker.example");
   });
 });
+
+describe("sanitizeMailHtml: img 以外の外部リソース経路の除去", () => {
+  const cases: [string, string][] = [
+    ["picture/source の srcset", '<picture><source srcset="https://tracker.example/p.gif"><img src="data:image/png;base64,AAAA"></picture>'],
+    ["video の poster と src", '<video poster="https://tracker.example/p.gif" src="https://tracker.example/v.mp4"></video>'],
+    ["audio の src", '<audio src="https://tracker.example/a.mp3"></audio>'],
+    ["source の src", '<video><source src="https://tracker.example/v.mp4"></video>'],
+    ["track の src", '<video><track src="https://tracker.example/t.vtt"></video>'],
+    ["table の background", '<table background="https://tracker.example/bg.gif"><tr><td background="https://tracker.example/bg2.gif">x</td></tr></table>'],
+    ["area の href", '<map name="m"><area href="https://tracker.example/click" shape="rect" coords="0,0,9,9"></map>'],
+  ];
+  it.each(cases)("%s を除去する", (_name, html) => {
+    expect(sanitizeMailHtml(html)).not.toContain("tracker.example");
+  });
+
+  it("通常のテキストと表の構造は保持する", () => {
+    const out = sanitizeMailHtml("<table><tr><td>本文</td></tr></table>");
+    expect(out).toContain("本文");
+    expect(out).toContain("<td>");
+  });
+});
