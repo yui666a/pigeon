@@ -637,7 +637,7 @@ mod tests {
     fn test_build_project_summaries_includes_cached_context() {
         let conn = setup_db();
         let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
-        crate::db::project_contexts::upsert_generated(&conn, &p.id, "会場: 〇〇ホール", "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "会場: 〇〇ホール", "i")
             .unwrap();
 
         let summaries = build_project_summaries(&conn, "acc1", false).unwrap();
@@ -648,7 +648,7 @@ mod tests {
     fn test_build_project_summaries_cloud_excludes_unallowed_context() {
         let conn = setup_db();
         let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
-        crate::db::project_contexts::upsert_generated(&conn, &p.id, "秘密のコンテキスト", "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "秘密のコンテキスト", "i")
             .unwrap();
         // allow_cloud_context はデフォルト false のまま
 
@@ -1302,15 +1302,9 @@ mod tests {
         let conn = setup_db();
         insert_child(&conn, "root", "ツアー", None);
         insert_child(&conn, "leaf", "音響", Some("root"));
-        crate::db::project_contexts::upsert_generated(
-            &conn,
-            "root",
-            "ツアー全体の共有情報",
-            "h",
-            "i",
-        )
-        .unwrap();
-        crate::db::project_contexts::upsert_generated(&conn, "leaf", "音響の機材リスト", "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, "root", "ツアー全体の共有情報", "i")
+            .unwrap();
+        crate::db::project_contexts::upsert_generated(&conn, "leaf", "音響の機材リスト", "i")
             .unwrap();
 
         let entries = build_effective_context(&conn, "leaf").unwrap();

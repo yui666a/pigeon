@@ -166,6 +166,15 @@ impl ClassifyBatches {
         Ok(())
     }
 
+    /// 実行中のまま抜けた（panic・Future の破棄）バッチを破棄する。
+    /// pause 済み（running=false）と finish 済み（エントリなし）には何もしない。
+    fn abandon_if_running(&self, account_id: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(account_id).is_some_and(|e| e.running) {
+            map.remove(account_id);
+        }
+    }
+
     /// キャンセル要求。実行中ならフラグのみ立て（ループが次のメール処理前に
     /// 検知して中断）、停止中（承認待ち）ならバッチを即破棄する。
     pub fn cancel(&self, account_id: &str) -> Result<(), AppError> {
@@ -192,6 +201,20 @@ impl ClassifyBatches {
 /// 1 件分の処理は `classify_one` に委譲するため、LLM 呼び出し中に DB ロックを
 /// 保持しない方針もそのまま維持される（`ClassifyBatches` のロックも
 /// メール間の状態更新時のみ短く取る）。
+/// classify_batch の実行中を表すガード。finish / pause を通らずに抜けたとき
+/// （panic・Future の破棄）に running が残り、再起動まで AlreadyRunning を
+/// 返し続けるのを防ぐ。
+struct RunningBatch<'a> {
+    batches: &'a ClassifyBatches,
+    account_id: &'a str,
+}
+
+impl Drop for RunningBatch<'_> {
+    fn drop(&mut self) {
+        self.batches.abandon_if_running(self.account_id);
+    }
+}
+
 /// 進捗は `on_progress(処理済み件数, キュー全長, 案件に確定割り当てされた mail_id)`
 /// で都度通知する。第3引数は、そのステップで案件へ確定割り当て（Assign）された
 /// メールの ID（フロントが未分類一覧から即座に消すために使う）。確信度不足で
@@ -211,6 +234,10 @@ pub async fn classify_batch(
     })?;
     let Some((queue, start)) = begun else {
         return Ok(ClassifyBatchOutcome::AlreadyRunning);
+    };
+    let _running = RunningBatch {
+        batches,
+        account_id,
     };
 
     let total = queue.len();
@@ -920,7 +947,7 @@ mod tests {
         let conn = db.lock().unwrap();
         insert_test_mail(&conn, "m1", "Subject");
         let proj = insert_project(&conn, "Proj");
-        crate::db::project_contexts::upsert_generated(&conn, &proj.id, SECRET_CONTEXT, "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, &proj.id, SECRET_CONTEXT, "i")
             .unwrap();
         crate::db::project_contexts::set_allow_cloud_context(&conn, &proj.id, allow_cloud).unwrap();
         crate::db::settings::set(&conn, "llm_provider", provider).unwrap();
@@ -1505,6 +1532,44 @@ mod tests {
         assert!(matches!(
             outcome,
             ClassifyBatchOutcome::Completed { done: 2, total: 2 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_panic_does_not_leave_batch_running() {
+        // async タスク内の panic でもプロセスは生き続ける。running が残ると
+        // そのアカウントの分類は再起動まで AlreadyRunning を返し続ける
+        use futures::FutureExt;
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+            insert_project(&conn, "Proj")
+        };
+
+        // 結果を持たない SeqLlm は最初の分類で panic する
+        let panicking = SeqLlm::new(vec![]);
+        let res = std::panic::AssertUnwindSafe(classify_batch(
+            &db,
+            &panicking,
+            &pending,
+            &batches,
+            "acc1",
+            |_, _, _| {},
+        ))
+        .catch_unwind()
+        .await;
+        assert!(res.is_err());
+
+        let good = SeqLlm::new(vec![assign_result(&proj.id, 0.9); 3]);
+        let outcome = classify_batch(&db, &good, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
         ));
     }
 
