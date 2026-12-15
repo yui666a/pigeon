@@ -178,6 +178,7 @@ const MIGRATIONS: &[Migration] = &[
     (22, migrate_v22),
     (23, migrate_v23),
     (24, migrate_v24),
+    (27, migrate_v27),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -726,6 +727,25 @@ fn migrate_v24(conn: &Connection) -> Result<(), AppError> {
            SET date = strftime('%Y-%m-%dT%H:%M:%SZ', date)
          WHERE strftime('%Y-%m-%dT%H:%M:%SZ', date) IS NOT NULL
            AND date <> strftime('%Y-%m-%dT%H:%M:%SZ', date);
+        ",
+    )?;
+    Ok(())
+}
+
+/// フォルダごとの UIDVALIDITY（RFC 3501 §2.3.1.1）。変わったらそのフォルダの uid は
+/// 別メールを指しうるため、照合用に保存する。message_id の索引は、UIDVALIDITY が
+/// 変わった後に message_id で uid を付け直す取り込みで 1 通ごとに引くため。
+fn migrate_v27(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE folder_uid_validity (
+            account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            folder       TEXT NOT NULL,
+            uid_validity INTEGER NOT NULL,
+            PRIMARY KEY (account_id, folder)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mails_message_id
+            ON mails(account_id, folder, message_id);
         ",
     )?;
     Ok(())

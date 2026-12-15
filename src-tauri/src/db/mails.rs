@@ -259,7 +259,9 @@ pub fn get_max_uid(conn: &Connection, account_id: &str, folder: &str) -> Result<
 /// （ここ未満の UID をサーバーへ遡って問い合わせる）に使う。
 pub fn get_min_uid(conn: &Connection, account_id: &str, folder: &str) -> Result<u32, AppError> {
     let uid: u32 = conn.query_row(
-        "SELECT COALESCE(MIN(uid), 0) FROM mails WHERE account_id = ?1 AND folder = ?2",
+        // 未確定の uid（UIDVALIDITY が変わる前の UID 体系）は起点にならない
+        "SELECT COALESCE(MIN(uid), 0) FROM mails
+         WHERE account_id = ?1 AND folder = ?2 AND uid_confirmed = 1",
         params![account_id, folder],
         |row| row.get(0),
     )?;
@@ -300,7 +302,7 @@ pub fn update_flag_state(
     {
         let mut stmt = tx.prepare(
             "UPDATE mails SET is_read = ?1, is_flagged = ?2
-             WHERE account_id = ?3 AND folder = ?4 AND uid = ?5
+             WHERE account_id = ?3 AND folder = ?4 AND uid = ?5 AND uid_confirmed = 1
                AND (is_read != ?1 OR is_flagged != ?2)",
         )?;
         for (uid, (is_seen, is_flagged)) in flags_by_uid {
@@ -309,6 +311,65 @@ pub fn update_flag_state(
     }
     tx.commit()?;
     Ok(updated)
+}
+
+/// 保存済みの UIDVALIDITY（RFC 3501 §2.3.1.1）。未記録なら None。
+pub fn get_uid_validity(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+) -> Result<Option<u32>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT uid_validity FROM folder_uid_validity WHERE account_id = ?1 AND folder = ?2",
+            params![account_id, folder],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// SELECT で得た UIDVALIDITY を保存済みの値と照合して記録する。変わっていたら
+/// そのフォルダの行の uid を未確定にし（サーバー操作を止め、同期で message_id から
+/// 付け直させる）、true を返す。初回の記録では既存行の uid を正しいとみなす。
+pub fn apply_uid_validity(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+    current: u32,
+) -> Result<bool, AppError> {
+    crate::db::tx::with_tx(conn, |conn| {
+        let stored = get_uid_validity(conn, account_id, folder)?;
+        let changed = stored.is_some_and(|v| v != current);
+        if changed {
+            conn.execute(
+                "UPDATE mails SET uid_confirmed = 0 WHERE account_id = ?1 AND folder = ?2",
+                params![account_id, folder],
+            )?;
+        }
+        if stored != Some(current) {
+            conn.execute(
+                "INSERT INTO folder_uid_validity (account_id, folder, uid_validity)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (account_id, folder) DO UPDATE SET uid_validity = excluded.uid_validity",
+                params![account_id, folder, current],
+            )?;
+        }
+        Ok(changed)
+    })
+}
+
+/// uid が未確定の行があるか（取り込みを message_id での付け直しにする判断）。
+pub fn has_unconfirmed_uid(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+) -> Result<bool, AppError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mails
+                        WHERE account_id = ?1 AND folder = ?2 AND uid_confirmed = 0)",
+        params![account_id, folder],
+        |row| row.get(0),
+    )?)
 }
 
 /// メールの行を削除する。mail_project_assignments / mail_attachments /
@@ -824,6 +885,76 @@ mod tests {
         assert!(m1_after.is_flagged);
         assert!(!m2_after.is_read);
         assert!(!m2_after.is_flagged);
+    }
+
+    #[test]
+    fn test_update_flag_state_ignores_rows_with_unconfirmed_uid() {
+        // UIDVALIDITY が変わった後の古い uid は、サーバーの別メールのフラグを指す
+        let conn = setup_db();
+        let mut stale = make_mail("m1", "<m1@example.com>", "A", "2026-07-12T10:00:00");
+        stale.uid = 5;
+        stale.uid_confirmed = false;
+        insert_mail(&conn, &stale).unwrap();
+
+        let flags = HashMap::from([(5u32, (true, true))]);
+        assert_eq!(
+            update_flag_state(&conn, "acc1", "INBOX", &flags).unwrap(),
+            0
+        );
+        assert!(!get_mail_by_id(&conn, "m1").unwrap().is_read);
+    }
+
+    // --- UIDVALIDITY（RFC 3501 §2.3.1.1） ---
+
+    #[test]
+    fn test_first_uid_validity_is_recorded_without_reset() {
+        let conn = setup_db();
+        insert_mail(
+            &conn,
+            &make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00"),
+        )
+        .unwrap();
+
+        assert!(!apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap());
+        assert_eq!(get_uid_validity(&conn, "acc1", "INBOX").unwrap(), Some(100));
+        assert!(get_mail_by_id(&conn, "m1").unwrap().uid_confirmed);
+    }
+
+    #[test]
+    fn test_unchanged_uid_validity_keeps_uids() {
+        let conn = setup_db();
+        insert_mail(
+            &conn,
+            &make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00"),
+        )
+        .unwrap();
+        apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap();
+
+        assert!(!apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap());
+        assert!(get_mail_by_id(&conn, "m1").unwrap().uid_confirmed);
+    }
+
+    #[test]
+    fn test_changed_uid_validity_marks_the_folder_uids_unconfirmed() {
+        let conn = setup_db();
+        insert_mail(
+            &conn,
+            &make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00"),
+        )
+        .unwrap();
+        let mut other_folder = make_mail("m2", "<m2@e>", "B", "2026-07-12T10:00:00");
+        other_folder.folder = "Sent".into();
+        insert_mail(&conn, &other_folder).unwrap();
+        apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap();
+
+        assert!(apply_uid_validity(&conn, "acc1", "INBOX", 200).unwrap());
+        assert_eq!(get_uid_validity(&conn, "acc1", "INBOX").unwrap(), Some(200));
+        assert!(!get_mail_by_id(&conn, "m1").unwrap().uid_confirmed);
+        assert!(has_unconfirmed_uid(&conn, "acc1", "INBOX").unwrap());
+        assert!(
+            get_mail_by_id(&conn, "m2").unwrap().uid_confirmed,
+            "別フォルダは触らない"
+        );
     }
 
     #[test]

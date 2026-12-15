@@ -63,12 +63,16 @@
   退避してから取り込む。推定値はサーバー上のどのメールも指していない。取り込みをスキップすると、
   UID 昇順の同期で watermark がその UID を越え、そのメールは二度と取り込まれない。
   確定済みの別メールが塞いでいる場合だけはスキップして警告する。
+- フォルダごとに UIDVALIDITY（RFC 3501 §2.3.1.1）を保存し、同期・バックフィルの SELECT のたびに照合する。
+  変わっていたらそのフォルダの行をすべて `uid_confirmed = 0` にする。未確定の行にはサーバー操作
+  （削除・アーカイブ・フラグ・元メール取得）をせず、フラグ再同期も当てない。watermark は確定行だけで
+  計算するので取り直しになり、未確定の行があるあいだの取り込みは `message_id` で既存行に uid を付け直す。
 
 ### 3. Sent フォルダは LocalOnly 扱い
 
 - 削除・アーカイブ・スター・未読戻しにおいて、`folder == "Sent"` はサーバー反映せず
   ローカル更新のみとする（`plan_delete` / `plan_archive` = `LocalOnly`、
-  `is_local_only_folder("Sent") == true`）。
+  `is_local_only("Sent", _) == true`）。
 - 理由は、送信直後・同期前の Sent 行は `uid_confirmed = 0`（推定値）のままであり、
   サーバー反映すると別メールを操作する危険があるため。現行の判定はフォルダ名しか見ておらず
   `uid_confirmed` を見ていないので、安全側に倒して Sent 全体を LocalOnly とする。
@@ -150,17 +154,16 @@ INBOX 時代のもので All Mail 上では別 UID になる。UID が特定で�
 - **新しいメール操作を追加するときは本規約に従う。** 破壊的操作はサーバー成功 → ローカル反映の
   順序厳守、可逆操作は DB 即時 + ベストエフォート、Sent は LocalOnly、本文取得は BODY.PEEK[]、
   UID 信頼性は `uid_confirmed` で判断する。
-- **判定は `commands/mail_policy.rs`（`plan_delete` / `plan_archive` / `is_local_only_folder`）
+- **判定は `commands/mail_policy.rs`（`plan_delete` / `plan_archive` / `is_local_only`）
   1箇所を経由する。** 個別コマンドで同じ判定を再実装しない。`bulk_commands.rs` は
   `mail_commands` の共通内部関数（`delete_mail_inner` / `archive_mail_inner`）へ委譲し、
-  `flag_commands.rs` は `mail_policy::is_local_only_folder` を直接参照する形へ統合済みである。
+  `flag_commands.rs` は `mail_policy::is_local_only` を直接参照する形へ統合済みである。
   以後、複製を再導入しないことを本 ADR で規約化する。残る統合・トラッキングは
   `docs/BACKLOG.md` を参照すること。
-- **将来拡張の土台**: `plan_delete(folder, uid_confirmed)` /
-  `plan_archive(provider, folder, archive_folder, uid_confirmed)` へシグネチャを拡張し、
-  `folder == "Sent" && uid_confirmed` のときは通常のサーバー反映経路へ、
-  `!uid_confirmed` のときのみ LocalOnly とすれば、Sent の削除・アーカイブのサーバー反映を
-  安全に解禁できる。土台となる `uid_confirmed` は導入済みである。
+- **将来拡張の土台**: 判定はすでに `plan_delete(folder, uid_confirmed)` /
+  `plan_archive(provider, folder, uid_confirmed, archive_folder)` の形で、`!uid_confirmed` は
+  フォルダによらず LocalOnly になる。`folder == "Sent"` の一律 LocalOnly を外せば、確定済みの
+  Sent 行の削除・アーカイブのサーバー反映を解禁できる。
 - **unarchive のサーバー反映**は、`async-imap` の更新または生コマンド実装で COPYUID を
   読めるようになった時点で再検討する。
 
