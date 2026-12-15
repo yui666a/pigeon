@@ -183,7 +183,9 @@ mod tests {
         let (conn, store) = setup();
         settings::set(&conn, "llm_provider", "claude").unwrap();
         store.insert("claude_api_key", b"sk-ant-xxx").unwrap();
-        assert!(build_classifier(&conn, &store).is_ok());
+        let classifier = build_classifier(&conn, &store).unwrap();
+        // ローカル判定を持たない生成器は既定でクラウド（ADR 0002 フェイルクローズ）
+        assert!(classifier.is_cloud());
     }
 
     #[test]

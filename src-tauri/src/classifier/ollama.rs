@@ -66,11 +66,11 @@ impl OllamaClassifier {
 /// host が loopback 以外・Ollama のクラウドモデル（タグが `cloud` / `*-cloud`）・
 /// 解析できない endpoint はローカルとみなさない（ADR 0002 フェイルクローズ）。
 pub(crate) fn is_local_ollama(endpoint: &str, model: &str) -> bool {
-    let cloud_model = model.rsplit_once(':').is_some_and(|(_, tag)| {
+    let cloud_model = model.trim().rsplit_once(':').is_some_and(|(_, tag)| {
         let tag = tag.to_ascii_lowercase();
         tag == "cloud" || tag.ends_with("-cloud")
     });
-    let loopback_host = match url::Url::parse(endpoint)
+    let loopback_host = match url::Url::parse(endpoint.trim())
         .ok()
         .and_then(|u| u.host().map(|h| h.to_owned()))
     {
@@ -189,6 +189,7 @@ mod tests {
             "gpt-oss:120b-cloud",
             "glm-4.6:cloud",
             "qwen3-coder:480b-CLOUD",
+            "x:cloud ",
         ] {
             assert!(!is_local_ollama("http://localhost:11434", model), "{model}");
         }

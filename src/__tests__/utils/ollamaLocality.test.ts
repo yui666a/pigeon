@@ -26,7 +26,7 @@ describe("isLocalOllama", () => {
   });
 
   it("タグが cloud / *-cloud のモデルはローカルではない", () => {
-    for (const model of ["gpt-oss:120b-cloud", "glm-4.6:cloud", "x:7b-CLOUD"]) {
+    for (const model of ["gpt-oss:120b-cloud", "glm-4.6:cloud", "x:7b-CLOUD", "x:cloud "]) {
       expect(isLocalOllama("http://localhost:11434", model), model).toBe(false);
     }
     expect(isLocalOllama("http://localhost:11434", "cloudy-llm:7b")).toBe(true);
