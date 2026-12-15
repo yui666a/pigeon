@@ -76,6 +76,13 @@ pub(crate) fn parse_embed_response(
 impl OllamaEmbedder {
     /// build_embedding_http_client は Result を返すため new も Result
     pub fn new(endpoint: String, model: String, dimensions: usize) -> Result<Self, AppError> {
+        // 埋め込みは本文全文のチャンクを送るため、ADR 0002 の 1000 字境界に収まらない。
+        // 送信先がこのマシンの外なら送らない（警告だけで送ると取り消せない）。
+        if !crate::classifier::ollama::is_local_ollama(&endpoint, &model) {
+            return Err(AppError::Validation(
+                "埋め込みはローカルの Ollama（localhost）でのみ実行します".to_string(),
+            ));
+        }
         Ok(Self {
             endpoint,
             model,
@@ -195,6 +202,21 @@ mod tests {
     fn test_parse_embed_response_dims_mismatch_is_error() {
         let body = r#"{"embeddings": [[0.1, 0.2, 0.3]]}"#;
         assert!(parse_embed_response(body, 1, 2).is_err());
+    }
+
+    #[test]
+    fn test_embedder_refuses_non_local_endpoint_or_cloud_model() {
+        assert!(
+            OllamaEmbedder::new("http://localhost:11434".into(), "bge-m3".into(), 1024).is_ok()
+        );
+        assert!(matches!(
+            OllamaEmbedder::new("http://192.168.0.2:11434".into(), "bge-m3".into(), 1024),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            OllamaEmbedder::new("http://localhost:11434".into(), "embed:cloud".into(), 1024),
+            Err(AppError::Validation(_))
+        ));
     }
 
     #[test]

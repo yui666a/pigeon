@@ -59,6 +59,8 @@ ADRという単一の権威ある拠り所が無かったため、境界の定�
 | 2. 案件単位フラグ | 分類時のコンテキスト注入 | 不許可 | 案件コンテキスト（`PIGEON-CONTEXT.md` の内容）を分類プロンプトへ注入してよいか。中身はユーザーが目で確認できるファイルなので「読んで納得したものだけ許可」という運用ができる |
 | 3. ローカルLLM（Ollama）選択時 | すべて | 許可 | データがマシンから出ないため無条件で利用可 |
 
+「ローカル」かどうかは設定値ではなく、実際に送信する生成器のインスタンス（`TextGenerator::is_cloud`）から判定する。Ollama でも、エンドポイントの host が loopback 以外のとき、モデルのタグが `cloud` / `*-cloud`（Ollama のクラウドモデル）のとき、エンドポイントを解析できないときはクラウドとして扱う。本文全文のチャンクを送る埋め込みは、送信先がローカルでなければ実行しない。
+
 ### 4. フェイルクローズ（判定不能なら送らない）
 
 送信可否の判定は、危険側に倒れない（フェイルクローズ）ことを絶対条件とする。次を不変条件としてテストで担保する。
@@ -112,6 +114,7 @@ ADRという単一の権威ある拠り所が無かったため、境界の定�
 
 ### 関連する実装の位置
 
+- 送信先がクラウドかの判定: `src-tauri/src/classifier/mod.rs`（`TextGenerator::is_cloud`、既定はクラウド）と `src-tauri/src/classifier/ollama.rs`（`is_local_ollama`）
 - 送信可否の判定ロジック: `src-tauri/src/project_context/cloud_policy.rs`（`is_cloud_allowed`。フェイルクローズ・最長マッチ・file スコープ優先・`..` セグメント拒否を実装。不変条件はここのユニットテストで担保）
 - 許可ルールの永続化: `src-tauri/src/db/cloud_rules.rs`（`project_cloud_rules` テーブルのCRUD）
 - 本文文字数の定数: `src-tauri/src/models/classifier.rs`（`BODY_PREVIEW_CHARS = 1000`、`MailSummary::from_mail`）

@@ -62,8 +62,32 @@ impl OllamaClassifier {
     }
 }
 
+/// Ollama の送信先がこのマシンの中か。endpoint は任意 URL、モデルは自由入力なので、
+/// host が loopback 以外・Ollama のクラウドモデル（タグが `cloud` / `*-cloud`）・
+/// 解析できない endpoint はローカルとみなさない（ADR 0002 フェイルクローズ）。
+pub(crate) fn is_local_ollama(endpoint: &str, model: &str) -> bool {
+    let cloud_model = model.rsplit_once(':').is_some_and(|(_, tag)| {
+        let tag = tag.to_ascii_lowercase();
+        tag == "cloud" || tag.ends_with("-cloud")
+    });
+    let loopback_host = match url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    loopback_host && !cloud_model
+}
+
 #[async_trait]
 impl crate::classifier::TextGenerator for OllamaClassifier {
+    fn is_cloud(&self) -> bool {
+        !is_local_ollama(&self.endpoint, &self.model)
+    }
+
     async fn generate_text(
         &self,
         system_prompt: &str,
@@ -122,5 +146,64 @@ impl LlmClassifier for OllamaClassifier {
                 response.status()
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classifier::TextGenerator;
+
+    #[test]
+    fn test_loopback_endpoint_with_local_model_is_local() {
+        for ep in [
+            "http://localhost:11434",
+            "http://127.0.0.1:11434",
+            "http://[::1]:11434/",
+            "http://LOCALHOST:11434",
+        ] {
+            assert!(is_local_ollama(ep, "llama3.1:8b"), "{ep}");
+        }
+    }
+
+    #[test]
+    fn test_remote_endpoint_is_not_local() {
+        for ep in [
+            "http://192.168.1.10:11434",
+            "https://ollama.example.com",
+            "http://localhost.example.com:11434",
+        ] {
+            assert!(!is_local_ollama(ep, "llama3.1:8b"), "{ep}");
+        }
+    }
+
+    #[test]
+    fn test_unparseable_endpoint_is_not_local() {
+        assert!(!is_local_ollama("localhost:11434", "llama3.1:8b"));
+        assert!(!is_local_ollama("", "llama3.1:8b"));
+    }
+
+    #[test]
+    fn test_ollama_cloud_model_is_not_local() {
+        for model in [
+            "gpt-oss:120b-cloud",
+            "glm-4.6:cloud",
+            "qwen3-coder:480b-CLOUD",
+        ] {
+            assert!(!is_local_ollama("http://localhost:11434", model), "{model}");
+        }
+        // タグ以外に cloud を含むだけのモデルはローカル
+        assert!(is_local_ollama("http://localhost:11434", "cloudy-llm:7b"));
+    }
+
+    #[test]
+    fn test_classifier_is_cloud_follows_endpoint_and_model() {
+        let local = OllamaClassifier::new("http://localhost:11434", "llama3.1:8b").unwrap();
+        assert!(!local.is_cloud());
+        let remote = OllamaClassifier::new("http://10.0.0.5:11434", "llama3.1:8b").unwrap();
+        assert!(remote.is_cloud());
+        let cloud_model =
+            OllamaClassifier::new("http://localhost:11434", "gpt-oss:120b-cloud").unwrap();
+        assert!(cloud_model.is_cloud());
     }
 }

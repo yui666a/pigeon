@@ -258,30 +258,21 @@ pub fn run() {
                             return;
                         }
                     };
-                    let (classifier, cloud) = {
+                    let classifier = {
                         let conn = match db.0.lock() {
                             Ok(c) => c,
                             Err(_) => return,
                         };
-                        let classifier =
-                            match classifier::factory::build_classifier(&conn, secure_store) {
-                                Ok(c) => c,
-                                Err(_) => return,
-                            };
-                        // クラウドプロバイダ設定時は送信可否ポリシーを適用する
-                        // （起動時スキャンも rescan コマンドと同じ境界を通す）
-                        let cloud = match classifier::factory::is_cloud_provider_configured(&conn) {
+                        match classifier::factory::build_classifier(&conn, secure_store) {
                             Ok(c) => c,
                             Err(_) => return,
-                        };
-                        (classifier, cloud)
+                        }
                     };
                     for project_id in targets {
                         if let Err(e) = project_context::rescan_project(
                             &db.0,
                             classifier.as_ref(),
                             &project_id,
-                            cloud,
                         )
                         .await
                         {
