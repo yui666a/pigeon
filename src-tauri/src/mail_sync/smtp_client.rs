@@ -309,9 +309,9 @@ fn send_timeout(message_bytes: usize) -> Duration {
 /// 全体の上限で打ち切ったときのエラー。どの段階で切れたかは lettre の外から
 /// 分からず、本文を送り終えた後なら届いている。失敗と断定すると再送で二重送信になる。
 fn timeout_error(limit: Duration) -> AppError {
-    AppError::Smtp(format!(
-        "送信が {} 秒で完了しなかったため打ち切りました。送信できている可能性があります。\
-         再送する前に送信済みフォルダを確認してください",
+    AppError::SmtpOutcomeUnknown(format!(
+        "送信が {} 秒で完了しなかったため打ち切りました。相手に届いている可能性があります。\
+         届いていても Pigeon の送信済みには残らないため、宛先に届いたかを確かめてから再送してください",
         limit.as_secs()
     ))
 }
@@ -367,16 +367,20 @@ mod tests {
         let large = send_timeout(34 * 1024 * 1024);
         assert!(small >= Duration::from_secs(30));
         assert!(
-            large >= Duration::from_secs(34 * 1024 * 1024 / MIN_UPLOAD_BYTES_PER_SEC),
-            "最低想定の上り速度で送り切れる時間: {large:?}"
+            large
+                >= SEND_TIMEOUT_BASE
+                    + Duration::from_secs(34 * 1024 * 1024 / MIN_UPLOAD_BYTES_PER_SEC),
+            "接続・認証のぶん + 最低想定の上り速度で送り切れる時間: {large:?}"
         );
     }
 
     #[test]
     fn test_timeout_error_tells_the_result_is_unknown() {
         // 本文送信後の打ち切りは送れている可能性がある。失敗と言うと再送で二重送信になる
-        let msg = timeout_error(Duration::from_secs(60)).to_string();
-        assert!(msg.contains("送信済み"), "{msg}");
+        let err = timeout_error(Duration::from_secs(60));
+        assert!(matches!(err, AppError::SmtpOutcomeUnknown(_)));
+        // フロントはこの目印で「結果不明」を見分け、ワンクリックの再送を止める
+        assert!(err.to_string().starts_with("Send outcome unknown"), "{err}");
     }
 
     fn base_mail() -> OutgoingMail {

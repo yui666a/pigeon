@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { attachmentApi } from "../../api/attachmentApi";
 import { errorMessage } from "../../api/errors";
 import { useComposeStore } from "../../stores/composeStore";
@@ -34,6 +35,18 @@ export function ComposeModal() {
   const format = useComposeStore((s) => s.format);
   const attachments = useComposeStore((s) => s.attachments);
   const sending = useComposeStore((s) => s.sending);
+  const outcomeUnknown = useComposeStore((s) => s.outcomeUnknown);
+  // 前回の送信が届いたか分からないときは、同じボタンのワンクリックで再送させない
+  const sendOrConfirmResend = async () => {
+    if (outcomeUnknown) {
+      const ok = await ask(
+        "前回の送信は相手に届いている可能性があります。宛先に届いていないことを確かめましたか？再送すると二重に届くことがあります。",
+        { title: "再送の確認", kind: "warning", okLabel: "再送する", cancelLabel: "やめる" },
+      );
+      if (!ok) return;
+    }
+    await send();
+  };
   const accountId = useComposeStore((s) => s.accountId);
   const fromEmail = useAccountStore(
     (s) => s.accounts.find((a) => a.id === accountId)?.email,
@@ -229,6 +242,15 @@ export function ComposeModal() {
           </div>
         </div>
 
+        {outcomeUnknown && (
+          <p
+            role="alert"
+            className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800"
+          >
+            前回の送信は完了を確認できないまま打ち切りました。相手に届いている可能性があります。
+            Pigeon の送信済みには残らないため、宛先に届いたかを確かめてから再送してください。
+          </p>
+        )}
         <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
           <button
             onClick={() => void closeCompose()}
@@ -238,7 +260,7 @@ export function ComposeModal() {
             キャンセル
           </button>
           <button
-            onClick={() => void send()}
+            onClick={() => void sendOrConfirmResend()}
             disabled={sending || !hasAccount || overLimit}
             className="flex items-center gap-2 rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-40"
           >
@@ -248,7 +270,7 @@ export function ComposeModal() {
                 className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent"
               />
             )}
-            {sending ? "送信中" : "送信"}
+            {sending ? "送信中" : outcomeUnknown ? "再送" : "送信"}
           </button>
         </div>
       </div>

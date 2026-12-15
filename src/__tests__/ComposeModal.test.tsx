@@ -11,8 +11,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 const mockOpen = vi.fn();
+const mockAsk = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: (...args: unknown[]) => mockOpen(...args),
+  ask: (...args: unknown[]) => mockAsk(...args),
 }));
 
 function makeAccount(): Account {
@@ -46,6 +48,7 @@ describe("ComposeModal", () => {
       format: "plain",
       attachments: [],
       sending: false,
+      outcomeUnknown: false,
       replyToMailId: null,
       accountId: "acc1",
     });
@@ -72,6 +75,25 @@ describe("ComposeModal", () => {
     expect(
       screen.getByRole("button", { name: "キャンセル" }),
     ).toBeInTheDocument();
+  });
+
+  it("送信結果が不明なら警告を出し続け、送信ボタンを再送と分かる文言にする", () => {
+    useComposeStore.setState({ isOpen: true, outcomeUnknown: true });
+    render(<ComposeModal />);
+    expect(screen.getByRole("alert")).toHaveTextContent("届いている可能性があります");
+    expect(screen.getByRole("button", { name: "再送" })).toBeInTheDocument();
+  });
+
+  it("送信結果が不明なときの再送は確認で取り消せる", async () => {
+    mockAsk.mockResolvedValue(false);
+    useComposeStore.setState({ isOpen: true, outcomeUnknown: true, to: "a@ex.com" });
+    render(<ComposeModal />);
+
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await vi.waitFor(() => expect(mockAsk).toHaveBeenCalled());
+    await Promise.resolve();
+
+    expect(mockInvoke).not.toHaveBeenCalledWith("send_mail", expect.anything());
   });
 
   it("送信元アカウントのアドレスを From に表示する", () => {
