@@ -9,7 +9,7 @@ type FormStep = "select-provider" | "oauth" | "manual";
 const OAUTH_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 interface AccountFormProps {
-  onSubmit: (req: CreateAccountRequest) => void;
+  onSubmit: (req: CreateAccountRequest) => void | Promise<void>;
   onCancel: () => void;
 }
 

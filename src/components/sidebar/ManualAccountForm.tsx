@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { CreateAccountRequest } from "../../types/account";
 
 interface ManualAccountFormProps {
-  onSubmit: (req: CreateAccountRequest) => void;
+  onSubmit: (req: CreateAccountRequest) => void | Promise<void>;
   onBack: () => void;
 }
 
@@ -15,18 +15,31 @@ export function ManualAccountForm({ onSubmit, onBack }: ManualAccountFormProps) 
   const [smtpPort, setSmtpPort] = useState(587);
   const [password, setPassword] = useState("");
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const [submitting, setSubmitting] = useState(false);
+  // state の更新は次の描画まで反映されないため、同一 tick の二重 Enter は ref で弾く
+  const inFlight = useRef(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSubmit({
-      name,
-      email,
-      imap_host: imapHost,
-      imap_port: imapPort,
-      smtp_host: smtpHost,
-      smtp_port: smtpPort,
-      auth_type: "plain",
-      password,
-    });
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setSubmitting(true);
+    try {
+      await onSubmit({
+        name,
+        email,
+        imap_host: imapHost,
+        imap_port: imapPort,
+        smtp_host: smtpHost,
+        smtp_port: smtpPort,
+        auth_type: "plain",
+        provider: "other",
+        password,
+      });
+    } finally {
+      inFlight.current = false;
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -109,7 +122,8 @@ export function ManualAccountForm({ onSubmit, onBack }: ManualAccountFormProps) 
       <div className="flex gap-2">
         <button
           type="submit"
-          className="rounded bg-blue-600 px-4 py-1 text-sm text-white hover:bg-blue-700"
+          disabled={submitting}
+          className="rounded bg-blue-600 px-4 py-1 text-sm text-white hover:bg-blue-700 disabled:opacity-50"
         >
           追加
         </button>
