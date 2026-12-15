@@ -8,7 +8,6 @@ import { MailBody } from "./MailBody";
 import { MailActions } from "./MailActions";
 import { ClassifyApprovalBar } from "./ClassifyApprovalBar";
 import { EmptyState } from "../common/EmptyState";
-import { useViewingProjectId } from "../../utils/viewingProject";
 import { needsConfirmation } from "../../utils/classifyConfidence";
 import type { Mail } from "../../types/mail";
 
@@ -17,7 +16,6 @@ export function MailView() {
   const selectedMail = useMailStore((s) => s.selectedMail);
   const selectMail = useMailStore((s) => s.selectMail);
   const projects = useProjectStore((s) => s.projects);
-  const viewingProjectId = useViewingProjectId();
   const approveClassification = useClassifyStore((s) => s.approveClassification);
   const [confirmingMailId, setConfirmingMailId] = useState<string | null>(null);
 
@@ -31,9 +29,10 @@ export function MailView() {
   /** 要確認のメールだけ、バッジのクリックで確認バーを開けるようにする */
   const canConfirm = needsConfirmation(mail);
   const showApprovalBar = canConfirm && confirmingMailId === mail.id;
-  // 割り当て先は案件ビューなら選択中の案件。INBOX 等では確定先が一意に
-  // 決まらないため「修正する」で明示的に選ばせる
-  const currentProjectId = viewingProjectId ?? "";
+  // 確定先はメール自身の割り当て先。集約表示の選択ノード（親）を使うと、
+  // 子案件のメールが親へ付け替えられ correction_log が汚れる。
+  // 割り当て先が分からないときは「修正する」で明示的に選ばせる
+  const currentProjectId = mail.assigned_project_id ?? "";
 
   const approvalBar = showApprovalBar ? (
     <ClassifyApprovalBar
