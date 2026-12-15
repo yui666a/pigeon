@@ -167,6 +167,7 @@ pub fn parse_mime(
         // 受信直後のパース結果。案件への割り当てはこの後の分類で決まる
         assigned_by: None,
         confidence: None,
+        assigned_project_id: None,
     })
 }
 
