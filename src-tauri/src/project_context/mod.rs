@@ -177,6 +177,12 @@ pub async fn rescan_project(
 
         // ディレクトリ再スキャンによる差し替えも「AIがダイジェストを再生成した」ことと
         // 同義なので、手編集と同じ履歴退避付きの差し替えを使う（generate_project_note_ai と同じ方針）
+        // 差し替えの後で記録に失敗しても、新しい中身に古いポリシーが残らないよう先に stale にする
+        project_contexts::set_digest_policy(
+            &conn,
+            project_id,
+            Some(project_contexts::DIGEST_STALE),
+        )?;
         project_notes::replace_ai_md_with_history(&mut conn, project_id, &auto_body)?;
 
         let note = project_notes::get_note(&conn, project_id)?;
