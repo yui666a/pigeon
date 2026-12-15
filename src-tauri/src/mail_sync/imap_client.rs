@@ -207,6 +207,12 @@ async fn fetch_batch_with_size_guard(
         .filter_map(|m| m.uid.map(|uid| (uid, m.size)))
         .collect();
     let (small, oversized) = partition_by_size(&uid_sizes, MAX_MAIL_FETCH_BYTES);
+    let size_of = |uid: u32| {
+        uid_sizes
+            .iter()
+            .find(|(u, _)| *u == uid)
+            .and_then(|(_, size)| *size)
+    };
 
     let mut mails = Vec::with_capacity(uid_sizes.len());
     if !small.is_empty() {
@@ -226,6 +232,7 @@ async fn fetch_batch_with_size_guard(
                     is_flagged: contains_flagged(&flags),
                     flags: flags_to_string(&flags),
                     body: body.to_vec(),
+                    full_size: None,
                 });
             }
         }
@@ -253,6 +260,7 @@ async fn fetch_batch_with_size_guard(
                     is_flagged: contains_flagged(&flags),
                     flags: flags_to_string(&flags),
                     body: header.to_vec(),
+                    full_size: size_of(uid),
                 });
             }
         }
@@ -275,7 +283,10 @@ pub struct FetchedMail {
     pub is_flagged: bool,
     /// サーバーフラグの文字列表現（例: "\Seen \Answered"）。フラグなしは None
     pub flags: Option<String>,
+    /// 全文。サイズ上限を超えたメールはヘッダのみ（`full_size` が Some）
     pub body: Vec<u8>,
+    /// ヘッダのみ取得したときのメール全体のサイズ（RFC822.SIZE）。全文を取得したら None
+    pub full_size: Option<u32>,
 }
 
 /// FLAGS に \Seen が含まれるか
