@@ -64,18 +64,36 @@ describe("MailBody", () => {
     ).toBeInTheDocument();
   });
 
-  it("サイズ上限を超えて本文を取得していないメールではその旨を表示する", () => {
+  it("本文未取得の行ではその旨と添付の取得方法を表示する", () => {
     render(
       <MailBody
-        mail={makeMail({ body_text: null, has_attachments: true, raw_size: 30 * 1024 * 1024 })}
+        mail={makeMail({ body_text: null, has_attachments: true, body_omitted: true })}
       />,
     );
     expect(screen.getByText(/本文を取得していません/)).toBeInTheDocument();
+    expect(screen.getByText(/添付は下の一覧から取得できます/)).toBeInTheDocument();
   });
 
-  it("上限以下のメールには本文未取得の表示を出さない", () => {
-    render(<MailBody mail={makeMail({ raw_size: 1024 })} />);
+  it("サイズだけ大きく本文を取得済みの行には本文未取得の表示を出さない", () => {
+    // RFC822.SIZE 不明で全文を取った行や送信行は raw_size が上限を超えても本文がある
+    render(<MailBody mail={makeMail({ raw_size: 30 * 1024 * 1024 })} />);
     expect(screen.queryByText(/本文を取得していません/)).not.toBeInTheDocument();
+  });
+
+  it("アーカイブ済みの本文未取得の行では添付を取得できるとは案内しない", () => {
+    // アーカイブ済みはサーバー上の位置が分からず元メールを取得できない
+    render(
+      <MailBody
+        mail={makeMail({
+          folder: "Archive",
+          body_text: null,
+          has_attachments: true,
+          body_omitted: true,
+        })}
+      />,
+    );
+    expect(screen.getByText(/本文を取得していません/)).toBeInTheDocument();
+    expect(screen.queryByText(/添付は下の一覧から取得できます/)).not.toBeInTheDocument();
   });
 
   it("添付がないメールでは添付セクションを表示しない", () => {

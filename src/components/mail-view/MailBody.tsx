@@ -14,7 +14,7 @@ import {
 import { sanitizeMailHtml } from "../../utils/sanitizeMailHtml";
 import { buildMailFrameSrcdoc } from "../../utils/buildMailFrameSrcdoc";
 import { resolveOpenableUrl } from "../../utils/mailLinkPolicy";
-import { MAX_MAIL_FETCH_BYTES } from "../../constants/mailFetch";
+import { ARCHIVE_FOLDER } from "../../constants/folders";
 import { AttachmentList } from "./AttachmentList";
 
 interface MailBodyProps {
@@ -140,9 +140,11 @@ export function MailBody({ mail }: MailBodyProps) {
           </button>
         </div>
       )}
-      {mail.raw_size !== null && mail.raw_size > MAX_MAIL_FETCH_BYTES && (
+      {mail.body_omitted && (
         <p className="mb-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
-          このメールは 25MB を超えるため本文を取得していません。添付は下の一覧から取得できます。
+          このメールは 25MB を超えるため本文を取得していません。
+          {/* アーカイブ済みはサーバー上の位置が分からず、添付の元メールも取得できない */}
+          {mail.folder !== ARCHIVE_FOLDER && "添付は下の一覧から取得できます。"}
         </p>
       )}
       {displayHtml ? (
