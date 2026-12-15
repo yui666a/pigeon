@@ -485,7 +485,9 @@ fn carry_over_note(
         Some(n) if !n.user_md.trim().is_empty() => n.user_md,
         _ => return Ok(()),
     };
-    let section = format!("## 統合元: {source_name}\n\n{source_md}");
+    // 改行を含む案件名が見出しを壊さないよう空白にする
+    let heading_name = source_name.replace(['\n', '\r'], " ");
+    let section = format!("## 統合元: {heading_name}\n\n{source_md}");
     let merged = match crate::db::project_notes::get_note(conn, target_id)? {
         Some(n) if !n.user_md.trim().is_empty() => format!("{}\n\n{section}", n.user_md),
         _ => section,
@@ -519,10 +521,18 @@ fn carry_over_directories(
     if target_has_primary {
         return Ok(());
     }
-    conn.execute(
+    let moved = conn.execute(
         "UPDATE project_directories SET project_id = ?2 WHERE project_id = ?1",
         params![source_id, target_id],
     )?;
+    if moved > 0 {
+        // 統合先に残った過去の同期記録（context_hash）は別ディレクトリのファイルのもの。
+        // 残すと付け替え先の古いファイルが外部編集として取り込まれ、統合後のノートを上書きする
+        conn.execute(
+            "UPDATE project_contexts SET context_hash = NULL WHERE project_id = ?1",
+            params![target_id],
+        )?;
+    }
     Ok(())
 }
 
