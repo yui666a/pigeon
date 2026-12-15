@@ -217,6 +217,7 @@ pub(crate) fn build_sent_record(
         // 送信直後のローカル行。案件への割り当てはまだ無い
         assigned_by: None,
         confidence: None,
+        assigned_project_id: None,
     }
 }
 

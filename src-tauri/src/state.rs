@@ -136,20 +136,33 @@ impl SyncLocks {
         Self::default()
     }
 
-    /// 同期を開始できれば true。同じアカウントの同期が進行中なら false。
-    pub fn try_begin(&self, account_id: &str) -> bool {
-        match self.0.lock() {
+    /// 同期を開始できればガードを返す。同じアカウントの同期が進行中なら None。
+    /// ガードを落とすと（早期 return・panic を含む）終了が記録される。
+    pub fn try_begin(&self, account_id: &str) -> Option<SyncLockGuard<'_>> {
+        let began = match self.0.lock() {
             Ok(mut in_flight) => in_flight.insert(account_id.to_string()),
             // ロックが毒化していたら安全側（開始しない）
             Err(_) => false,
-        }
+        };
+        began.then(|| SyncLockGuard {
+            locks: self,
+            account_id: account_id.to_string(),
+        })
     }
+}
 
-    /// 同期の終了を記録する（成功・失敗を問わず必ず呼ぶ）。
-    pub fn finish(&self, account_id: &str) {
-        if let Ok(mut in_flight) = self.0.lock() {
-            in_flight.remove(account_id);
-        }
+/// 進行中の同期 1 本。Drop で SyncLocks から外れる。
+#[must_use = "ガードを落とした時点で同期の終了が記録される"]
+pub struct SyncLockGuard<'a> {
+    locks: &'a SyncLocks,
+    account_id: String,
+}
+
+impl Drop for SyncLockGuard<'_> {
+    fn drop(&mut self) {
+        // 毒化していても解放する。残すとこのアカウントは再起動まで同期できない
+        let mut in_flight = self.locks.0.lock().unwrap_or_else(|e| e.into_inner());
+        in_flight.remove(&self.account_id);
     }
 }
 
@@ -237,16 +250,23 @@ impl EmbeddingRunGuard {
         Self::default()
     }
 
-    /// 開始できれば true（走行中フラグを立てる）。既に走行中なら false。
-    pub fn try_begin(&self) -> bool {
+    /// 開始できればガードを返す（走行中フラグを立てる）。既に走行中なら None。
+    /// ガードを落とすと（早期 return・panic を含む）フラグが下りる。
+    pub fn try_begin(&self) -> Option<EmbeddingRunning<'_>> {
         self.0
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
+            .then_some(EmbeddingRunning(self))
     }
+}
 
-    /// パス終了時に必ず呼ぶ（成功・失敗を問わず）。
-    pub fn finish(&self) {
-        self.0.store(false, Ordering::SeqCst);
+/// 走行中の埋め込みパス。Drop で走行中フラグを下ろす。
+#[must_use = "ガードを落とした時点で走行中フラグが下りる"]
+pub struct EmbeddingRunning<'a>(&'a EmbeddingRunGuard);
+
+impl Drop for EmbeddingRunning<'_> {
+    fn drop(&mut self) {
+        self.0 .0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -295,38 +315,55 @@ mod tests {
     #[test]
     fn test_second_begin_is_rejected_while_in_flight() {
         let locks = SyncLocks::new();
-        assert!(locks.try_begin("acc1"));
-        assert!(!locks.try_begin("acc1"), "同一アカウントの多重開始は拒否");
+        let _running = locks.try_begin("acc1").expect("begin");
+        assert!(
+            locks.try_begin("acc1").is_none(),
+            "同一アカウントの多重開始は拒否"
+        );
     }
 
     #[test]
     fn test_different_accounts_run_concurrently() {
         let locks = SyncLocks::new();
-        assert!(locks.try_begin("acc1"));
-        assert!(locks.try_begin("acc2"), "別アカウントは並行してよい");
+        let _a = locks.try_begin("acc1").expect("begin");
+        assert!(
+            locks.try_begin("acc2").is_some(),
+            "別アカウントは並行してよい"
+        );
     }
 
     #[test]
-    fn test_finish_allows_next_sync() {
+    fn test_dropping_the_guard_allows_next_sync() {
         let locks = SyncLocks::new();
-        assert!(locks.try_begin("acc1"));
-        locks.finish("acc1");
-        assert!(locks.try_begin("acc1"), "終了後は再び開始できる");
+        drop(locks.try_begin("acc1").expect("begin"));
+        assert!(locks.try_begin("acc1").is_some(), "終了後は再び開始できる");
+    }
+
+    #[test]
+    fn test_sync_lock_is_released_when_the_sync_panics() {
+        // async タスク内の panic でもプロセスは生き続ける。ロックが残ると
+        // そのアカウントは再起動まで同期できなくなる
+        let locks = SyncLocks::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _running = locks.try_begin("acc1").expect("begin");
+            panic!("sync failed");
+        }));
+        assert!(result.is_err());
+        assert!(locks.try_begin("acc1").is_some());
     }
 
     #[test]
     fn test_embedding_run_guard_rejects_second_begin_while_running() {
         let guard = EmbeddingRunGuard::new();
-        assert!(guard.try_begin());
-        assert!(!guard.try_begin(), "走行中の多重起動は拒否");
+        let _running = guard.try_begin().expect("begin");
+        assert!(guard.try_begin().is_none(), "走行中の多重起動は拒否");
     }
 
     #[test]
-    fn test_embedding_run_guard_finish_allows_next_run() {
+    fn test_embedding_run_guard_drop_allows_next_run() {
         let guard = EmbeddingRunGuard::new();
-        assert!(guard.try_begin());
-        guard.finish();
-        assert!(guard.try_begin(), "終了後は再び開始できる");
+        drop(guard.try_begin().expect("begin"));
+        assert!(guard.try_begin().is_some(), "終了後は再び開始できる");
     }
 
     // --- SecureStoreState の遅延初期化（ADR 0006 決定 1） ---

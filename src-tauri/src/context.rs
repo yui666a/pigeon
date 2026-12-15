@@ -238,9 +238,9 @@ mod tests {
     fn test_sync_locks_accessor_returns_shared_state() {
         let (db, pending, batches, locks) = build_states();
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
-        assert!(ctx.sync_locks().try_begin("acc1"));
+        let _running = ctx.sync_locks().try_begin("acc1").expect("begin");
         // 同じ基盤 State を指しているので、二重開始は拒否される
-        assert!(!ctx.sync_locks().try_begin("acc1"));
+        assert!(ctx.sync_locks().try_begin("acc1").is_none());
     }
 
     #[test]

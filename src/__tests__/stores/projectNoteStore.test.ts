@@ -55,26 +55,100 @@ describe("projectNoteStore", () => {
     expect(note?.project_id).toBe("p1");
   });
 
-  it("saveUser は保存後にローカル状態を更新する", async () => {
+  it("editUser は同期でローカルの user_md を更新する", async () => {
     vi.mocked(projectNoteApi.fetchNote).mockResolvedValue(emptyNote);
     await useProjectNoteStore.getState().load("p1");
-    vi.mocked(projectNoteApi.saveUserNote).mockResolvedValue(undefined);
-
-    await useProjectNoteStore.getState().saveUser("p1", "新しいノート");
-
-    expect(projectNoteApi.saveUserNote).toHaveBeenCalledWith("p1", "新しいノート");
+    useProjectNoteStore.getState().editUser("p1", "新しいノート");
     expect(useProjectNoteStore.getState().note?.user_md).toBe("新しいノート");
   });
 
-  it("saveAi は ai_edited を true にする", async () => {
+  it("editUser は表示中でない案件のノートを書き換えない", async () => {
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote, user_md: "P1" });
+    await useProjectNoteStore.getState().load("p1");
+    useProjectNoteStore.getState().editUser("p2", "別案件の本文");
+    expect(useProjectNoteStore.getState().note?.user_md).toBe("P1");
+  });
+
+  it("saveUser は永続化のみで、応答をローカルの本文へ書き戻さない", async () => {
     vi.mocked(projectNoteApi.fetchNote).mockResolvedValue(emptyNote);
     await useProjectNoteStore.getState().load("p1");
-    vi.mocked(projectNoteApi.saveAiNote).mockResolvedValue(undefined);
+    useProjectNoteStore.getState().editUser("p1", "最新の入力");
+    vi.mocked(projectNoteApi.saveUserNote).mockResolvedValue(undefined);
 
-    await useProjectNoteStore.getState().saveAi("p1", "手で直した");
+    await useProjectNoteStore.getState().saveUser("p1", "古い入力");
 
+    expect(projectNoteApi.saveUserNote).toHaveBeenCalledWith("p1", "古い入力");
+    expect(useProjectNoteStore.getState().note?.user_md).toBe("最新の入力");
+  });
+
+  it("案件 A の保存応答が B のロード後に返っても B のノートは A の本文にならない", async () => {
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValueOnce(emptyNote);
+    await useProjectNoteStore.getState().load("p1");
+    let finishSave: () => void = () => {};
+    vi.mocked(projectNoteApi.saveUserNote).mockReturnValue(
+      new Promise<void>((r) => (finishSave = r)),
+    );
+    const saving = useProjectNoteStore.getState().saveUser("p1", "A の本文");
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValueOnce({
+      ...emptyNote, project_id: "p2", user_md: "B の本文",
+    });
+    await useProjectNoteStore.getState().load("p2");
+    finishSave();
+    await saving;
+    const note = useProjectNoteStore.getState().note;
+    expect(note?.project_id).toBe("p2");
+    expect(note?.user_md).toBe("B の本文");
+  });
+
+  it("古い load の応答は新しい load の結果を上書きしない", async () => {
+    let resolveA: (n: typeof emptyNote) => void = () => {};
+    vi.mocked(projectNoteApi.fetchNote)
+      .mockReturnValueOnce(new Promise((r) => (resolveA = r)))
+      .mockResolvedValueOnce({ ...emptyNote, project_id: "p2", user_md: "B" });
+    const first = useProjectNoteStore.getState().load("p1");
+    await useProjectNoteStore.getState().load("p2");
+    resolveA({ ...emptyNote, user_md: "A" });
+    await first;
+    expect(useProjectNoteStore.getState().note?.project_id).toBe("p2");
+    expect(useProjectNoteStore.getState().loading).toBe(false);
+  });
+
+  it("generate の応答は別案件を表示中なら反映しない", async () => {
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValueOnce(emptyNote);
+    await useProjectNoteStore.getState().load("p1");
+    let finish: (v: { ai_md: string; dropped_mails: number }) => void = () => {};
+    vi.mocked(projectNoteApi.generateAiNote).mockReturnValue(new Promise((r) => (finish = r)));
+    const gen = useProjectNoteStore.getState().generate("p1");
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValueOnce({ ...emptyNote, project_id: "p2" });
+    await useProjectNoteStore.getState().load("p2");
+    finish({ ai_md: "A の要約", dropped_mails: 0 });
+    await gen;
+    expect(useProjectNoteStore.getState().note?.ai_md).toBeNull();
+    expect(useProjectNoteStore.getState().generating).toBe(false);
+  });
+
+  it("別案件を load すると前案件の履歴を捨てる", async () => {
+    useProjectNoteStore.setState({
+      note: { ...emptyNote },
+      history: [{ id: "h1", project_id: "p1", ai_md: "x", replaced_at: "" }],
+    });
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote, project_id: "p2" });
+    await useProjectNoteStore.getState().load("p2");
+    expect(useProjectNoteStore.getState().history).toEqual([]);
+  });
+
+  it("editAi は ai_md を更新し ai_edited を true にする", async () => {
+    vi.mocked(projectNoteApi.fetchNote).mockResolvedValue(emptyNote);
+    await useProjectNoteStore.getState().load("p1");
+    useProjectNoteStore.getState().editAi("p1", "手で直した");
     expect(useProjectNoteStore.getState().note?.ai_edited).toBe(true);
     expect(useProjectNoteStore.getState().note?.ai_md).toBe("手で直した");
+  });
+
+  it("saveAi は永続化のみ行う", async () => {
+    vi.mocked(projectNoteApi.saveAiNote).mockResolvedValue(undefined);
+    await useProjectNoteStore.getState().saveAi("p1", "x");
+    expect(projectNoteApi.saveAiNote).toHaveBeenCalledWith("p1", "x");
   });
 
   it("generate は結果を反映し ai_edited をリセットする", async () => {

@@ -35,33 +35,47 @@ pub fn upsert_generated(
     conn: &Connection,
     project_id: &str,
     cached_context: &str,
-    context_hash: &str,
     inventory_hash: &str,
 ) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO project_contexts
-            (project_id, cached_context, context_hash, inventory_hash, generated_at)
-         VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
+            (project_id, cached_context, inventory_hash, generated_at)
+         VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
          ON CONFLICT(project_id) DO UPDATE SET
-            cached_context = ?2, context_hash = ?3, inventory_hash = ?4,
+            cached_context = ?2, inventory_hash = ?3,
             generated_at = CURRENT_TIMESTAMP",
-        params![project_id, cached_context, context_hash, inventory_hash],
+        params![project_id, cached_context, inventory_hash],
     )?;
     Ok(())
 }
 
-/// 自己修復用: PIGEON-CONTEXT.md の外部編集を検知したときにキャッシュだけ更新する。
+/// ノートの保存・取り込みのたびに分類用キャッシュだけを更新する。
 pub fn update_cache_only(
     conn: &Connection,
     project_id: &str,
     cached_context: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO project_contexts (project_id, cached_context)
+         VALUES (?1, ?2)
+         ON CONFLICT(project_id) DO UPDATE SET cached_context = ?2",
+        params![project_id, cached_context],
+    )?;
+    Ok(())
+}
+
+/// `context_hash` は、アプリが最後に書き出した、または取り込んだ PIGEON-CONTEXT.md の
+/// 内容のハッシュ。ファイルの外部編集を検知するために使う。
+pub fn set_context_hash(
+    conn: &Connection,
+    project_id: &str,
     context_hash: &str,
 ) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO project_contexts (project_id, cached_context, context_hash)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(project_id) DO UPDATE SET cached_context = ?2, context_hash = ?3",
-        params![project_id, cached_context, context_hash],
+        "INSERT INTO project_contexts (project_id, context_hash)
+         VALUES (?1, ?2)
+         ON CONFLICT(project_id) DO UPDATE SET context_hash = ?2",
+        params![project_id, context_hash],
     )?;
     Ok(())
 }
@@ -105,16 +119,15 @@ mod tests {
         let conn = setup_db();
         create_project(&conn);
 
-        upsert_generated(&conn, "p1", "コンテキスト", "chash1", "ihash1").unwrap();
+        upsert_generated(&conn, "p1", "コンテキスト", "ihash1").unwrap();
         let ctx = get_context(&conn, "p1").unwrap().unwrap();
         assert_eq!(ctx.cached_context.as_deref(), Some("コンテキスト"));
-        assert_eq!(ctx.context_hash.as_deref(), Some("chash1"));
         assert_eq!(ctx.inventory_hash.as_deref(), Some("ihash1"));
         assert!(!ctx.allow_cloud_context, "デフォルトは送信不許可");
         assert!(ctx.generated_at.is_some());
 
         // 2回目は上書き
-        upsert_generated(&conn, "p1", "更新後", "chash2", "ihash2").unwrap();
+        upsert_generated(&conn, "p1", "更新後", "ihash2").unwrap();
         let ctx = get_context(&conn, "p1").unwrap().unwrap();
         assert_eq!(ctx.cached_context.as_deref(), Some("更新後"));
     }
@@ -123,10 +136,10 @@ mod tests {
     fn test_set_allow_cloud_context_survives_upsert() {
         let conn = setup_db();
         create_project(&conn);
-        upsert_generated(&conn, "p1", "c", "h", "i").unwrap();
+        upsert_generated(&conn, "p1", "c", "i").unwrap();
         set_allow_cloud_context(&conn, "p1", true).unwrap();
         // 再生成してもユーザーの許可設定は消えない
-        upsert_generated(&conn, "p1", "c2", "h2", "i2").unwrap();
+        upsert_generated(&conn, "p1", "c2", "i2").unwrap();
         assert!(
             get_context(&conn, "p1")
                 .unwrap()
@@ -139,8 +152,8 @@ mod tests {
     fn test_update_cache_only_keeps_inventory_hash() {
         let conn = setup_db();
         create_project(&conn);
-        upsert_generated(&conn, "p1", "c", "h", "ihash").unwrap();
-        update_cache_only(&conn, "p1", "手編集後", "h2").unwrap();
+        upsert_generated(&conn, "p1", "c", "ihash").unwrap();
+        update_cache_only(&conn, "p1", "手編集後").unwrap();
         let ctx = get_context(&conn, "p1").unwrap().unwrap();
         assert_eq!(ctx.cached_context.as_deref(), Some("手編集後"));
         assert_eq!(

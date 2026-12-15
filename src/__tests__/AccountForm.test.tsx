@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { AccountForm } from "../components/sidebar/AccountForm";
 import { useAccountStore } from "../stores/accountStore";
@@ -244,6 +244,40 @@ describe("AccountForm", () => {
       expect(
         screen.getByRole("button", { name: "戻る" }),
       ).toBeInTheDocument();
+    });
+
+    const fillAndSubmit = () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "その他（手動設定）" }),
+      );
+      fireEvent.change(screen.getByLabelText("アカウント名"), { target: { value: "仕事" } });
+      fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: "a@example.com" } });
+      fireEvent.change(screen.getByLabelText("IMAPサーバー"), { target: { value: "imap.example.com" } });
+      fireEvent.change(screen.getByLabelText("SMTPサーバー"), { target: { value: "smtp.example.com" } });
+      fireEvent.change(screen.getByLabelText("パスワード"), { target: { value: "pw" } });
+      fireEvent.click(screen.getByRole("button", { name: "追加" }));
+    };
+
+    it("provider に other を付けて送信する（Rust 側で必須のため）", () => {
+      render(<AccountForm onSubmit={mockOnSubmit} onCancel={mockOnCancel} />);
+      fillAndSubmit();
+      expect(mockOnSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "other", auth_type: "plain" }),
+      );
+    });
+
+    it("送信が終わるまで追加ボタンを無効化し、二重送信を防ぐ", async () => {
+      let finish: () => void = () => {};
+      mockOnSubmit.mockReturnValue(new Promise<void>((r) => (finish = r)));
+      render(<AccountForm onSubmit={mockOnSubmit} onCancel={mockOnCancel} />);
+      fillAndSubmit();
+      expect(screen.getByRole("button", { name: "追加" })).toBeDisabled();
+      fireEvent.submit(screen.getByRole("button", { name: "追加" }).closest("form")!);
+      expect(mockOnSubmit).toHaveBeenCalledTimes(1);
+      finish();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "追加" })).toBeEnabled(),
+      );
     });
 
     it("returns to provider selection when back button is clicked", () => {

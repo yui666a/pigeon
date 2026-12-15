@@ -108,8 +108,10 @@ pub(crate) fn reassign_with_correction(
 pub fn reject_classification(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     // 割り当て解除と除外トゥームストーンの記録を原子的に行う
     let tx = conn.unchecked_transaction()?;
+    // 却下できるのは AI の割り当てだけ。却下ボタンは提案の表示が古いまま押せるので、
+    // その間に手で振り分けた割り当てを消さない
     let affected = tx.execute(
-        "DELETE FROM mail_project_assignments WHERE mail_id = ?1",
+        "DELETE FROM mail_project_assignments WHERE mail_id = ?1 AND assigned_by = 'ai'",
         params![mail_id],
     )?;
     if affected == 0 {
@@ -137,6 +139,19 @@ fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppEr
         params![mail_id],
     )?;
     Ok(())
+}
+
+/// 一括分類の対象のままか（INBOX にあり、どの案件にも未割り当て）。
+/// メールが存在しなければ false。条件は `get_unclassified_mails` と揃える。
+pub fn is_unclassified(conn: &Connection, mail_id: &str) -> Result<bool, AppError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM mails m
+             LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
+             WHERE m.id = ?1 AND mpa.mail_id IS NULL AND m.folder = 'INBOX')",
+        params![mail_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// Get mails that have no project assignment for a given account.
@@ -226,7 +241,7 @@ pub fn get_mails_by_projects(
     // 割り当て注釈（assigned_by / confidence）は MAIL_COLUMNS の直後に並べ、
     // row_to_mail_with_assignment がオフセットで読む
     let sql = format!(
-        "SELECT {}, mpa.assigned_by, mpa.confidence FROM mails m
+        "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
          JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE mpa.project_id IN ({placeholders})
          ORDER BY m.date DESC",
@@ -553,6 +568,7 @@ mod tests {
             uid_confirmed: true,
             assigned_by: None,
             confidence: None,
+            assigned_project_id: None,
         }
     }
 
@@ -583,6 +599,22 @@ mod tests {
         let m2 = result.iter().find(|m| m.id == "m2").unwrap();
         assert_eq!(m2.assigned_by.as_deref(), Some("user"));
         assert_eq!(m2.confidence, None);
+    }
+
+    /// 階層案件の集約表示で「正しい」の確定先を、選択中のノードではなく
+    /// メール自身の割り当て先にするため、割り当て先 project_id も載せる
+    #[test]
+    fn test_get_mails_by_projects_carries_assigned_project_id() {
+        let conn = setup_db();
+        create_project(&conn, "parent", "acc1", "Parent");
+        create_project(&conn, "child", "acc1", "Child");
+        insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
+        assign_mail(&conn, "m1", "child", "ai", Some(0.55)).unwrap();
+
+        let result =
+            get_mails_by_projects(&conn, &["parent".to_string(), "child".to_string()]).unwrap();
+
+        assert_eq!(result[0].assigned_project_id.as_deref(), Some("child"));
     }
 
     #[test]
@@ -768,6 +800,24 @@ mod tests {
         let unclassified = get_unclassified_mails(&conn, "acc1").unwrap();
         assert_eq!(unclassified.len(), 1);
         assert_eq!(unclassified[0].id, "m1");
+    }
+
+    #[test]
+    fn test_reject_does_not_remove_manual_assignment() {
+        // 提案が出たまま手で振り分けたメールを却下しても、手動の割り当ては消さない
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_mail(
+            &conn,
+            &make_mail("m1", "acc1", "Subject", "2026-04-13T10:00:00"),
+        );
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+
+        assert!(matches!(
+            reject_classification(&conn, "m1"),
+            Err(AppError::MailNotFound(_))
+        ));
+        assert!(get_assignment_info(&conn, "m1").unwrap().is_some());
     }
 
     #[test]
