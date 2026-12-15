@@ -425,10 +425,9 @@ fn unclassified_with_reason(reason: String, confidence: f64) -> ClassifyResult {
 /// - Unclassified: 何も永続化しない
 /// AI の判断を1件記録する。
 ///
-/// `persisted` は「確信度ゲートを通過して割り当てが確定する見込みか」を表す。
-/// assign かつ確信度が閾値以上のときだけ true。案件の帰属検証で後から
-/// Unclassified に正規化されうるが、その場合も「AI は assign を高確信で
-/// 選んだ」という事実は分析上残す価値があるため、ここでは true にする。
+/// `persisted` は割り当てを実際に書いたか（訂正率の分母になる）。呼び出し側が
+/// 書き込みの結果から渡す。帰属検証で未分類に戻した assign も、AI が選んだ
+/// action と確信度は残るので分析には使える。
 ///
 /// 記録の失敗は分類本体を巻き添えにしない。観測のためのログが、分類という
 /// 主目的を壊してはならない。
@@ -437,6 +436,7 @@ fn log_judgement(
     mail_id: &str,
     result: &ClassifyResult,
     model: Option<&str>,
+    persisted: bool,
 ) -> Result<(), AppError> {
     let account_id = match mails::get_mail_by_id(conn, mail_id) {
         Ok(mail) => mail.account_id,
@@ -444,18 +444,16 @@ fn log_judgement(
         Err(_) => return Ok(()),
     };
 
-    let (action, project_id, proposed_name, persisted) = match &result.action {
-        ClassifyAction::Assign { project_id } => (
-            "assign",
-            Some(project_id.as_str()),
-            None,
-            result.confidence >= CONFIDENCE_UNCERTAIN,
-        ),
+    let (action, project_id, proposed_name) = match &result.action {
+        ClassifyAction::Assign { project_id } => ("assign", Some(project_id.as_str()), None),
         ClassifyAction::Create { project_name, .. } => {
-            ("create", None, Some(project_name.as_str()), false)
+            ("create", None, Some(project_name.as_str()))
         }
-        ClassifyAction::Unclassified => ("unclassified", None, None, false),
+        ClassifyAction::Unclassified => ("unclassified", None, None),
     };
+    // LLM が存在しない案件 ID を返すことがある。外部キーで記録ごと落ちないよう
+    // 案件 ID は空にし、判断（action と確信度）だけ残す
+    let project_id = project_id.filter(|id| crate::db::projects::get_project(conn, id).is_ok());
 
     // 案件パスは提案時点のスナップショット。案件が後で改名・削除されても
     // 「どこへ入れようとしたか」の意味を保つ
@@ -497,10 +495,15 @@ pub fn apply_result(
     if !assignments::is_unclassified(conn, mail_id)? {
         return Ok(not_classifiable(result.confidence));
     }
-    log_judgement(conn, mail_id, &result, model)?;
+    let gated_assign = matches!(result.action, ClassifyAction::Assign { .. })
+        && result.confidence >= CONFIDENCE_UNCERTAIN;
+    if !gated_assign {
+        log_judgement(conn, mail_id, &result, model, false)?;
+    }
     match result.action {
         ClassifyAction::Assign { ref project_id } if result.confidence >= CONFIDENCE_UNCERTAIN => {
             if !is_assignable_project(conn, mail_id, project_id)? {
+                log_judgement(conn, mail_id, &result, model, false)?;
                 return Ok(unclassified_with_reason(
                     format!(
                         "候補の案件 {project_id} がこのアカウントに存在しないため未分類のままにします。{}",
@@ -510,6 +513,7 @@ pub fn apply_result(
                 ));
             }
             assignments::assign_mail(conn, mail_id, project_id, "ai", Some(result.confidence))?;
+            log_judgement(conn, mail_id, &result, model, true)?;
             pending.remove(mail_id)?;
             Ok(result)
         }
@@ -712,6 +716,19 @@ mod tests {
             .unwrap();
         assert_eq!(pid.as_deref(), Some(proj.id.as_str()));
         assert_eq!(model.as_deref(), Some("gemini_vertex:gemini-3.5-flash"));
+    }
+
+    #[test]
+    fn test_apply_result_logs_assign_to_missing_project_as_not_persisted() {
+        // 帰属チェックで未分類に戻した assign は割り当てを書いていない。
+        // persisted=1 にすると訂正率の分母に「訂正されなかった割り当て」として数えられる
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+
+        apply_result(&conn, &pending, "m1", assign_result("ghost", 0.95), None).unwrap();
+
+        assert_eq!(log_rows(&conn), vec![("assign".into(), 0.95, 0)]);
     }
 
     /// create / unclassified は mail_project_assignments に行を作らないため、
