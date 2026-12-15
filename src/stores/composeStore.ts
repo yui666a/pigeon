@@ -128,6 +128,17 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
       const { to, cc, bcc, subject, body, format, replyToMailId, draftId, attachments } = get();
       const hasInput = [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
 
+      // 送信元が解決できないと下書きを保存できない。黙って閉じると入力が消えるため、
+      // 閉じずに知らせる（出口は確認つきの「破棄」）
+      if (!account && hasInput) {
+        useErrorStore
+          .getState()
+          .addError(
+            "送信元アカウントがないため下書きを保存できません。破棄して閉じるか、内容をコピーしてください",
+          );
+        return;
+      }
+
       // 下書きには添付が保存されないため、添付があるまま閉じるときは明示的に確認する
       if (attachments.length > 0) {
         const ok = await ask(

@@ -441,6 +441,34 @@ describe("composeStore", () => {
       expect(s.draftId).toBe("d0");
     });
 
+    it("送信元アカウントがなく入力があるときは、閉じずに通知して入力を保持する", async () => {
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ accountId: null, to: "a@ex.com", body: "B" });
+
+      await useComposeStore.getState().closeCompose();
+
+      const s = useComposeStore.getState();
+      expect(s.isOpen).toBe(true);
+      expect(s.to).toBe("a@ex.com");
+      expect(useErrorStore.getState().toasts[0]?.message).toContain("送信元アカウントがない");
+      expect(mockInvoke).not.toHaveBeenCalledWith("save_draft", expect.anything());
+    });
+
+    it("送信元アカウントがなくても入力が空なら閉じる", async () => {
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ accountId: null });
+      await useComposeStore.getState().closeCompose();
+      expect(useComposeStore.getState().isOpen).toBe(false);
+    });
+
+    it("ask が失敗しても closing を解除して再操作できる", async () => {
+      mockAsk.mockRejectedValueOnce(new Error("ipc"));
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com", attachments: [{ path: "/tmp/a", name: "a", size: 1 }] });
+      await useComposeStore.getState().closeCompose().catch(() => {});
+      expect(useComposeStore.getState().closing).toBe(false);
+    });
+
     it("同時に 2 回閉じても下書きを 1 回しか保存しない（Esc 連打で重複しない）", async () => {
       let resolve: (v: Draft) => void = () => {};
       mockInvoke.mockReturnValue(new Promise<Draft>((r) => (resolve = r)));

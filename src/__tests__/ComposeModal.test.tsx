@@ -247,6 +247,16 @@ describe("ComposeModal", () => {
     expect(mockInvoke).not.toHaveBeenCalledWith("save_draft", expect.anything());
   });
 
+  it("IME 変換中の Esc では閉じない", async () => {
+    useComposeStore.setState({ isOpen: true, to: "a@ex.com" });
+    render(<ComposeModal />);
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(document, { key: "Escape", keyCode: 229 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(useComposeStore.getState().isOpen).toBe(true);
+  });
+
   it("下書き保存に失敗したら ✕ で閉じても入力を残す", async () => {
     mockInvoke.mockRejectedValue("save failed");
     useComposeStore.setState({ isOpen: true, to: "a@ex.com" });

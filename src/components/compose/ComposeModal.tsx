@@ -68,6 +68,8 @@ export function ComposeModal() {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // IME の変換取り消しの Esc では閉じない（keyCode 229 は一部ブラウザの変換中）
+      if (e.isComposing || e.keyCode === 229) return;
       // 送信中は閉じない（入力内容と送信状態を保護する）
       if (useComposeStore.getState().sending) return;
       void useComposeStore.getState().closeCompose();
@@ -106,6 +108,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={to}
+              readOnly={closing}
               onChange={(e) => setField("to", e.target.value)}
               placeholder="宛先（カンマ区切り）"
               className="flex-1 rounded border px-2 py-1"
@@ -116,6 +119,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={cc}
+              readOnly={closing}
               onChange={(e) => setField("cc", e.target.value)}
               className="flex-1 rounded border px-2 py-1"
             />
@@ -125,6 +129,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={bcc}
+              readOnly={closing}
               onChange={(e) => setField("bcc", e.target.value)}
               className="flex-1 rounded border px-2 py-1"
             />
@@ -134,6 +139,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={subject}
+              readOnly={closing}
               onChange={(e) => setField("subject", e.target.value)}
               className="flex-1 rounded border px-2 py-1"
             />
@@ -180,6 +186,7 @@ export function ComposeModal() {
               <span className="sr-only">本文</span>
               <textarea
                 value={body}
+                readOnly={closing}
                 onChange={(e) => setField("body", e.target.value)}
                 rows={12}
                 className="w-full flex-1 resize-none rounded border px-2 py-1 font-mono text-sm"
