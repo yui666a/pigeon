@@ -87,6 +87,9 @@ export function Sidebar() {
 
   const handleSelectAccount = (id: string) => {
     selectAccount(id);
+    // 右ペインに前のアカウントのメールが残らないようにする
+    useMailStore.getState().selectThread(null);
+    useMailStore.getState().selectMail(null);
     setViewMode("threads");
   };
 

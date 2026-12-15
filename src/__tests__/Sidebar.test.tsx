@@ -1,6 +1,7 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Sidebar } from "../components/sidebar/Sidebar";
+import { useMailStore } from "../stores/mailStore";
 import { useAccountStore } from "../stores/accountStore";
 import { useProjectStore } from "../stores/projectStore";
 import type { Account } from "../types/account";
@@ -119,5 +120,29 @@ describe("Sidebar - handleProjectSubmit", () => {
     expect(
       mockInvoke.mock.calls.filter((call) => call[0] === "create_project"),
     ).toHaveLength(1);
+  });
+});
+
+describe("Sidebar - アカウント切替", () => {
+  it("アカウントを選択すると右ペインのスレッド・メール選択を解除する", async () => {
+    const other = { ...account, id: "acc2", name: "Other Account", email: "o@example.com" };
+    useAccountStore.setState({ accounts: [account, other], selectedAccountId: "acc1" });
+    useMailStore.setState({
+      selectedThread: { thread_id: "t1", mails: [] } as never,
+      selectedMail: { id: "m1" } as never,
+    });
+    mockInvoke.mockImplementation((cmd: unknown) =>
+      Promise.resolve(
+        cmd === "get_accounts"
+          ? [account, other]
+          : cmd === "get_projects" || cmd === "list_saved_searches"
+            ? []
+            : null,
+      ),
+    );
+    render(<Sidebar />);
+    fireEvent.click(await screen.findByText("Other Account"));
+    expect(useMailStore.getState().selectedThread).toBeNull();
+    expect(useMailStore.getState().selectedMail).toBeNull();
   });
 });

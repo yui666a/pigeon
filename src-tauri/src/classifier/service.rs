@@ -140,13 +140,23 @@ impl ClassifyBatches {
     }
 
     /// create 提案で停止する（再開位置を保存し running を下ろす）。
-    fn pause(&self, account_id: &str, index: usize) -> Result<(), AppError> {
+    /// キャンセル済みなら停止せずにバッチを破棄して false を返す。確認と停止を
+    /// 同じロックで行わないと、間に入ったキャンセルが停止に上書きされ、
+    /// 次回の「分類する」で破棄したはずのスナップショットから再開してしまう。
+    fn pause(&self, account_id: &str, index: usize) -> Result<bool, AppError> {
         let mut map = self.0.lock().map_err(AppError::lock_err)?;
-        if let Some(entry) = map.get_mut(account_id) {
-            entry.index = index;
-            entry.running = false;
+        match map.get_mut(account_id) {
+            Some(entry) if entry.cancelled => {
+                map.remove(account_id);
+                Ok(false)
+            }
+            Some(entry) => {
+                entry.index = index;
+                entry.running = false;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(())
     }
 
     /// バッチを破棄する（完了・キャンセル・エラーの全終端で呼ぶ）。
@@ -212,6 +222,12 @@ pub async fn classify_batch(
         }
         let response = match classify_one(db, classifier, pending, &queue[index]).await {
             Ok(response) => response,
+            // スナップショット後に削除されたメールは飛ばす（バッチ全体は続ける）
+            Err(AppError::MailNotFound(_)) => {
+                index += 1;
+                on_progress(index, total, None);
+                continue;
+            }
             Err(e) => {
                 // 中断したバッチは破棄する（フロントも状態をリセットする）。
                 // 破棄の失敗（ロック毒化）より元エラーの報告を優先する
@@ -228,7 +244,10 @@ pub async fn classify_batch(
         };
         on_progress(index, total, assigned_mail_id);
         if matches!(response.result.action, ClassifyAction::Create { .. }) {
-            batches.pause(account_id, index)?;
+            // LLM 呼び出し中にキャンセルされていたら pause がバッチを破棄する
+            if !batches.pause(account_id, index)? {
+                return Ok(ClassifyBatchOutcome::Cancelled { done: index, total });
+            }
             return Ok(ClassifyBatchOutcome::Paused {
                 proposal: response,
                 done: index,
@@ -255,6 +274,14 @@ pub async fn classify_one(
     let (mail_summary, project_summaries, corrections) = {
         let conn = db.lock().map_err(AppError::lock_err)?;
         let mail = mails::get_mail_by_id(&conn, mail_id)?;
+        // 手で振り分け済み・INBOX 外のメールは LLM に送らない
+        // （一括分類のスナップショット後に移されたメールもここで外れる）
+        if !assignments::is_unclassified(&conn, mail_id)? {
+            return Ok(ClassifyResponse {
+                mail_id: mail_id.to_string(),
+                result: not_classifiable(0.0),
+            });
+        }
         // クラウドの分類器には allow_cloud_context 許可済み案件のみ
         // cached_context を注入する（スペック§5不変条件2）。判定は呼び出し元に
         // 任せず、LLM へ送る入力を組むこの場所で強制する
@@ -335,6 +362,15 @@ fn is_assignable_project(
         Err(AppError::ProjectNotFound(_)) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// 分類の対象外（振り分け済み・INBOX 外・削除済み）のメールへの応答。
+fn not_classifiable(confidence: f64) -> ClassifyResult {
+    unclassified_with_reason(
+        "分類の対象外（振り分け済み・INBOX 外・削除済み）のため、AI の結果は反映しません"
+            .to_string(),
+        confidence,
+    )
 }
 
 /// 未分類応答を組み立てる（却下した候補と理由を reason に残す）。
@@ -427,6 +463,13 @@ pub fn apply_result(
     // AI の判断は永続化の可否によらず記録する。確信度ゲートで破棄された
     // assign や、割り当て行を作らない create / unclassified もここでしか
     // 観測できない（設計: 2026-07-20-classification-observability-design.md）
+    // LLM 待ちの間にユーザーが振り分け・移動したメールは AI の結果で上書きしない。
+    // DB ロック内で確かめてから書くので、確認と書き込みの間に割り込まれない。
+    // 反映しなかった判断は判断ログにも残さない（persisted の分析に、競合で
+    // 捨てた判断を混ぜない）
+    if !assignments::is_unclassified(conn, mail_id)? {
+        return Ok(not_classifiable(result.confidence));
+    }
     log_judgement(conn, mail_id, &result, model)?;
     match result.action {
         ClassifyAction::Assign { ref project_id } if result.confidence >= CONFIDENCE_UNCERTAIN => {
@@ -1510,6 +1553,146 @@ mod tests {
 
         assert!(matches!(outcome, ClassifyBatchOutcome::AlreadyRunning));
         assert_eq!(llm.remaining(), 0, "多重実行では何も分類しない");
+    }
+
+    // --- classify_batch: 処理中・停止中のユーザー操作との競合 ---
+
+    #[test]
+    fn test_apply_result_does_not_overwrite_assignment_made_meanwhile() {
+        // LLM 待ちの間にユーザーが手で振り分けたメールは AI の結果で上書きしない
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+        let ai_target = insert_project(&conn, "AI");
+        let user_target = insert_project(&conn, "User");
+        assignments::assign_mail(&conn, "m1", &user_target.id, "user", Some(1.0)).unwrap();
+
+        let res = apply_result(
+            &conn,
+            &pending,
+            "m1",
+            assign_result(&ai_target.id, 0.9),
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(res.action, ClassifyAction::Unclassified));
+        let (project_id, assigned_by, _) = assignments::get_assignment_info(&conn, "m1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(project_id, user_target.id);
+        assert_eq!(assigned_by, "user");
+    }
+
+    #[test]
+    fn test_apply_result_create_for_assigned_mail_is_not_queued() {
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+        let user_target = insert_project(&conn, "User");
+        assignments::assign_mail(&conn, "m1", &user_target.id, "user", Some(1.0)).unwrap();
+
+        let res = apply_result(&conn, &pending, "m1", create_result(), None).unwrap();
+
+        assert!(matches!(res.action, ClassifyAction::Unclassified));
+        assert!(!pending.contains("m1").unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_skips_mails_assigned_or_deleted_while_paused() {
+        // 停止中（承認待ち）に m1 を手で振り分け、m2 を削除してから再開する
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let (ai_target, user_target) = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+            (insert_project(&conn, "AI"), insert_project(&conn, "User"))
+        };
+        batches
+            .try_begin("acc1", || Ok(vec!["m1".into(), "m2".into(), "m3".into()]))
+            .unwrap();
+        batches.pause("acc1", 0).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            assignments::assign_mail(&conn, "m1", &user_target.id, "user", Some(1.0)).unwrap();
+            conn.execute("DELETE FROM mails WHERE id = 'm2'", [])
+                .unwrap();
+        }
+        let llm = SeqLlm::new(vec![assign_result(&ai_target.id, 0.9)]);
+
+        let outcome = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+        ));
+        assert_eq!(llm.remaining(), 0, "LLM は m3 の 1 回だけ呼ぶ");
+        assert_eq!(
+            assigned_mail_ids(&db, &user_target.id),
+            vec!["m1".to_string()]
+        );
+        assert_eq!(
+            assigned_mail_ids(&db, &ai_target.id),
+            vec!["m3".to_string()]
+        );
+    }
+
+    /// generate_text の最中にキャンセルされる状況を再現するスタブ。
+    struct CancelDuringCallLlm<'a> {
+        batches: &'a ClassifyBatches,
+        result: ClassifyResult,
+    }
+
+    #[async_trait]
+    impl TextGenerator for CancelDuringCallLlm<'_> {
+        async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
+            self.batches.cancel("acc1").unwrap();
+            serde_json::to_string(&self.result).map_err(|e| AppError::Classifier(e.to_string()))
+        }
+    }
+
+    #[async_trait]
+    impl LlmClassifier for CancelDuringCallLlm<'_> {
+        fn model_id(&self) -> String {
+            "stub:test".into()
+        }
+
+        async fn health_check(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_cancel_during_create_call_does_not_pause() {
+        // LLM 呼び出し中のキャンセルで create が返っても停止せず、
+        // 次回は破棄済みの古いスナップショットではなく新規に始める
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+        }
+        let llm = CancelDuringCallLlm {
+            batches: &batches,
+            result: create_result(),
+        };
+
+        let outcome = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Cancelled { done: 1, total: 3 }
+        ));
+        let resumed = batches
+            .try_begin("acc1", || Ok(vec!["fresh".into()]))
+            .unwrap();
+        assert_eq!(resumed, Some((vec!["fresh".to_string()], 0)));
     }
 
     // --- ClassifyBatches: 状態遷移 ---
