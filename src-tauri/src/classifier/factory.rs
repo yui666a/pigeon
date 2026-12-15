@@ -25,6 +25,8 @@ pub struct ClassifierParams<'a> {
     pub provider: &'a str,
     pub ollama_endpoint: &'a str,
     pub ollama_model: &'a str,
+    /// None なら `ollama::DEFAULT_NUM_CTX`。
+    pub ollama_num_ctx: Option<u32>,
     pub claude_model: &'a str,
     pub claude_api_key: Option<&'a str>,
     pub vertex_project_id: &'a str,
@@ -45,6 +47,11 @@ pub fn build_classifier(
     let ollama_endpoint =
         settings::get_or_default(conn, "ollama_endpoint", "http://localhost:11434")?;
     let ollama_model = settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?;
+    let ollama_num_ctx = settings::get_u32_or(
+        conn,
+        "ollama_num_ctx",
+        crate::classifier::ollama::DEFAULT_NUM_CTX,
+    )?;
     let claude_model = settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?;
     let vertex_project_id = settings::get_or_default(conn, "vertex_project_id", "")?;
     let vertex_location =
@@ -57,6 +64,7 @@ pub fn build_classifier(
             provider: &provider,
             ollama_endpoint: &ollama_endpoint,
             ollama_model: &ollama_model,
+            ollama_num_ctx: Some(ollama_num_ctx),
             claude_model: &claude_model,
             claude_api_key: None,
             vertex_project_id: &vertex_project_id,
@@ -83,10 +91,13 @@ pub fn build_classifier_from_params(
     secure_store: &SecureStore,
 ) -> Result<Box<dyn LlmClassifier>, AppError> {
     match params.provider {
-        "ollama" => Ok(Box::new(OllamaClassifier::new(
-            params.ollama_endpoint,
-            params.ollama_model,
-        )?)),
+        "ollama" => Ok(Box::new(
+            OllamaClassifier::new(params.ollama_endpoint, params.ollama_model)?.with_num_ctx(
+                params
+                    .ollama_num_ctx
+                    .unwrap_or(crate::classifier::ollama::DEFAULT_NUM_CTX),
+            ),
+        )),
         "claude" => {
             let key = resolve_secret(params.claude_api_key, secure_store, CLAUDE_API_KEY)
                 .ok_or_else(|| AppError::MissingApiKey("claude".to_string()))?;
@@ -236,6 +247,7 @@ mod tests {
             provider,
             ollama_endpoint: "http://localhost:11434",
             ollama_model: "llama3.1:8b",
+            ollama_num_ctx: None,
             claude_model: "claude-haiku-4-5",
             claude_api_key,
             vertex_project_id,

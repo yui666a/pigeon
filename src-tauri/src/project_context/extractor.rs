@@ -4,7 +4,10 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MAX_EXTRACT_BYTES_PER_FILE: usize = 10 * 1024;
-pub const MAX_EXTRACT_BYTES_PER_PROJECT: usize = 100 * 1024;
+/// ダイジェスト入力の合計上限。日本語なら約 1.7 万字。日本語 1 字 ≒ 1 トークンの
+/// 見積もりで、ローカル LLM の文脈長（`classifier::ollama::DEFAULT_NUM_CTX`）に
+/// ファイル一覧と出力の余地を残す。
+pub const MAX_EXTRACT_BYTES_PER_PROJECT: usize = 50 * 1024;
 pub const MAX_HASHABLE_FILE_BYTES: u64 = 1024 * 1024;
 
 const TEXT_EXTENSIONS: &[&str] = &["txt", "md", "csv", "json", "yaml", "yml", "html"];
