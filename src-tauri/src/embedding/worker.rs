@@ -85,7 +85,6 @@ pub async fn run_embedding_pass(
 /// 多重起動は EmbeddingRunGuard で防ぐ（両呼び出し元は排他）。
 /// Ollama 接続エラーは run_embedding_pass 内で Ok 打ち切りになるため、
 /// ここではエラーを飲み込んで eprintln! するだけで良い。
-/// guard.finish() は try_begin 成功後の全ての退出経路で必ず呼ぶ。
 pub fn spawn_embedding_pass(
     app: &AppHandle,
     mut on_progress: impl FnMut(u64, u64) + Send + 'static,
@@ -93,9 +92,9 @@ pub fn spawn_embedding_pass(
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let guard = app_handle.state::<EmbeddingRunGuard>();
-        if !guard.try_begin() {
+        let Some(_running) = guard.try_begin() else {
             return;
-        }
+        };
         let db = app_handle.state::<DbState>();
         let (embedder, doc_prefix) = match db.with_conn(|conn| {
             let embedder = crate::embedding::OllamaEmbedder::from_settings(conn)?;
@@ -106,7 +105,6 @@ pub fn spawn_embedding_pass(
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[warn] embedding pass: setup failed: {}", e);
-                guard.finish();
                 return;
             }
         };
@@ -117,7 +115,6 @@ pub fn spawn_embedding_pass(
         if let Err(e) = result {
             eprintln!("[warn] embedding pass failed: {}", e);
         }
-        guard.finish();
     });
 }
 
