@@ -1,7 +1,12 @@
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import type { BulkResult, Mail, Thread, ThreadPage, UnreadCounts } from "../types/mail";
-import type { MailAssignedEvent, NewMailEvent, SyncProgress } from "../types/events";
+import type {
+  MailAssignedEvent,
+  NewMailEvent,
+  NewMailImportedEvent,
+  SyncProgress,
+} from "../types/events";
 import { mailApi } from "../api/mailApi";
 import { errorMessage, isReauthError } from "../api/errors";
 import { useErrorStore } from "./errorStore";
@@ -41,7 +46,8 @@ interface MailState {
   fetchMoreThreads: () => Promise<void>;
   /** 未分類一覧の続きを1ページ分追加取得する */
   fetchMoreUnclassified: (accountId: string) => Promise<void>;
-  syncAccount: (accountId: string) => Promise<number>;
+  /** notifyNewMail: IDLE の新着検知からの同期（取り込んだ新着をバックエンドが通知させる） */
+  syncAccount: (accountId: string, notifyNewMail?: boolean) => Promise<number>;
   backfillAccount: (accountId: string, limit: number) => Promise<void>;
   setThreads: (threads: Thread[]) => void;
   selectThread: (thread: Thread | null) => void;
@@ -324,17 +330,17 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
   },
 
-  syncAccount: async (accountId) => {
-    // 同期中でも捨てずに invoke する。バックエンドは進行中の同期の後に実行するため、
-    // 同期中に届いた新着（IDLE）も取りこぼさない
+  syncAccount: async (accountId, notifyNewMail = false) => {
+    // 同期中でも捨てずに invoke する。バックエンドが進行中の同期への再実行要求に
+    // まとめるため、同期中に届いた新着（IDLE）も取りこぼさない
     set((state) => ({
       syncingAccounts: addCount(state.syncingAccounts, accountId, 1),
-      reauthAccounts: omitKey(state.reauthAccounts, accountId),
     }));
     try {
-      const count = await mailApi.syncAccount(accountId);
+      const count = await mailApi.syncAccount(accountId, notifyNewMail);
       set((state) => ({
         syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
+        reauthAccounts: omitKey(state.reauthAccounts, accountId),
         syncProgress: null,
       }));
       // 同期でフラグ再同期（他クライアントの既読変更）が反映されるため取り直す
@@ -602,16 +608,18 @@ export const useMailStore = create<MailState>((set, get) => ({
     // バックエンドの IMAP IDLE 監視が新着を検知したら、既存の同期経路で取り込む。
     // 表示中アカウントと無関係に同期してよい（一覧への反映可否は sync-progress
     // リスナーが判断する）。同じアカウントの同期はバックエンドの SyncLocks が直列にする
-    const unlisten = await listen<NewMailEvent>("new-mail-detected", (event) => {
-      void get()
-        .syncAccount(event.payload.account_id)
-        .then((count) => {
-          // 実際に取り込まれた件数を条件にする（IDLE の誤検知や
-          // 同期中ガード・エラー時の count=0 では空通知を出さない）
-          if (count > 0) void notifyNewMail(count, event.payload.account_id);
-        });
+    const unlistenDetected = await listen<NewMailEvent>("new-mail-detected", (event) => {
+      void get().syncAccount(event.payload.account_id, true);
     });
-    return unlisten;
+    // 通知は同期の戻り値ではなく、実際に取り込んだ件数をバックエンドから受けて出す。
+    // 同期中に届いた新着は進行中の同期のもう 1 周で取り込まれ、呼び出し側には 0 が返るため
+    const unlistenImported = await listen<NewMailImportedEvent>("new-mail-imported", (event) => {
+      void notifyNewMail(event.payload.count, event.payload.account_id);
+    });
+    return () => {
+      unlistenDetected();
+      unlistenImported();
+    };
   },
 
   handleMailAssigned: (payload) => {

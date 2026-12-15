@@ -127,12 +127,21 @@ impl SecureStoreState {
 /// スレッド一覧は表示のたびに sync_account を呼ぶため、画面遷移や
 /// React 開発モードの二重 effect で同一アカウントの同期が並行し得る。
 /// 並行すると全員が同期前の max_uid を見て同じメールを多重取り込みするので、
-/// ここで直列化する。同期は進行中の同期の終了を待ってから走る（同期中に届いた
-/// 新着を取りこぼさないため）。バックフィルは待たずに諦める（`try_begin`）。
+/// ここで直列化する。
+///
+/// 同期中に来た同期要求は捨てず「再実行要求」として残し、保持者が終わりに
+/// もう 1 周する（UID 一覧は同期開始時に固定されるため、同期中に届いた新着は
+/// その周では取り込まれない）。要求は何件来ても 1 周にまとまる。
+/// バックフィルは `try_begin` で、同期中なら諦めるだけで再実行は求めない。
 #[derive(Default)]
-pub struct SyncLocks {
-    in_flight: Mutex<HashSet<String>>,
-    released: tokio::sync::Notify,
+pub struct SyncLocks(Mutex<HashMap<String, RerunRequest>>);
+
+/// 進行中の同期に対する再実行要求。
+#[derive(Default)]
+struct RerunRequest {
+    requested: bool,
+    /// 要求のどれかが新着通知を求めたか（IDLE の新着検知由来）
+    notify_new_mail: bool,
 }
 
 impl SyncLocks {
@@ -140,32 +149,42 @@ impl SyncLocks {
         Self::default()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, RerunRequest>> {
+        // 毒化していても使う。開始を拒むとこのアカウントは再起動まで同期できない
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 同期を開始できればガードを返す。同じアカウントの同期が進行中なら None。
     /// ガードを落とすと（早期 return・panic を含む）終了が記録される。
     pub fn try_begin(&self, account_id: &str) -> Option<SyncLockGuard<'_>> {
-        let began = match self.in_flight.lock() {
-            Ok(mut in_flight) => in_flight.insert(account_id.to_string()),
-            // ロックが毒化していたら安全側（開始しない）
-            Err(_) => false,
-        };
-        began.then(|| SyncLockGuard {
+        let mut in_flight = self.lock();
+        if in_flight.contains_key(account_id) {
+            return None;
+        }
+        in_flight.insert(account_id.to_string(), RerunRequest::default());
+        Some(SyncLockGuard {
             locks: self,
             account_id: account_id.to_string(),
         })
     }
 
-    /// 同じアカウントの同期が進行中なら、その終了を待ってから開始する。
-    pub async fn begin(&self, account_id: &str) -> SyncLockGuard<'_> {
-        loop {
-            // 判定より先に通知を受け取る登録をしておく（判定と待機のあいだの解放を逃さない）
-            let released = self.released.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            if let Some(guard) = self.try_begin(account_id) {
-                return guard;
-            }
-            released.await;
+    /// 同期を開始できればガードを返す。進行中なら再実行要求を残して None。
+    pub fn begin_or_request_rerun(
+        &self,
+        account_id: &str,
+        notify_new_mail: bool,
+    ) -> Option<SyncLockGuard<'_>> {
+        let mut in_flight = self.lock();
+        if let Some(request) = in_flight.get_mut(account_id) {
+            request.requested = true;
+            request.notify_new_mail |= notify_new_mail;
+            return None;
         }
+        in_flight.insert(account_id.to_string(), RerunRequest::default());
+        Some(SyncLockGuard {
+            locks: self,
+            account_id: account_id.to_string(),
+        })
     }
 }
 
@@ -176,17 +195,19 @@ pub struct SyncLockGuard<'a> {
     account_id: String,
 }
 
+impl SyncLockGuard<'_> {
+    /// 再実行要求があれば取り下げて Some(新着通知を求めたか) を返す。
+    pub fn take_rerun(&self) -> Option<bool> {
+        let mut in_flight = self.locks.lock();
+        let request = in_flight.get_mut(&self.account_id)?;
+        let taken = std::mem::take(request);
+        taken.requested.then_some(taken.notify_new_mail)
+    }
+}
+
 impl Drop for SyncLockGuard<'_> {
     fn drop(&mut self) {
-        // 毒化していても解放する。残すとこのアカウントは再起動まで同期できない
-        let mut in_flight = self
-            .locks
-            .in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        in_flight.remove(&self.account_id);
-        drop(in_flight);
-        self.locks.released.notify_waiters();
+        self.locks.lock().remove(&self.account_id);
     }
 }
 
@@ -376,23 +397,34 @@ mod tests {
         assert!(locks.try_begin("acc1").is_some());
     }
 
-    #[tokio::test]
-    async fn test_begin_waits_for_the_running_sync_instead_of_skipping() {
-        // 同期中に届いた新着の同期を捨てると、次の新着まで取り込まれない
+    #[test]
+    fn test_requests_during_a_sync_merge_into_one_rerun() {
+        // 同期中に何度要求が来ても、保持者がもう 1 周するだけ（待ち行列が伸びない）
         let locks = SyncLocks::new();
-        let running = locks.try_begin("acc1").expect("begin");
-        let waiting = locks.begin("acc1");
-        tokio::pin!(waiting);
-        let short = std::time::Duration::from_millis(30);
-        assert!(
-            tokio::time::timeout(short, &mut waiting).await.is_err(),
-            "進行中は待つ"
-        );
-        drop(running);
-        let _next = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
-            .await
-            .expect("終了後に開始できる");
+        let running = locks.begin_or_request_rerun("acc1", false).expect("begin");
+        for _ in 0..5 {
+            assert!(locks.begin_or_request_rerun("acc1", false).is_none());
+        }
+        assert_eq!(running.take_rerun(), Some(false));
+        assert_eq!(running.take_rerun(), None, "1 周分にまとまる");
+    }
+
+    #[test]
+    fn test_rerun_remembers_that_a_new_mail_notification_was_requested() {
+        let locks = SyncLocks::new();
+        let running = locks.begin_or_request_rerun("acc1", false).expect("begin");
+        assert!(locks.begin_or_request_rerun("acc1", true).is_none());
+        assert!(locks.begin_or_request_rerun("acc1", false).is_none());
+        assert_eq!(running.take_rerun(), Some(true));
+    }
+
+    #[test]
+    fn test_try_begin_does_not_request_a_rerun() {
+        // バックフィルは同期中なら諦めるだけで、同期の再実行は求めない
+        let locks = SyncLocks::new();
+        let running = locks.begin_or_request_rerun("acc1", false).expect("begin");
         assert!(locks.try_begin("acc1").is_none());
+        assert_eq!(running.take_rerun(), None);
     }
 
     #[test]

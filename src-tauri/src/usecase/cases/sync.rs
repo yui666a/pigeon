@@ -11,11 +11,16 @@ use crate::context::Ctx;
 use crate::db::accounts;
 use crate::error::AppError;
 use crate::mail_sync::sync_service;
+use crate::state::SyncLockGuard;
 use crate::usecase::{Registry, Risk, UseCase};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SyncAccountInput {
     pub account_id: String,
+    /// 新着を取り込んだら "new-mail-imported" を送る（IDLE の新着検知からの同期）。
+    /// 初回同期・画面表示の同期で通知を出さないよう、呼び出し側が明示する
+    #[serde(default)]
+    pub notify_new_mail: bool,
 }
 
 pub struct SyncAccountUseCase;
@@ -34,10 +39,55 @@ impl UseCase for SyncAccountUseCase {
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        // 同一アカウントの同期が進行中なら終わるのを待つ。UID 一覧は同期開始時に
-        // 固定されるため、同期中に届いた新着はその同期では取り込まれない
-        let _running = ctx.sync_locks().begin(&input.account_id).await;
-        run_locked(&input.account_id, ctx).await
+        // 同一アカウントの同期が進行中なら再実行要求を残して 0 件を返す。
+        // 取り込みと新着通知は保持者のもう 1 周が担う
+        let Some(running) = ctx
+            .sync_locks()
+            .begin_or_request_rerun(&input.account_id, input.notify_new_mail)
+        else {
+            return Ok(0);
+        };
+        let account_id = input.account_id.as_str();
+        run_with_reruns(
+            &running,
+            input.notify_new_mail,
+            || run_locked(account_id, ctx),
+            |count| {
+                ctx.progress().emit(
+                    "new-mail-imported",
+                    &serde_json::json!({ "account_id": account_id, "count": count }),
+                );
+            },
+        )
+        .await
+    }
+}
+
+/// 1 周同期し、再実行要求がある限り繰り返す。新着通知を求めた周（最初の呼び出し、
+/// または通知つきの再実行要求）で取り込みがあれば `on_new_mail(件数)` を呼ぶ。
+/// 戻り値は全周の取り込み件数の合計。
+async fn run_with_reruns<F, Fut>(
+    running: &SyncLockGuard<'_>,
+    notify_first: bool,
+    mut run_once: F,
+    mut on_new_mail: impl FnMut(u32),
+) -> Result<u32, AppError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<u32, AppError>>,
+{
+    let mut notify = notify_first;
+    let mut total = 0;
+    loop {
+        let count = run_once().await?;
+        total += count;
+        if notify && count > 0 {
+            on_new_mail(count);
+        }
+        match running.take_rerun() {
+            Some(next_notify) => notify = next_notify,
+            None => return Ok(total),
+        }
     }
 }
 
@@ -97,30 +147,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sync_waits_while_another_sync_holds_the_lock() {
-        // 同期中に届いた新着（IDLE）の同期は、進行中の同期の後に実行される
+    async fn test_sync_requested_during_another_sync_returns_at_once() {
+        // 待たずに再実行要求だけを残す。保持者が終わりにもう 1 周する
         let (db, pending, batches, sync_locks) = build_states();
         let running = sync_locks.try_begin("acct-1").expect("begin");
 
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
-        let run = SyncAccountUseCase.run(
-            SyncAccountInput {
-                account_id: "acct-1".into(),
-            },
-            &ctx,
-        );
-        tokio::pin!(run);
-        let short = std::time::Duration::from_millis(30);
-        assert!(
-            tokio::time::timeout(short, &mut run).await.is_err(),
-            "進行中の同期が終わるまで待つ"
-        );
-        drop(running);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        let out = SyncAccountUseCase
+            .run(
+                SyncAccountInput {
+                    account_id: "acct-1".into(),
+                    notify_new_mail: true,
+                },
+                &ctx,
+            )
             .await
-            .expect("進行中の同期が終われば実行される");
-        // アカウント未登録なので本体は Err。待った後に実行されたことだけを見る
-        assert!(result.is_err());
+            .expect("run");
+        assert_eq!(out, 0);
+        assert_eq!(running.take_rerun(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_rerun_imports_and_notifies_mail_that_arrived_during_the_sync() {
+        let locks = SyncLocks::new();
+        let running = locks.begin_or_request_rerun("acc1", false).expect("begin");
+        let mut calls = 0;
+        let mut notified = Vec::new();
+        let total = run_with_reruns(
+            &running,
+            false,
+            || {
+                calls += 1;
+                // 1 周目の最中に IDLE の新着（通知あり）が届く
+                if calls == 1 {
+                    assert!(locks.begin_or_request_rerun("acc1", true).is_none());
+                }
+                let n = if calls == 1 { 10 } else { 2 };
+                async move { Ok(n) }
+            },
+            |n| notified.push(n),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2, "要求はもう 1 周にまとまる");
+        assert_eq!(total, 12);
+        assert_eq!(notified, vec![2], "通知は新着を求めた周の取り込み件数だけ");
+    }
+
+    #[tokio::test]
+    async fn test_direct_new_mail_sync_notifies_its_own_import() {
+        let locks = SyncLocks::new();
+        let running = locks.begin_or_request_rerun("acc1", true).expect("begin");
+        let mut notified = Vec::new();
+        run_with_reruns(&running, true, || async { Ok(3) }, |n| notified.push(n))
+            .await
+            .unwrap();
+        assert_eq!(notified, vec![3]);
     }
 
     #[tokio::test]
@@ -129,6 +211,7 @@ mod tests {
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
         let input = SyncAccountInput {
             account_id: "acct-1".into(),
+            notify_new_mail: false,
         };
         assert_eq!(
             SyncAccountUseCase.risk(&input, &ctx).expect("risk"),
@@ -146,6 +229,7 @@ mod tests {
             .run(
                 SyncAccountInput {
                     account_id: "missing".into(),
+                    notify_new_mail: false,
                 },
                 &ctx,
             )

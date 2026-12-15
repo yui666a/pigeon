@@ -56,12 +56,14 @@ vi.mock("../../utils/notifyNewMail", () => ({
 
 let syncProgressHandler: ((event: { payload: unknown }) => void) | null = null;
 let newMailHandler: ((event: { payload: unknown }) => void) | null = null;
+let newMailImportedHandler: ((event: { payload: unknown }) => void) | null = null;
 let backfillProgressHandler: ((event: { payload: unknown }) => void) | null = null;
 const mockUnlisten = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
     if (name === "sync-progress") syncProgressHandler = handler;
     if (name === "new-mail-detected") newMailHandler = handler;
+    if (name === "new-mail-imported") newMailImportedHandler = handler;
     if (name === "backfill-progress") backfillProgressHandler = handler;
     return Promise.resolve(mockUnlisten);
   }),
@@ -285,6 +287,25 @@ describe("mailStore", () => {
       resolve(0);
       await pending;
       expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
+    });
+
+    it("keeps the reauth prompt until the account syncs successfully", async () => {
+      // 同期の開始で下ろすと、失敗が続くたびに再ログイン表示がちらつく
+      useMailStore.setState({ reauthAccounts: { acc1: true } });
+      let resolve!: (n: number) => void;
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account"
+          ? new Promise<number>((r) => {
+              resolve = r;
+            })
+          : Promise.resolve({ by_project: {}, unclassified: 0 }),
+      );
+
+      const pending = useMailStore.getState().syncAccount("acc1");
+      expect(useMailStore.getState().reauthAccounts.acc1).toBe(true);
+      resolve(0);
+      await pending;
+      expect(useMailStore.getState().reauthAccounts.acc1).toBeUndefined();
     });
 
     it("keeps another account's reauth flag when this account syncs", async () => {
@@ -981,7 +1002,7 @@ describe("mailStore", () => {
   });
 
   describe("new mail detection (IMAP IDLE)", () => {
-    it("syncs the detected account on new-mail-detected", async () => {
+    it("syncs the detected account asking for a new-mail notification", async () => {
       mockInvoke.mockResolvedValue(0);
       await useMailStore.getState().initNewMailListener();
 
@@ -990,57 +1011,57 @@ describe("mailStore", () => {
       // 表示中アカウント（acc1）と無関係に、検知されたアカウントを同期する
       expect(mockInvoke).toHaveBeenCalledWith("sync_account", {
         accountId: "acc2",
+        notifyNewMail: true,
       });
     });
 
     it("requests a sync even while another sync of the account is in flight", async () => {
+      // バックエンドが進行中の同期への再実行要求にまとめる
       useMailStore.setState({ syncingAccounts: { acc1: 1 } });
       mockInvoke.mockResolvedValue(0);
       await useMailStore.getState().initNewMailListener();
 
       newMailHandler!({ payload: { account_id: "acc1" } });
 
-      expect(mockInvoke).toHaveBeenCalledWith("sync_account", { accountId: "acc1" });
-    });
-
-    it("returns an unlisten function", async () => {
-      const unlisten = await useMailStore.getState().initNewMailListener();
-      expect(unlisten).toBe(mockUnlisten);
-    });
-
-    it("notifies with the synced count when new mails were imported", async () => {
-      mockInvoke.mockImplementation((cmd: unknown) =>
-        cmd === "sync_account"
-          ? Promise.resolve(4)
-          : Promise.resolve({ by_project: {}, unclassified: 0 }),
-      );
-      await useMailStore.getState().initNewMailListener();
-
-      newMailHandler!({ payload: { account_id: "acc1" } });
-
-      await vi.waitFor(() => {
-        expect(mockNotifyNewMail).toHaveBeenCalledWith(4, "acc1");
+      expect(mockInvoke).toHaveBeenCalledWith("sync_account", {
+        accountId: "acc1",
+        notifyNewMail: true,
       });
     });
 
-    it("does not notify when the sync imported nothing", async () => {
+    it("notifies with the count the backend reports as newly imported", async () => {
+      // 合流した再実行で取り込まれても通知できるよう、件数は呼び出しの戻り値ではなく
+      // バックエンドの new-mail-imported で受け取る
+      await useMailStore.getState().initNewMailListener();
+
+      newMailImportedHandler!({ payload: { account_id: "acc1", count: 4 } });
+
+      expect(mockNotifyNewMail).toHaveBeenCalledWith(4, "acc1");
+    });
+
+    it("does not notify from the sync result itself", async () => {
       mockInvoke.mockImplementation((cmd: unknown) =>
         cmd === "sync_account"
-          ? Promise.resolve(0)
+          ? Promise.resolve(5)
           : Promise.resolve({ by_project: {}, unclassified: 0 }),
       );
       await useMailStore.getState().initNewMailListener();
 
       newMailHandler!({ payload: { account_id: "acc1" } });
-
-      // syncAccount(0件) の解決を待ってから未通知を検証する
       await vi.waitFor(() => {
         expect(mockInvoke).toHaveBeenCalledWith("sync_account", {
           accountId: "acc1",
+          notifyNewMail: true,
         });
       });
       await Promise.resolve();
       expect(mockNotifyNewMail).not.toHaveBeenCalled();
+    });
+
+    it("stops both listeners on unlisten", async () => {
+      const unlisten = await useMailStore.getState().initNewMailListener();
+      unlisten();
+      expect(mockUnlisten).toHaveBeenCalledTimes(2);
     });
   });
 
