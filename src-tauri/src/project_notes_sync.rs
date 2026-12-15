@@ -104,7 +104,11 @@ pub fn import_note_from_disk(conn: &Connection, project_id: &str) -> Result<bool
     project_notes::upsert_user_md(&tx, project_id, user_md.trim())?;
     if let Some(ai) = ai_md {
         let ai = ai.trim();
-        let current = note.as_ref().and_then(|n| n.ai_md.as_deref());
+        // 書き出し側も trim して合成するので、比較も trim で揃える
+        let current = note
+            .as_ref()
+            .and_then(|n| n.ai_md.as_deref())
+            .map(str::trim);
         // AI 要約が変わっていなければ触らない（手修正の印を保つ）。外部で書き換えられて
         // いれば手修正とみなす。初期移行で取り込む要約は生成されたままとみなす
         if current != Some(ai) {
@@ -274,6 +278,44 @@ mod tests {
 
         let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
         assert_eq!(note.user_md, "アプリで書いたメモ");
+    }
+
+    #[test]
+    fn test_import_does_not_replace_note_when_relinked_to_another_directory() {
+        // 同期の記録は連携ごと。別ディレクトリへ連携し直したら初回連携として扱う
+        let mut conn = setup_db();
+        let _first = link(&mut conn);
+        project_notes::upsert_user_md(&conn, "p1", "アプリで書いたメモ").unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(second.path().join("PIGEON-CONTEXT.md"), "# 別のファイル\n").unwrap();
+        directories::link_directory(&mut conn, "p1", second.path().to_str().unwrap()).unwrap();
+
+        assert!(!import_note_from_disk(&conn, "p1").unwrap());
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.user_md, "アプリで書いたメモ");
+    }
+
+    #[test]
+    fn test_import_keeps_ai_edited_false_when_stored_ai_md_has_trailing_newline() {
+        // AI 生成の要約は末尾の改行ごと保存される。ユーザー欄だけの外部編集で手修正扱いにしない
+        let mut conn = setup_db();
+        let dir = link(&mut conn);
+        project_notes::upsert_user_md(&conn, "p1", "メモ").unwrap();
+        project_notes::upsert_ai_md(&conn, "p1", "- 生成された要約\n", false).unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        let edited = context_file(&dir).replace("メモ", "外部で直したメモ");
+        std::fs::write(dir.path().join("PIGEON-CONTEXT.md"), edited).unwrap();
+
+        assert!(import_note_from_disk(&conn, "p1").unwrap());
+
+        assert!(
+            !project_notes::get_note(&conn, "p1")
+                .unwrap()
+                .unwrap()
+                .ai_edited
+        );
     }
 
     #[test]
