@@ -73,8 +73,9 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   sending: false,
 
   openCompose: (mode, sourceMail = null) => {
-    // 返信・転送は元メールのアカウントから送る。選択中のアカウントは別のことがある
-    const account = (sourceMail && findAccount(sourceMail.account_id)) ?? selectedAccount();
+    // 返信・転送は元メールのアカウントから送る。見つからないときに選択中へ
+    // 落とすと取り違えが再発するため、null のまま開いて送信を無効にする
+    const account = sourceMail ? findAccount(sourceMail.account_id) : selectedAccount();
     const prefill = buildPrefill(mode, sourceMail, account?.email ?? null);
     const isReply = mode === "reply" || mode === "replyAll";
     set({

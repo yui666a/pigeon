@@ -139,6 +139,11 @@ describe("composeStore", () => {
       expect(useComposeStore.getState().to).toBe("tanaka@example.com, sato@example.com");
     });
 
+    it("元メールのアカウントが見つからないときは選択中へ落とさず送信元なしで開く", () => {
+      useComposeStore.getState().openCompose("reply", makeMail({ account_id: "gone" }));
+      expect(useComposeStore.getState().accountId).toBeNull();
+    });
+
     it("新規作成は選択中のアカウントから送る", () => {
       useComposeStore.getState().openCompose("new");
       expect(useComposeStore.getState().accountId).toBe("acc1");
