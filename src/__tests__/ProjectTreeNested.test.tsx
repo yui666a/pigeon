@@ -5,6 +5,7 @@ import { useAccountStore } from "../stores/accountStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useMailStore } from "../stores/mailStore";
 import { useErrorStore } from "../stores/errorStore";
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { Project } from "../types/project";
 
 const mockInvoke = vi.fn();
@@ -16,6 +17,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(),
+  ask: vi.fn(),
 }));
 
 const root: Project = {
@@ -215,5 +217,35 @@ describe("ProjectTree merge candidates (階層案件)", () => {
     const dialog = await screen.findByRole("dialog", { name: /マージ/ });
     // 子孫 mid はマージ先候補に出ない
     expect(within(dialog).queryByText(/中間案件/)).not.toBeInTheDocument();
+  });
+});
+
+describe("ProjectTree archive confirmation", () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    mockInvoke.mockResolvedValue(undefined);
+    vi.mocked(ask).mockReset();
+    setupStores();
+  });
+
+  const clickArchive = async () => {
+    render(<ProjectTree onSelectUnclassified={() => {}} onSelectProject={() => {}} />);
+    fireEvent.contextMenu(screen.getByText("ルート案件"));
+    fireEvent.click(await screen.findByText("アーカイブ"));
+  };
+
+  it("確認でキャンセルするとアーカイブしない", async () => {
+    vi.mocked(ask).mockResolvedValue(false);
+    await clickArchive();
+    await waitFor(() => expect(ask).toHaveBeenCalled());
+    expect(mockInvoke).not.toHaveBeenCalledWith("archive_project", expect.anything());
+  });
+
+  it("確認で承認するとアーカイブする", async () => {
+    vi.mocked(ask).mockResolvedValue(true);
+    await clickArchive();
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("archive_project", { id: "root" }),
+    );
   });
 });

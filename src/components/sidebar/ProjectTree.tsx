@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useMailStore } from "../../stores/mailStore";
@@ -184,6 +184,11 @@ function ProjectListInner({
 
   const handleArchive = async (projectId: string) => {
     if (structuralActionInFlight) return;
+    const ok = await ask(
+      "この案件をアーカイブしますか？子案件もすべてアーカイブされ、アプリ上から元に戻す手段はありません。",
+      { kind: "warning" },
+    );
+    if (!ok) return;
     setStructuralActionInFlight(true);
     try {
       await archiveProject(projectId);

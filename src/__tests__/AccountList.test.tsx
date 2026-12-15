@@ -1,7 +1,10 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { AccountList } from "../components/sidebar/AccountList";
 import type { Account } from "../types/account";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn() }));
 
 const baseAccount: Account = {
   id: "1",
@@ -181,5 +184,34 @@ describe("AccountList", () => {
       );
       expect(screen.queryByTitle("過去のメールを取得")).not.toBeInTheDocument();
     });
+  });
+});
+
+describe("AccountList remove confirmation", () => {
+  const renderList = (onRemove: (id: string) => void) =>
+    render(
+      <AccountList
+        accounts={[baseAccount]}
+        selectedId={null}
+        onSelect={() => {}}
+        onRemove={onRemove}
+      />,
+    );
+
+  it("確認で承認したときだけアカウントを削除する", async () => {
+    vi.mocked(ask).mockResolvedValue(true);
+    const onRemove = vi.fn();
+    renderList(onRemove);
+    fireEvent.click(screen.getByTitle("アカウントを削除"));
+    await waitFor(() => expect(onRemove).toHaveBeenCalledWith("1"));
+  });
+
+  it("確認でキャンセルすると削除しない", async () => {
+    vi.mocked(ask).mockResolvedValue(false);
+    const onRemove = vi.fn();
+    renderList(onRemove);
+    fireEvent.click(screen.getByTitle("アカウントを削除"));
+    await waitFor(() => expect(ask).toHaveBeenCalled());
+    expect(onRemove).not.toHaveBeenCalled();
   });
 });
