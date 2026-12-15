@@ -140,13 +140,23 @@ impl ClassifyBatches {
     }
 
     /// create 提案で停止する（再開位置を保存し running を下ろす）。
-    fn pause(&self, account_id: &str, index: usize) -> Result<(), AppError> {
+    /// キャンセル済みなら停止せずにバッチを破棄して false を返す。確認と停止を
+    /// 同じロックで行わないと、間に入ったキャンセルが停止に上書きされ、
+    /// 次回の「分類する」で破棄したはずのスナップショットから再開してしまう。
+    fn pause(&self, account_id: &str, index: usize) -> Result<bool, AppError> {
         let mut map = self.0.lock().map_err(AppError::lock_err)?;
-        if let Some(entry) = map.get_mut(account_id) {
-            entry.index = index;
-            entry.running = false;
+        match map.get_mut(account_id) {
+            Some(entry) if entry.cancelled => {
+                map.remove(account_id);
+                Ok(false)
+            }
+            Some(entry) => {
+                entry.index = index;
+                entry.running = false;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(())
     }
 
     /// バッチを破棄する（完了・キャンセル・エラーの全終端で呼ぶ）。
@@ -233,12 +243,11 @@ pub async fn classify_batch(
             _ => None,
         };
         on_progress(index, total, assigned_mail_id);
-        // LLM 呼び出し中にキャンセルされていたら停止せず、ループ先頭で破棄させる。
-        // 停止するとキャンセル済みのスナップショットが次回の「分類する」で再開される
-        if matches!(response.result.action, ClassifyAction::Create { .. })
-            && !batches.is_cancelled(account_id)?
-        {
-            batches.pause(account_id, index)?;
+        if matches!(response.result.action, ClassifyAction::Create { .. }) {
+            // LLM 呼び出し中にキャンセルされていたら pause がバッチを破棄する
+            if !batches.pause(account_id, index)? {
+                return Ok(ClassifyBatchOutcome::Cancelled { done: index, total });
+            }
             return Ok(ClassifyBatchOutcome::Paused {
                 proposal: response,
                 done: index,
@@ -355,10 +364,11 @@ fn is_assignable_project(
     }
 }
 
-/// 分類の対象から外れた（振り分け済み・INBOX 外・削除済み）メールへの応答。
+/// 分類の対象外（振り分け済み・INBOX 外・削除済み）のメールへの応答。
 fn not_classifiable(confidence: f64) -> ClassifyResult {
     unclassified_with_reason(
-        "振り分け済み・移動済みのメールのため、AI の結果は反映しません".to_string(),
+        "分類の対象外（振り分け済み・INBOX 外・削除済み）のため、AI の結果は反映しません"
+            .to_string(),
         confidence,
     )
 }
