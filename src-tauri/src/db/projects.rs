@@ -459,12 +459,57 @@ pub fn merge_projects(
         params![target_id, source_id],
     )?;
 
+    // 削除すると FK CASCADE で消えるデータのうち、ユーザーが書いた/設定したものは
+    // 統合先へ引き継ぐ。AI 要約・その履歴・コンテキストは派生データで、統合先の
+    // 再生成/再スキャンで作り直せるため引き継がない
+    carry_over_note(&tx, &source.name, source_id, target_id)?;
+    carry_over_directories(&tx, source_id, target_id)?;
+
     // Delete the source project (no cascade issues since assignments and children were moved)
     tx.execute("DELETE FROM projects WHERE id = ?1", params![source_id])?;
 
     tx.commit()?;
 
     Ok(count)
+}
+
+/// 統合元の手書きノートを、統合先ノートの末尾に `## 統合元: <案件名>` 見出し付きで追記する。
+/// 統合元のノートが空なら何もしない（統合先に空ノート行を作らない）。
+fn carry_over_note(
+    conn: &Connection,
+    source_name: &str,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(), AppError> {
+    let source_md = match crate::db::project_notes::get_note(conn, source_id)? {
+        Some(n) if !n.user_md.trim().is_empty() => n.user_md,
+        _ => return Ok(()),
+    };
+    let section = format!("## 統合元: {source_name}\n\n{source_md}");
+    let merged = match crate::db::project_notes::get_note(conn, target_id)? {
+        Some(n) if !n.user_md.trim().is_empty() => format!("{}\n\n{section}", n.user_md),
+        _ => section,
+    };
+    crate::db::project_notes::upsert_user_md(conn, target_id, &merged)
+}
+
+/// 統合元のディレクトリ連携を統合先へ付け替える。統合先が既に primary を
+/// 持つ場合は一意制約（idx_project_directories_one_primary）を守るため非 primary にする。
+/// path は UNIQUE なので、統合先と同じパスを持つことは起こらない。
+fn carry_over_directories(
+    conn: &Connection,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE project_directories
+         SET project_id = ?2,
+             is_primary = is_primary AND NOT EXISTS (
+                 SELECT 1 FROM project_directories WHERE project_id = ?2 AND is_primary = TRUE)
+         WHERE project_id = ?1",
+        params![source_id, target_id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -686,6 +731,108 @@ mod tests {
         // Corrections should be logged
         let corrections = assignments::get_recent_corrections(&conn, "acc1", 20).unwrap();
         assert_eq!(corrections.len(), 2);
+    }
+
+    fn two_projects(conn: &Connection) -> (Project, Project) {
+        let mk = |name: &str| {
+            insert_project(
+                conn,
+                &CreateProjectRequest {
+                    account_id: "acc1".into(),
+                    name: name.into(),
+                    description: None,
+                    color: None,
+                    parent_id: None,
+                },
+            )
+            .unwrap()
+        };
+        (mk("Source"), mk("Target"))
+    }
+
+    #[test]
+    fn test_merge_projects_appends_source_note_to_target_with_heading() {
+        use crate::db::project_notes;
+        let conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+        project_notes::upsert_user_md(&conn, &target.id, "統合先のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let note = project_notes::get_note(&conn, &target.id).unwrap().unwrap();
+        assert_eq!(
+            note.user_md,
+            "統合先のメモ\n\n## 統合元: Source\n\n統合元のメモ"
+        );
+    }
+
+    #[test]
+    fn test_merge_projects_creates_target_note_when_missing() {
+        use crate::db::project_notes;
+        let conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let note = project_notes::get_note(&conn, &target.id).unwrap().unwrap();
+        assert_eq!(note.user_md, "## 統合元: Source\n\n統合元のメモ");
+    }
+
+    #[test]
+    fn test_merge_projects_leaves_target_note_untouched_when_source_note_empty() {
+        use crate::db::project_notes;
+        let conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        project_notes::upsert_user_md(&conn, &target.id, "統合先のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let note = project_notes::get_note(&conn, &target.id).unwrap().unwrap();
+        assert_eq!(note.user_md, "統合先のメモ");
+    }
+
+    #[test]
+    fn test_merge_projects_moves_directory_as_primary_when_target_has_none() {
+        use crate::db::directories;
+        let mut conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        directories::link_directory(&mut conn, &source.id, "/tmp/src").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let dir = directories::get_directory_by_project(&conn, &target.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dir.path, "/tmp/src");
+        assert!(dir.is_primary);
+    }
+
+    #[test]
+    fn test_merge_projects_moves_directory_as_non_primary_when_target_has_primary() {
+        use crate::db::directories;
+        let mut conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        directories::link_directory(&mut conn, &target.id, "/tmp/tgt").unwrap();
+        directories::link_directory(&mut conn, &source.id, "/tmp/src").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let rows: Vec<(String, bool)> = conn
+            .prepare("SELECT path, is_primary FROM project_directories WHERE project_id = ?1 ORDER BY path")
+            .unwrap()
+            .query_map(params![target.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("/tmp/src".to_string(), false),
+                ("/tmp/tgt".to_string(), true)
+            ]
+        );
     }
 
     #[test]
