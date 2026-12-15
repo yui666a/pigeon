@@ -12,13 +12,37 @@
 //! 推定 uid のままで、確定済みかをローカル行から判定する手段が現状ない。
 //! 破壊的操作での誤爆を避けるため、Sent へのサーバー反映は安全側で
 //! 一律スキップする。
+//!
+//! # v1 制限: アーカイブ済みの行はサーバー上の位置が分からない
+//!
+//! アーカイブ後の行は folder を論理名 "Archive" にするだけで、uid は INBOX 時代の
+//! 値のまま残る。移動先の UID（COPYUID）は読めず、Gmail の実体は All Mail にある
+//! （ADR 0005「なぜ unarchive をローカルのみにするのか」）。サーバーの "Archive" を
+//! この uid で操作すると別メールに当たるため、サーバー操作は一切しない。
 
+use crate::error::AppError;
 use crate::models::account::AccountProvider;
+
+/// アーカイブ済みの行か（uid がサーバー上のどのメールも指していない）。
+fn is_archived_folder(folder: &str) -> bool {
+    folder == "Archive"
+}
 
 /// サーバー UID を信頼できず、サーバー反映を行わないフォルダか（v1 制限）。
 /// 削除・アーカイブ・フラグ操作（\Seen / \Flagged）すべての判定の根拠。
 pub(crate) fn is_local_only_folder(folder: &str) -> bool {
-    folder == "Sent"
+    folder == "Sent" || is_archived_folder(folder)
+}
+
+/// サーバーから元メール（添付・インライン画像の抽出元）を取得してよいか。
+/// Sent は確定済み uid なら取得できるため拒否しない（推定 uid の扱いは別課題）。
+pub(crate) fn ensure_raw_fetchable(folder: &str) -> Result<(), AppError> {
+    if is_archived_folder(folder) {
+        return Err(AppError::Validation(
+            "アーカイブ済みメールはサーバー上の位置が分からないため、添付を取得できません".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 削除のサーバー反映方式（設計書 2026-07-12-mail-delete-archive-design.md）
@@ -28,7 +52,7 @@ pub(crate) enum DeletePlan {
     /// サーバー側は \Trash フォルダがあればゴミ箱へ移動、なければ完全削除
     /// （imap_client::delete_message_remote 参照）
     Server,
-    /// ローカル行の削除のみ（Sent。モジュールドキュメントの v1 制限参照）
+    /// ローカル行の削除のみ（Sent・Archive。モジュールドキュメントの v1 制限参照）
     LocalOnly,
 }
 
@@ -47,7 +71,7 @@ pub(crate) enum ArchivePlan {
     DeleteOnly,
     /// archive_folder へ UID COPY してから \Deleted + EXPUNGE（一般 IMAP）
     CopyThenDelete(String),
-    /// ローカルの folder 更新のみ（Sent。モジュールドキュメントの v1 制限参照）
+    /// ローカルの folder 更新のみ（Sent・Archive。モジュールドキュメントの v1 制限参照）
     LocalOnly,
 }
 
@@ -75,15 +99,39 @@ mod tests {
     }
 
     #[test]
-    fn test_is_local_only_folder_inbox_and_archive() {
+    fn test_is_local_only_folder_inbox() {
         assert!(!is_local_only_folder("INBOX"));
-        assert!(!is_local_only_folder("Archive"));
+    }
+
+    #[test]
+    fn test_archived_mail_is_local_only_for_delete_and_flags() {
+        // アーカイブ済みの行の uid は INBOX 時代の値で、移動先の UID ではない。
+        // サーバーの "Archive" で同じ uid を持つ別メールを操作してはならない
+        assert!(is_local_only_folder("Archive"));
+        assert_eq!(plan_delete("Archive"), DeletePlan::LocalOnly);
+        assert_eq!(
+            plan_archive(&AccountProvider::Other, "Archive", "Archive"),
+            ArchivePlan::LocalOnly
+        );
     }
 
     #[test]
     fn test_plan_delete_inbox_requires_server() {
         assert_eq!(plan_delete("INBOX"), DeletePlan::Server);
-        assert_eq!(plan_delete("Archive"), DeletePlan::Server);
+    }
+
+    #[test]
+    fn test_raw_fetch_is_refused_for_archived_mail() {
+        assert!(matches!(
+            ensure_raw_fetchable("Archive"),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn test_raw_fetch_is_allowed_for_inbox_and_sent() {
+        assert!(ensure_raw_fetchable("INBOX").is_ok());
+        assert!(ensure_raw_fetchable("Sent").is_ok());
     }
 
     #[test]
