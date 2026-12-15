@@ -9,22 +9,12 @@ use crate::commands::bulk_commands::BulkResult;
 use crate::commands::mail_commands::{
     archive_mail_inner, delete_mail_inner, resolve_imap_credentials, unarchive_mail_inner,
 };
-use crate::commands::mail_policy::{plan_archive, plan_delete, ArchivePlan, DeletePlan};
+use crate::commands::mail_policy::{plan_archive, ArchivePlan};
 use crate::context::Ctx;
 use crate::db::{accounts, mails, settings};
 use crate::error::AppError;
 use crate::models::mail::{ThreadPage, UnreadCounts};
 use crate::usecase::{Registry, Risk, UseCase};
-
-/// 対象メールの削除プランから実効 Risk を求める。
-/// サーバー削除を伴えば Sensitive、ローカル行のみなら Reversible。
-fn delete_risk(ctx: &Ctx, mail_id: &str) -> Result<Risk, AppError> {
-    let mail = ctx.with_conn(|conn| mails::get_mail_by_id(conn, mail_id))?;
-    Ok(match plan_delete(&mail.folder) {
-        DeletePlan::Server => Risk::Sensitive,
-        DeletePlan::LocalOnly => Risk::Reversible,
-    })
-}
 
 /// 対象メールのアーカイブプランから実効 Risk を求める。
 /// サーバー反映（DeleteOnly / CopyThenDelete）を伴えば Sensitive。
@@ -62,8 +52,10 @@ impl UseCase for DeleteMailUseCase {
         "delete_mail"
     }
 
-    fn risk(&self, input: &Self::Input, ctx: &Ctx) -> Result<Risk, AppError> {
-        delete_risk(ctx, &input.mail_id)
+    /// 削除はプランによらず Sensitive。ローカル行だけの削除（Sent・Archive）も、
+    /// 行は同期で戻らず案件の割り当ても CASCADE で消えるため取り消せない。
+    fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
+        Ok(Risk::Sensitive)
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
@@ -168,14 +160,9 @@ impl UseCase for BulkDeleteMailsUseCase {
         "bulk_delete_mails"
     }
 
-    fn risk(&self, input: &Self::Input, ctx: &Ctx) -> Result<Risk, AppError> {
-        for mail_id in &input.mail_ids {
-            // 存在しないメールは run 側で部分失敗として扱うため、ここでは無視する
-            if matches!(delete_risk(ctx, mail_id), Ok(Risk::Sensitive)) {
-                return Ok(Risk::Sensitive);
-            }
-        }
-        Ok(Risk::Reversible)
+    /// 単体の削除と同じくプランによらず Sensitive。
+    fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
+        Ok(Risk::Sensitive)
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
@@ -432,31 +419,26 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_risk_is_plan_dependent() {
+    fn test_delete_is_sensitive_even_when_local_only() {
+        // Sent・Archive のローカル行は同期で戻らず、案件の割り当ても CASCADE で消える。
+        // サーバーに触れなくても取り消せないので、承認なしに MCP から消させない
         let (db, pending, batches, locks) = build_states();
         insert_mail_in_folder(&db, "inbox1", "INBOX");
         insert_mail_in_folder(&db, "sent1", "Sent");
+        insert_mail_in_folder(&db, "arch1", "Archive");
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
 
-        // INBOX はサーバー削除を伴う → Sensitive
-        let input = DeleteMailInput {
-            account_id: "acc1".into(),
-            mail_id: "inbox1".into(),
-        };
-        assert_eq!(
-            DeleteMailUseCase.risk(&input, &ctx).unwrap(),
-            Risk::Sensitive
-        );
-
-        // Sent はローカル行の削除のみ → Reversible
-        let input = DeleteMailInput {
-            account_id: "acc1".into(),
-            mail_id: "sent1".into(),
-        };
-        assert_eq!(
-            DeleteMailUseCase.risk(&input, &ctx).unwrap(),
-            Risk::Reversible
-        );
+        for id in ["inbox1", "sent1", "arch1"] {
+            let input = DeleteMailInput {
+                account_id: "acc1".into(),
+                mail_id: id.into(),
+            };
+            assert_eq!(
+                DeleteMailUseCase.risk(&input, &ctx).unwrap(),
+                Risk::Sensitive,
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -486,26 +468,15 @@ mod tests {
     }
 
     #[test]
-    fn test_bulk_delete_risk_escalates_if_any_server_side() {
+    fn test_bulk_delete_is_sensitive_even_when_local_only() {
         let (db, pending, batches, locks) = build_states();
-        insert_mail_in_folder(&db, "inbox1", "INBOX");
         insert_mail_in_folder(&db, "sent1", "Sent");
+        insert_mail_in_folder(&db, "arch1", "Archive");
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
 
-        // Sent のみ → Reversible
         let input = BulkDeleteMailsInput {
             account_id: "acc1".into(),
-            mail_ids: vec!["sent1".into()],
-        };
-        assert_eq!(
-            BulkDeleteMailsUseCase.risk(&input, &ctx).unwrap(),
-            Risk::Reversible
-        );
-
-        // INBOX を1件でも含む → Sensitive
-        let input = BulkDeleteMailsInput {
-            account_id: "acc1".into(),
-            mail_ids: vec!["sent1".into(), "inbox1".into()],
+            mail_ids: vec!["sent1".into(), "arch1".into()],
         };
         assert_eq!(
             BulkDeleteMailsUseCase.risk(&input, &ctx).unwrap(),
@@ -532,6 +503,29 @@ mod tests {
             .expect("delete of Sent mail is local-only and should succeed");
 
         let result = db.with_conn(|conn| crate::db::mails::get_mail_by_id(conn, "sent1"));
+        assert!(matches!(result, Err(AppError::MailNotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn test_delete_archived_mail_does_not_touch_the_server() {
+        // 資格情報の無い InMemory ストアで成功する = IMAP に接続していない
+        let (db, pending, batches, locks) = build_states();
+        insert_mail_in_folder(&db, "arch1", "Archive");
+        let store = test_secure_store();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
+
+        DeleteMailUseCase
+            .run(
+                DeleteMailInput {
+                    account_id: "acc1".into(),
+                    mail_id: "arch1".into(),
+                },
+                &ctx,
+            )
+            .await
+            .expect("delete of archived mail is local-only and should succeed");
+
+        let result = db.with_conn(|conn| crate::db::mails::get_mail_by_id(conn, "arch1"));
         assert!(matches!(result, Err(AppError::MailNotFound(_))));
     }
 

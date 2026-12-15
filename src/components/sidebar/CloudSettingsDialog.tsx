@@ -132,6 +132,7 @@ export function CloudSettingsDialog({
           type="checkbox"
           checked={effectiveAllow(rules, node.path)}
           onChange={() => void handleToggleNode(node)}
+          aria-label={node.path}
           className="h-4 w-4"
         />
         <span className="text-sm">

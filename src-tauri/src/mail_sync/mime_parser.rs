@@ -1,7 +1,7 @@
 use mail_parser::{MessageParser, MimeHeaders};
 use uuid::Uuid;
 
-use crate::models::mail::Mail;
+use crate::models::mail::{format_mail_date, Mail};
 
 /// MIMEから抽出した添付ファイル（DB登録前の生データ）
 #[derive(Debug, Clone)]
@@ -176,8 +176,9 @@ pub fn parse_mime(
 
     let date = message
         .date()
-        .map(|d| d.to_rfc3339())
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        .and_then(|d| chrono::DateTime::from_timestamp(d.to_timestamp(), 0))
+        .map(format_mail_date)
+        .unwrap_or_else(|| format_mail_date(chrono::Utc::now()));
 
     // 抽出（extract_attachments）と同じ述語で数える。違うと抽出 0 件なのに true になり、
     // 添付キャッシュが永久にミスして開くたびに全文を取りに行く
@@ -313,6 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_normalizes_date_to_utc() {
+        // 元のオフセットのまま保存すると、JST と UTC が混在して文字列順が時系列順にならない
+        let mail = parse_mime(SIMPLE_EMAIL, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert_eq!(mail.date, "2026-04-13T01:00:00Z");
+    }
+
+    #[test]
+    fn test_parse_without_date_header_uses_fetch_time_in_the_same_format() {
+        let raw = b"From: a@example.com\r\nSubject: x\r\n\r\nbody";
+        let mail = parse_mime(raw, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(&mail.date, "%Y-%m-%dT%H:%M:%SZ").is_ok(),
+            "date: {}",
+            mail.date
+        );
+    }
+
+    #[test]
     fn test_parse_keeps_every_to_recipient() {
         // 全員に返信は To 全員を宛先にする。2 人目以降を落とさない
         let raw = b"From: a@example.com\r\n\
@@ -352,6 +371,15 @@ mod tests {
             format_mailbox(Some("x <attacker@evil>"), "v@x"),
             r#""x <attacker@evil>" <v@x>"#
         );
+    }
+
+    #[test]
+    fn test_format_mail_date_is_utc_without_fraction() {
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let dt = chrono::DateTime::parse_from_rfc3339("2026-04-13T10:00:00.987+09:00")
+            .unwrap()
+            .with_timezone(&jst);
+        assert_eq!(format_mail_date(dt), "2026-04-13T01:00:00Z");
     }
 
     #[test]

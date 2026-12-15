@@ -564,6 +564,13 @@ pub async fn suggest_project_name(
     classifier: &dyn LlmClassifier,
     mails: &[MailSummary],
 ) -> Result<ProjectSuggestion, AppError> {
+    if mails.len() > crate::classifier::prompt::SUGGEST_MAX_MAILS {
+        eprintln!(
+            "[info] 案件名の提案: 選択 {} 通のうち先頭 {} 通だけを使います",
+            mails.len(),
+            crate::classifier::prompt::SUGGEST_MAX_MAILS
+        );
+    }
     let user_prompt = crate::classifier::prompt::build_suggest_project_prompt(mails);
     let raw = classifier
         .generate_text(
