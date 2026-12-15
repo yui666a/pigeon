@@ -5,6 +5,7 @@ import type { LlmSettingsPayload } from "../../api/settingsApi";
 import { errorMessage } from "../../api/errors";
 import { useErrorStore } from "../../stores/errorStore";
 import { Modal } from "../common/Modal";
+import { isLocalOllama } from "../../utils/ollamaLocality";
 
 interface Props {
   onClose: () => void;
@@ -119,6 +120,13 @@ export function LlmSettingsDialog({ onClose }: Props) {
 
         {settings.provider === "ollama" && (
           <div className="space-y-2">
+            {!isLocalOllama(settings.ollama_endpoint, settings.ollama_model) && (
+              <p className="rounded bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                送信先がこのマシンの外です（ローカル以外のエンドポイント、またはクラウドモデル）。
+                クラウドLLMと同じ扱いになり、件名・送信者・本文冒頭1000文字と、許可した案件コンテキストだけを送ります。
+                ローカル以外のエンドポイントでは、メール本文の埋め込み（意味検索）も実行しません。
+              </p>
+            )}
             <label className="block text-sm">
               エンドポイント
               <input
@@ -135,6 +143,9 @@ export function LlmSettingsDialog({ onClose }: Props) {
                 onChange={(e) => update("ollama_model", e.target.value)}
               />
             </label>
+            <p className="text-xs text-gray-500">
+              クラウドモデルを <code>ollama cp</code> で別名にすると、Pigeon はクラウドと判定できず、ローカルと同じ範囲のデータを送ります。
+            </p>
           </div>
         )}
 

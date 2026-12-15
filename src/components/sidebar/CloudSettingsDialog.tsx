@@ -159,8 +159,8 @@ export function CloudSettingsDialog({
       </div>
       <div className="flex-1 overflow-y-auto px-5 py-3">
         <p className="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700">
-          現在ローカルLLM（Ollama）使用中のため、データは外部に送信されません。
-          この設定は保存され、クラウドLLM導入時に適用されます。
+          このマシン内で推論する Ollama を使っている間は、データは外部に送信されません。
+          この設定は、クラウドLLMまたはローカル以外の Ollama を使うときに適用されます。
         </p>
 
         <label className="mb-1 flex items-start gap-2 rounded border border-gray-200 bg-gray-50 px-3 py-2">
