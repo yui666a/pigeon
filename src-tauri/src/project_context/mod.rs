@@ -196,13 +196,20 @@ pub async fn rescan_project(
             eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
         }
 
-        project_contexts::upsert_generated(&conn, project_id, &cached, &scan.inventory_hash)?;
-        let policy = if cloud {
+        // 生成中（ロック外）に許可ルールが変わっていたら、手順 1 のルールで作ったものを
+        // クラウド向けと記録しない
+        let rules_now = cloud_rules::list_rules(&conn, &dir.id)?;
+        let policy = if !cloud {
+            project_contexts::DIGEST_LOCAL
+        } else if rule_keys(&rules_now) == rule_keys(&rules) {
             project_contexts::DIGEST_CLOUD
         } else {
-            project_contexts::DIGEST_LOCAL
+            project_contexts::DIGEST_STALE
         };
-        project_contexts::set_digest_policy(&conn, project_id, Some(policy))?;
+        let tx = conn.unchecked_transaction()?;
+        project_contexts::upsert_generated(&tx, project_id, &cached, &scan.inventory_hash)?;
+        project_contexts::set_digest_policy(&tx, project_id, Some(policy))?;
+        tx.commit()?;
     }
 
     Ok(RescanOutcome {
@@ -210,6 +217,16 @@ pub async fn rescan_project(
         regenerated: true,
         file_count: scan.files.len(),
     })
+}
+
+/// 許可ルールの内容の比較用キー（ID・作成日時は見ない）。
+fn rule_keys(rules: &[crate::models::directory::CloudRule]) -> Vec<(&str, &str, bool)> {
+    let mut keys: Vec<_> = rules
+        .iter()
+        .map(|r| (r.scope.as_str(), r.relative_path.as_str(), r.allow))
+        .collect();
+    keys.sort();
+    keys
 }
 
 #[cfg(test)]

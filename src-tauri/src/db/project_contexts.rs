@@ -108,6 +108,17 @@ pub fn set_digest_policy(
     Ok(())
 }
 
+/// 案件のダイジェストを stale にする（連携の付け替え・解除で許可ルールが消えたとき）。
+/// クラウドで作ったものも、新しいディレクトリでは許可が無いので注入しない。
+pub fn mark_digest_stale(conn: &Connection, project_id: &str) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE project_contexts SET digest_policy = ?2
+         WHERE project_id = ?1 AND digest_policy IS NOT NULL",
+        params![project_id, DIGEST_STALE],
+    )?;
+    Ok(())
+}
+
 /// 許可ルールが変わったディレクトリの案件で、クラウドで作ったダイジェストを stale にする。
 /// 取り消した許可のファイル内容を、作り直すまでクラウドへ注入し続けないため。
 pub fn mark_cloud_digest_stale_for_directory(

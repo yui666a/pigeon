@@ -30,11 +30,14 @@ pub(crate) fn apply_cloud_rule(
     relative_path: &str,
     allow: Option<bool>,
 ) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction()?;
     match allow {
-        Some(allow) => cloud_rules::set_rule(conn, directory_id, scope, relative_path, allow)?,
-        None => cloud_rules::delete_rule(conn, directory_id, scope, relative_path)?,
+        Some(allow) => cloud_rules::set_rule(&tx, directory_id, scope, relative_path, allow)?,
+        None => cloud_rules::delete_rule(&tx, directory_id, scope, relative_path)?,
     }
-    crate::db::project_contexts::mark_cloud_digest_stale_for_directory(conn, directory_id)
+    crate::db::project_contexts::mark_cloud_digest_stale_for_directory(&tx, directory_id)?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -157,6 +160,30 @@ mod tests {
 
         let ctx = get_context(&conn, "p1").unwrap().unwrap();
         assert_eq!(ctx.digest_policy.as_deref(), Some("stale"));
+    }
+
+    #[test]
+    fn test_relinking_or_unlinking_makes_digest_stale() {
+        // 連携の付け替え・解除で許可ルールは消える（CASCADE）。前のダイジェストを
+        // クラウドへ注入し続けない
+        use crate::db::project_contexts::{get_context, set_digest_policy, DIGEST_CLOUD};
+        let mut conn = setup_db();
+        conn.execute(
+            "INSERT INTO projects (id, account_id, name) VALUES ('p1', 'acc1', 'P')",
+            [],
+        )
+        .unwrap();
+        directories::link_directory(&mut conn, "p1", "/tmp/x").unwrap();
+        let policy =
+            |conn: &rusqlite::Connection| get_context(conn, "p1").unwrap().unwrap().digest_policy;
+
+        set_digest_policy(&conn, "p1", Some(DIGEST_CLOUD)).unwrap();
+        directories::link_directory(&mut conn, "p1", "/tmp/y").unwrap();
+        assert_eq!(policy(&conn).as_deref(), Some("stale"));
+
+        set_digest_policy(&conn, "p1", Some(DIGEST_CLOUD)).unwrap();
+        directories::unlink_directory(&conn, "p1").unwrap();
+        assert_eq!(policy(&conn).as_deref(), Some("stale"));
     }
 
     #[test]

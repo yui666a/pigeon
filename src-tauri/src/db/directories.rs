@@ -46,6 +46,7 @@ pub fn link_directory(
         "UPDATE project_contexts SET context_hash = NULL WHERE project_id = ?1",
         params![project_id],
     )?;
+    crate::db::project_contexts::mark_digest_stale(&tx, project_id)?;
     let dir = tx
         .query_row(
             &format!(
@@ -77,10 +78,14 @@ pub fn get_directory_by_project(
 }
 
 pub fn unlink_directory(conn: &Connection, project_id: &str) -> Result<(), AppError> {
-    conn.execute(
+    // 許可ルールは CASCADE で消えるので、ダイジェストもクラウドへ注入しない
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "DELETE FROM project_directories WHERE project_id = ?1",
         params![project_id],
     )?;
+    crate::db::project_contexts::mark_digest_stale(&tx, project_id)?;
+    tx.commit()?;
     Ok(())
 }
 
