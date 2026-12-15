@@ -465,6 +465,23 @@ mod tests {
     }
 
     #[test]
+    fn test_rejected_reauth_keeps_the_existing_token() {
+        let conn = setup_db_with_google_account("a@example.com");
+        let store = SecureStore::in_memory();
+        save_oauth_token(&store, "acc-a", &token_data("at-a", "rt-a")).unwrap();
+        let mut token = token_data("at-b", "rt-b");
+        token.email = "b@example.com".into();
+
+        let result = persist_oauth_account(&conn, &store, "acc-a", "b@example.com", &token);
+
+        assert!(matches!(result, Err(AppError::OAuth(_))));
+        assert_eq!(
+            load_oauth_token(&store, "acc-a").unwrap().refresh_token,
+            "rt-a"
+        );
+    }
+
+    #[test]
     fn test_reauth_with_the_same_account_ignores_email_case() {
         let conn = setup_db_with_google_account("A@Example.com");
         let store = SecureStore::in_memory();

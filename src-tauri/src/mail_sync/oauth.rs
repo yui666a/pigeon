@@ -685,6 +685,14 @@ mod tests {
     }
 
     #[test]
+    fn test_refresh_other_400_errors_do_not_require_reauth() {
+        for body in [r#"{"error":"invalid_request"}"#, "not json", ""] {
+            let err = classify_refresh_failure(400, body);
+            assert!(matches!(err, AppError::OAuth(_)), "body: {body}");
+        }
+    }
+
+    #[test]
     fn test_build_xoauth2_auth_string() {
         let auth = build_xoauth2_auth_string("user@gmail.com", "ya29.access-token");
         let decoded = base64::engine::general_purpose::STANDARD
