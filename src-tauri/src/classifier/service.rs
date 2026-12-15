@@ -242,6 +242,7 @@ pub async fn classify_batch(
 
     let total = queue.len();
     let mut index = start;
+    let mut consecutive_skips = 0;
     while index < queue.len() {
         if batches.is_cancelled(account_id)? {
             batches.finish(account_id)?;
@@ -251,7 +252,14 @@ pub async fn classify_batch(
             Ok(response) => response,
             // 再試行しても通らない一時的な失敗と、壊れた応答は、その 1 通だけ未分類のまま
             // 飛ばす。中断するのはヘルスチェックの失敗など、続けても通らない失敗だけ
+            // 続けて失敗するなら、その 1 通の問題ではなく（クォータ切れ・モデルの設定など）
+            // 全件を黙って飛ばすことになるので止めて知らせる
             Err(e @ (AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_))) => {
+                consecutive_skips += 1;
+                if consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
+                    let _ = batches.finish(account_id);
+                    return Err(e);
+                }
                 eprintln!("[warn] メール {} の分類を飛ばします: {e}", queue[index]);
                 index += 1;
                 on_progress(index, total, None);
@@ -270,6 +278,7 @@ pub async fn classify_batch(
                 return Err(e);
             }
         };
+        consecutive_skips = 0;
         index += 1;
         // 案件へ確定割り当て（Assign）されたメールのみ、未分類一覧から消せるよう
         // ID を渡す。確信度不足で Unclassified に落ちた場合や Create 提案は None
@@ -304,6 +313,10 @@ const RETRY_DELAYS: [std::time::Duration; 2] = [
 ];
 #[cfg(test)]
 const RETRY_DELAYS: [std::time::Duration; 2] = [std::time::Duration::ZERO; 2];
+
+/// 一括分類で、一時的な失敗・壊れた応答の 1 通を飛ばし続けてよい連続数。
+/// これに達したら一括分類を止めてエラーを返す。
+const MAX_CONSECUTIVE_SKIPS: usize = 3;
 
 /// メール1通を分類するユースケース一式。
 ///
@@ -1693,6 +1706,40 @@ mod tests {
         ));
         assert_eq!(llm.remaining(), 0);
         assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m3".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_aborts_when_failures_continue() {
+        // クォータ切れや決定的な途中切れで全件を黙って飛ばさない
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        {
+            let conn = db.lock().unwrap();
+            for i in 0..(MAX_CONSECUTIVE_SKIPS + 2) {
+                let mail = crate::test_helpers::make_mail(
+                    &format!("m{i}"),
+                    &format!("<m{i}@ex.com>"),
+                    "Subject",
+                    &format!("2026-07-13T{:02}:00:00", 10 + i),
+                );
+                crate::db::mails::insert_mail(&conn, &mail).unwrap();
+            }
+        }
+        let llm = FlakyLlm::new(
+            (0..MAX_CONSECUTIVE_SKIPS + 2)
+                .map(|_| Err(AppError::InvalidLlmResponse("途中切れ".into())))
+                .collect(),
+        );
+
+        let res = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}).await;
+
+        assert!(matches!(res, Err(AppError::InvalidLlmResponse(_))));
+        assert_eq!(
+            llm.remaining(),
+            2,
+            "続けて {MAX_CONSECUTIVE_SKIPS} 通失敗したら止める"
+        );
     }
 
     #[tokio::test]

@@ -103,10 +103,8 @@ impl OllamaClassifier {
             })?;
 
         if !response.status().is_success() {
-            return Err(AppError::OllamaConnection(format!(
-                "Ollama returned status {}",
-                response.status()
-            )));
+            // 5xx（モデルの読み込み中・混雑）は一時的な失敗として再試行する
+            return Err(crate::classifier::status_error("Ollama", response.status()));
         }
 
         let chat_response: OllamaChatResponse = response
