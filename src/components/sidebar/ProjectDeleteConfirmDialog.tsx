@@ -36,6 +36,9 @@ export function ProjectDeleteConfirmDialog({
       <p className="mt-2 text-xs text-gray-500">
         配下のメールは未分類に戻ります。同じスレッドに他案件のメールがある場合、AIが再分類することがあります。
       </p>
+      <p className="mt-2 text-xs text-red-600">
+        案件ノート（手書き・AI要約とその履歴）と、紐付けたフォルダの設定も削除され、元に戻せません。
+      </p>
 
       <div className="mt-3 flex justify-end gap-2">
         <button
