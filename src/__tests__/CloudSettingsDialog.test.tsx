@@ -42,6 +42,13 @@ function setupInvoke(
 describe("CloudSettingsDialog", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it("ツリーのチェックボックスはパスを aria-label に持つ", async () => {
+    setupInvoke();
+    render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
+    expect(await screen.findByRole("checkbox", { name: "香盤表.md" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "図面" })).toBeInTheDocument();
+  });
+
   it("renders file tree with all checkboxes off by default (deny by default)", async () => {
     setupInvoke();
     render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);

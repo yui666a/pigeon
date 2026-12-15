@@ -6,6 +6,10 @@ use crate::models::mail::Mail;
 pub const MAX_MAILS: usize = 50;
 /// 1通あたりの本文送信上限（ADR-0002 のクラウド送信境界と同一）。
 pub const BODY_HEAD_CHARS: usize = 1000;
+/// 入力全体の文字数の上限。日本語 1 字 ≒ 1 トークンの見積もりで、ローカル LLM の
+/// 文脈長（`ollama::DEFAULT_NUM_CTX`）にシステムプロンプトと出力の余地を残す。
+/// 超えるメールは件数上限と同じく切り捨てる。
+pub const MAX_INPUT_CHARS: usize = 20_000;
 
 pub const MAIL_DIGEST_SYSTEM_PROMPT: &str = "\
 あなたは舞台制作の案件アシスタントです。案件に属するメールのやり取りから、
@@ -32,15 +36,22 @@ pub fn build_mail_digest_input(project_name: &str, mails: &[Mail]) -> (String, u
     };
 
     let mut input = format!("## 案件名\n{}\n\n", project_name);
+    let mut input_chars = input.chars().count();
     for (i, m) in used.iter().enumerate() {
-        input.push_str(&format!("### メール{}\n", i + 1));
-        input.push_str(&format!("- 件名: {}\n", m.subject));
-        input.push_str(&format!("- 送信者: {}\n", m.from_addr));
+        let mut section = format!("### メール{}\n", i + 1);
+        section.push_str(&format!("- 件名: {}\n", m.subject));
+        section.push_str(&format!("- 送信者: {}\n", m.from_addr));
         if let Some(body) = &m.body_text {
             let head: String = body.chars().take(BODY_HEAD_CHARS).collect();
-            input.push_str(&format!("- 本文冒頭:\n{}\n", head));
+            section.push_str(&format!("- 本文冒頭:\n{}\n", head));
         }
-        input.push('\n');
+        section.push('\n');
+        let section_chars = section.chars().count();
+        if input_chars + section_chars > MAX_INPUT_CHARS {
+            return (input, dropped + used.len() - i);
+        }
+        input_chars += section_chars;
+        input.push_str(&section);
     }
     (input, dropped)
 }
@@ -114,6 +125,26 @@ mod tests {
         let (input, dropped) = build_mail_digest_input("P", &mails);
         assert_eq!(dropped, 7, "超過分の件数を返す（サイレント切り捨て禁止）");
         assert_eq!(input.matches("### メール").count(), MAX_MAILS);
+    }
+
+    #[test]
+    fn test_build_input_caps_total_chars_and_reports_dropped() {
+        // ローカル LLM の文脈長に収まるよう、合計の文字数でも打ち切る
+        let mails: Vec<Mail> = (0..MAX_MAILS)
+            .map(|i| {
+                mail_with_body(
+                    &format!("m{i}"),
+                    "件名",
+                    "a@example.com",
+                    &"あ".repeat(BODY_HEAD_CHARS),
+                )
+            })
+            .collect();
+        let (input, dropped) = build_mail_digest_input("P", &mails);
+        assert!(input.chars().count() <= MAX_INPUT_CHARS);
+        let used = input.matches("### メール").count();
+        assert!(used > 0);
+        assert_eq!(used + dropped, MAX_MAILS, "打ち切った件数も返す");
     }
 
     #[test]

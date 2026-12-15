@@ -177,6 +177,7 @@ const MIGRATIONS: &[Migration] = &[
     (21, migrate_v21),
     (22, migrate_v22),
     (23, migrate_v23),
+    (24, migrate_v24),
     (25, migrate_v25),
 ];
 
@@ -715,11 +716,26 @@ fn migrate_v23(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// mails.date を UTC の固定書式（models::mail::MAIL_DATE_FORMAT）へ書き換える。
+/// 受信メールは元のオフセットのまま、送信メールは UTC で保存していたため、
+/// 文字列順と時系列順がずれていた。SQLite の strftime はオフセット付きの値を
+/// UTC に換算する。読めない値（NULL が返る）は書き換えない。
+fn migrate_v24(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        UPDATE mails
+           SET date = strftime('%Y-%m-%dT%H:%M:%SZ', date)
+         WHERE strftime('%Y-%m-%dT%H:%M:%SZ', date) IS NOT NULL
+           AND date <> strftime('%Y-%m-%dT%H:%M:%SZ', date);
+        ",
+    )?;
+    Ok(())
+}
+
 /// ダイジェスト（cached_context の auto 部）をどの送信ポリシーで生成したかを記録する
 /// （ADR 0002）。値は `db::project_contexts::DIGEST_*`。NULL はディレクトリ由来の
 /// ダイジェストを含まない。既存のダイジェストは生成時のポリシーが分からないので、
 /// クラウドへ注入せず次のクラウドでの再スキャンで作り直すよう stale にする。
-/// v24 は別の変更に割り当て済み。
 fn migrate_v25(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch(
         "
@@ -734,9 +750,10 @@ fn migrate_v25(conn: &Connection) -> Result<(), AppError> {
 mod tests {
     use super::*;
 
-    /// 最新のスキーマバージョン。番号を足すたびにテストの期待値を書き換えないために使う。
+    /// MIGRATIONS の最新バージョン。マイグレーションを足すたびに直書きの数値を
+    /// 書き換えずに済むよう、適用後のバージョンの検証はこれを基準にする。
     fn latest() -> i32 {
-        MIGRATIONS.last().map_or(0, |m| m.0)
+        MIGRATIONS.last().map(|(v, _)| *v).unwrap_or(0)
     }
 
     /// v17 相当の失敗するマイグレーション: 一部のスキーマ変更
@@ -999,7 +1016,7 @@ mod tests {
 
         assert!(apply_migrations(&conn, &with_broken).is_err());
 
-        // 成功済みバージョン（最新まで）はコミット済みのまま
+        // 成功済みバージョン（MIGRATIONS の全件）はコミット済みのまま
         assert_eq!(
             schema_version(&conn),
             latest(),
@@ -2380,6 +2397,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1, "既存の未読行は索引追加後も引ける");
+    }
+
+    #[test]
+    fn test_migration_v24_normalizes_mail_dates_to_utc() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let upto_v23: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v <= 23)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &upto_v23).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('a1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        let cases = [
+            // 受信メール（元のオフセットのまま）
+            ("m1", "2026-04-13T10:00:00+09:00", "2026-04-13T01:00:00Z"),
+            ("m2", "2026-04-12T20:00:00-05:00", "2026-04-13T01:00:00Z"),
+            // 送信メール（chrono の to_rfc3339。ナノ秒付き）
+            (
+                "m3",
+                "2026-04-13T01:30:00.123456789+00:00",
+                "2026-04-13T01:30:00Z",
+            ),
+            ("m4", "2026-04-13T01:00:00Z", "2026-04-13T01:00:00Z"),
+            // 読めない値は書き換えない（並びが変わるだけで情報は失わない）
+            ("m5", "not a date", "not a date"),
+        ];
+        for (i, (id, date, _)) in cases.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr,
+                                    subject, date, uid, fetched_at, is_read)
+                 VALUES (?1, 'a1', 'INBOX', ?2, 'a@e.com', 'b@e.com', 'S', ?3, ?4, 'x', 0)",
+                rusqlite::params![id, format!("<{id}@e.com>"), date, i as i64 + 1],
+            )
+            .unwrap();
+        }
+
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+
+        for (id, _, expected) in cases {
+            let date: String = conn
+                .query_row("SELECT date FROM mails WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(date, expected, "{id}");
+        }
     }
 
     /// AI の全判断を記録するログ。破棄された低確信 assign も残すため、

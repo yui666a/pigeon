@@ -173,6 +173,8 @@ pub async fn test_llm_connection(
             provider: &provider,
             ollama_endpoint: &ollama_endpoint,
             ollama_model: &ollama_model,
+            // 接続テストは /api/tags だけを呼び、文脈長は使わない
+            ollama_num_ctx: None,
             claude_model: &claude_model,
             claude_api_key: claude_api_key.as_deref(),
             vertex_project_id: &vertex_project_id,
