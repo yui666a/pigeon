@@ -42,13 +42,22 @@ interface ClassifyState {
 }
 
 export const useClassifyStore = create<ClassifyState>((set, get) => {
+  // キャンセルのたびに進める世代。応答待ちの間にキャンセルされた invoke の
+  // paused を捨てるために使う
+  let generation = 0;
+
   // classify_batch を1回 invoke し、戻り値（次の停止点 or 完了）を状態に反映する
   const runBatch = async (accountId: string): Promise<void> => {
+    const gen = generation;
     set({ classifying: true, pendingProposal: null, _accountId: accountId });
     try {
       const outcome = await classifyApi.classifyBatch(accountId);
       switch (outcome.status) {
         case "paused":
+          // 古い世代の completed / cancelled / エラーは捨てない。キャンセル直後の
+          // 再実行が already_running で待っている場合、古いバッチの終了を
+          // 知らせるのはこの応答だけなので、捨てると表示が実行中のまま残る
+          if (gen !== generation) return;
           // create 提案で停止。承認/却下を待つ（approve/reject が再開する）
           set({
             pendingProposal: outcome.proposal,
@@ -97,6 +106,7 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
     },
 
     cancelClassification: async () => {
+      generation++;
       const accountId = get()._accountId;
       if (accountId) {
         try {

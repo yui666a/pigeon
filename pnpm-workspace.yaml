@@ -5,3 +5,8 @@ allowBuilds:
 # 公開直後マルウェアバージョン取り込みへの時限防御)。
 # 緊急で新しいバージョンが必要な場合は minimumReleaseAgeExclude に追加する
 minimumReleaseAge: 4320
+
+# 推移的依存の脆弱性修正版を下限に固定する(tiptap-markdown 経由の markdown-it、@tiptap/pm 経由の prosemirror-view)
+overrides:
+  markdown-it: ">=14.3.3"
+  prosemirror-view: ">=1.42.3"

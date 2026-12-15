@@ -1,3 +1,4 @@
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { Mail } from "../../types/mail";
 import { useComposeStore } from "../../stores/composeStore";
 import { useMailStore } from "../../stores/mailStore";
@@ -24,15 +25,14 @@ export function MailActions({ mail }: MailActionsProps) {
   const starButtonClass =
     "rounded border px-3 py-1 text-sm text-amber-500 hover:bg-amber-50";
 
-  const handleDelete = () => {
-    // 削除はサーバーからも消える破壊的操作のため必ず確認する
-    if (
-      window.confirm(
-        "このメールを削除しますか？サーバーにゴミ箱があればゴミ箱へ移動し、無い場合は完全に削除されます。",
-      )
-    ) {
-      void deleteMail(mail);
-    }
+  // Tauri は window.confirm を非同期関数に差し替えるため、同期の真偽値として使うと
+  // 常に truthy になる。確認は ask() を await する
+  const handleDelete = async () => {
+    const ok = await ask(
+      "このメールを削除しますか？サーバーにゴミ箱があればゴミ箱へ移動し、無い場合は完全に削除されます。",
+      { kind: "warning" },
+    );
+    if (ok) void deleteMail(mail);
   };
 
   return (

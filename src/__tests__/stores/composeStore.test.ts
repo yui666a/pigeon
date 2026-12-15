@@ -70,6 +70,7 @@ describe("composeStore", () => {
       sending: false,
       replyToMailId: null,
       draftId: null,
+      accountId: null,
     });
     useAccountStore.setState({
       accounts: [makeAccount()],
@@ -113,6 +114,59 @@ describe("composeStore", () => {
       const s = useComposeStore.getState();
       expect(s.subject).toBe("Fwd: 打ち合わせの件");
       expect(s.replyToMailId).toBeNull();
+    });
+  });
+
+  describe("返信元メールのアカウントが選択中と異なる場合", () => {
+    const other = { ...makeAccount(), id: "acc2", email: "other@example.com" };
+    beforeEach(() => {
+      useAccountStore.setState({ accounts: [makeAccount(), other], selectedAccountId: "acc1" });
+    });
+
+    it("送信元は選択中ではなく返信元メールのアカウントになる", async () => {
+      mockInvoke.mockResolvedValue(undefined);
+      useComposeStore.getState().openCompose("reply", makeMail({ account_id: "acc2" }));
+      await useComposeStore.getState().send();
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "send_mail",
+        expect.objectContaining({ req: expect.objectContaining({ account_id: "acc2" }) }),
+      );
+    });
+
+    it("replyAll の自分除外は返信元メールのアカウントのアドレスで行う", () => {
+      const mail = makeMail({ account_id: "acc2", to_addr: "other@example.com, sato@example.com" });
+      useComposeStore.getState().openCompose("replyAll", mail);
+      expect(useComposeStore.getState().to).toBe("tanaka@example.com, sato@example.com");
+    });
+
+    it("元メールのアカウントが見つからないときは選択中へ落とさず送信元なしで開く", () => {
+      useComposeStore.getState().openCompose("reply", makeMail({ account_id: "gone" }));
+      expect(useComposeStore.getState().accountId).toBeNull();
+    });
+
+    it("新規作成は選択中のアカウントから送る", () => {
+      useComposeStore.getState().openCompose("new");
+      expect(useComposeStore.getState().accountId).toBe("acc1");
+    });
+
+    it("下書きから開いたときは下書きのアカウントから送る", () => {
+      useComposeStore.getState().openComposeFromDraft({
+        id: "d1", account_id: "acc2", to_addr: "", cc_addr: "", bcc_addr: "",
+        subject: "", body_text: "", in_reply_to: null,
+        created_at: "", updated_at: "",
+      } as Draft);
+      expect(useComposeStore.getState().accountId).toBe("acc2");
+    });
+
+    it("選択アカウントを切り替えても作成中の送信元は変わらない", async () => {
+      mockInvoke.mockResolvedValue(undefined);
+      useComposeStore.getState().openCompose("new");
+      useAccountStore.setState({ selectedAccountId: "acc2" });
+      await useComposeStore.getState().send();
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "send_mail",
+        expect.objectContaining({ req: expect.objectContaining({ account_id: "acc1" }) }),
+      );
     });
   });
 
