@@ -182,8 +182,15 @@ pub fn generate_state() -> String {
     URL_SAFE_NO_PAD.encode(&bytes)
 }
 
-pub fn build_auth_url(config: &OAuthConfig, state: &str, code_challenge: &str) -> String {
-    let params = [
+/// `login_hint` は再認証のとき既存アカウントの email を渡し、Google の
+/// アカウント選択でその人を選ばせる（別アカウントの取り違えは callback 側で拒否する）。
+pub fn build_auth_url(
+    config: &OAuthConfig,
+    state: &str,
+    code_challenge: &str,
+    login_hint: Option<&str>,
+) -> String {
+    let mut params = vec![
         ("client_id", config.client_id.as_str()),
         ("redirect_uri", config.redirect_uri.as_str()),
         ("response_type", "code"),
@@ -194,6 +201,9 @@ pub fn build_auth_url(config: &OAuthConfig, state: &str, code_challenge: &str) -
         ("access_type", "offline"),
         ("prompt", "consent"),
     ];
+    if let Some(hint) = login_hint {
+        params.push(("login_hint", hint));
+    }
 
     let query = params
         .iter()
@@ -314,18 +324,32 @@ pub async fn refresh_token(
         .map_err(|e| AppError::HttpRequest(format!("Token refresh request failed: {}", e)))?;
 
     if !response.status().is_success() {
-        let status = response.status();
+        let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        return Err(AppError::TokenRefreshFailed(format!(
-            "Token refresh failed ({}): {}",
-            status, body
-        )));
+        return Err(classify_refresh_failure(status, &body));
     }
 
     response
         .json::<TokenResponse>()
         .await
         .map_err(|e| AppError::OAuth(format!("Failed to parse refresh response: {}", e)))
+}
+
+/// トークン更新の失敗を分類する。`TokenRefreshFailed` はリフレッシュトークンが
+/// 拒否された（invalid_grant: 失効・取り消し）ときだけで、再認証が必要な合図になる。
+/// 5xx・429 は再試行で直る一時エラー、ほかの 4xx は再認証でも直らない設定の誤り。
+pub(crate) fn classify_refresh_failure(status: u16, body: &str) -> AppError {
+    let detail = format!("Token refresh failed ({}): {}", status, body);
+    let error_code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(str::to_owned));
+    if status == 400 && error_code.as_deref() == Some("invalid_grant") {
+        AppError::TokenRefreshFailed(detail)
+    } else if status >= 500 || status == 429 {
+        AppError::HttpRequest(detail)
+    } else {
+        AppError::OAuth(detail)
+    }
 }
 
 /// id_token を検証して email クレームを返す。
@@ -599,7 +623,7 @@ mod tests {
         let config = test_config();
         let state = "test-state-123";
         let challenge = "test-challenge-456";
-        let url = build_auth_url(&config, state, challenge);
+        let url = build_auth_url(&config, state, challenge, None);
 
         assert!(url.starts_with(GOOGLE_AUTH_URL));
         assert!(url.contains("client_id=test-client-id.apps.googleusercontent.com"));
@@ -615,10 +639,49 @@ mod tests {
     #[test]
     fn test_build_auth_url_contains_scopes() {
         let config = test_config();
-        let url = build_auth_url(&config, "state", "challenge");
+        let url = build_auth_url(&config, "state", "challenge", None);
         assert!(url.contains("scope=https%3A%2F%2Fmail.google.com%2F"));
         assert!(url.contains("openid"));
         assert!(url.contains("email"));
+    }
+
+    #[test]
+    fn test_build_auth_url_reauth_hints_the_existing_account() {
+        let config = test_config();
+        let url = build_auth_url(&config, "s", "c", Some("a.b+x@example.com"));
+        assert!(url.contains("login_hint=a.b%2Bx%40example.com"));
+    }
+
+    #[test]
+    fn test_build_auth_url_new_account_has_no_login_hint() {
+        let config = test_config();
+        let url = build_auth_url(&config, "s", "c", None);
+        assert!(!url.contains("login_hint"));
+    }
+
+    #[test]
+    fn test_refresh_rejected_by_invalid_grant_requires_reauth() {
+        // 失効・取り消し済みのリフレッシュトークン。再認証でしか直らない
+        let err = classify_refresh_failure(400, r#"{"error":"invalid_grant"}"#);
+        assert!(matches!(err, AppError::TokenRefreshFailed(_)));
+    }
+
+    #[test]
+    fn test_refresh_server_errors_are_transient() {
+        for status in [500, 503, 429] {
+            let err = classify_refresh_failure(status, "oops");
+            assert!(
+                matches!(err, AppError::HttpRequest(_)),
+                "status {status} は再試行で直る一時エラー"
+            );
+        }
+    }
+
+    #[test]
+    fn test_refresh_other_client_errors_do_not_require_reauth() {
+        // クライアント設定の誤り等。再認証しても直らないので再認証案内は出さない
+        let err = classify_refresh_failure(401, r#"{"error":"invalid_client"}"#);
+        assert!(matches!(err, AppError::OAuth(_)));
     }
 
     #[test]

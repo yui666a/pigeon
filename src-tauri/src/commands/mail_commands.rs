@@ -182,13 +182,16 @@ pub(crate) async fn resolve_imap_credentials(
                             &token_data,
                         )?;
                     }
-                    Err(e) => {
+                    Err(AppError::TokenRefreshFailed(detail)) => {
                         eprintln!(
-                            "[warn] Token refresh failed for account {}: {}",
-                            account.id, e
+                            "[warn] Refresh token rejected for account {}: {}",
+                            account.id, detail
                         );
                         return Err(AppError::ReauthRequired(account.id.clone()));
                     }
+                    // オフライン・タイムアウト・5xx は再認証では直らない。呼び出し側
+                    // （同期・IDLE の backoff）に一時エラーとして返す
+                    Err(e) => return Err(e),
                 }
             }
 

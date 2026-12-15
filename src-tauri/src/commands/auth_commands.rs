@@ -16,11 +16,26 @@ const OAUTH_CALLBACK_PATH: &str = "/oauth/callback";
 #[tauri::command]
 pub async fn start_oauth(
     app_handle: AppHandle,
+    state: State<'_, DbState>,
     oauth_store: State<'_, OAuthStateStore>,
     provider: String,
     account_id: Option<String>,
 ) -> Result<String, AppError> {
-    start_oauth_inner(&app_handle, &oauth_store, &provider, account_id)
+    let login_hint = match &account_id {
+        Some(id) => Some(
+            state
+                .with_conn(|conn| accounts::get_account(conn, id))?
+                .email,
+        ),
+        None => None,
+    };
+    start_oauth_inner(
+        &app_handle,
+        &oauth_store,
+        &provider,
+        account_id,
+        login_hint.as_deref(),
+    )
 }
 
 fn start_oauth_inner(
@@ -28,6 +43,7 @@ fn start_oauth_inner(
     oauth_store: &OAuthStateStore,
     provider: &str,
     existing_account_id: Option<String>,
+    login_hint: Option<&str>,
 ) -> Result<String, AppError> {
     match provider {
         "google" => {
@@ -52,7 +68,7 @@ fn start_oauth_inner(
 
             oauth_store.cleanup_expired()?;
 
-            let auth_url = oauth::build_auth_url(&config, &state, &code_challenge);
+            let auth_url = oauth::build_auth_url(&config, &state, &code_challenge, login_hint);
             Ok(auth_url)
         }
         _ => Err(AppError::OAuth(format!(
@@ -214,47 +230,65 @@ async fn handle_oauth_callback_inner(
     // 再認証判定 → 重複メール判定 → アカウント挿入は、間に別コマンドの書き込みが
     // 割り込むと判定が古くなる（TOCTOU）ため、単一のロックスコープで行う
     db_state.with_conn(|conn| {
-        // Check if this is a reauth (account already exists in DB)
-        if accounts::get_account(conn, &pending.account_id).is_ok() {
-            // Reauth: only save token, skip DB insert
-            save_oauth_token(secure_store, &pending.account_id, &token_data)?;
-            return Ok(pending.account_id.clone());
-        }
+        persist_oauth_account(conn, secure_store, &pending.account_id, &email, &token_data)
+    })
+}
 
-        // Check for duplicate email
-        if let Some(existing) = accounts::account_exists_by_email(conn, &email)? {
-            return Err(AppError::DuplicateAccount(format!(
-                "Account with email {} already exists (id: {})",
-                email, existing.id
+/// OAuth 完了時の保存。既存アカウントなら再認証としてトークンだけを差し替え、
+/// 無ければアカウントを作る。
+fn persist_oauth_account(
+    conn: &rusqlite::Connection,
+    secure_store: &SecureStore,
+    account_id: &str,
+    email: &str,
+    token_data: &OAuthTokenData,
+) -> Result<String, AppError> {
+    if let Ok(existing) = accounts::get_account(conn, account_id) {
+        // 別の Google アカウントを選ばれたまま保存すると、このアカウントの行に
+        // 他人の受信箱が同期され、この行の uid で他人のメールを操作してしまう
+        if !existing.email.eq_ignore_ascii_case(email) {
+            return Err(AppError::OAuth(format!(
+                "再認証で選ばれた Google アカウント ({}) が、このアカウント ({}) と一致しません",
+                email, existing.email
             )));
         }
+        save_oauth_token(secure_store, account_id, token_data)?;
+        return Ok(account_id.to_string());
+    }
 
-        // Save tokens to SecureStore
-        save_oauth_token(secure_store, &pending.account_id, &token_data)?;
+    // Check for duplicate email
+    if let Some(existing) = accounts::account_exists_by_email(conn, email)? {
+        return Err(AppError::DuplicateAccount(format!(
+            "Account with email {} already exists (id: {})",
+            email, existing.id
+        )));
+    }
 
-        // Save account to DB
-        let req = CreateAccountRequest {
-            name: email.clone(),
-            email: email.clone(),
-            imap_host: oauth::GOOGLE_IMAP_HOST.into(),
-            imap_port: oauth::GOOGLE_IMAP_PORT,
-            smtp_host: oauth::GOOGLE_SMTP_HOST.into(),
-            smtp_port: oauth::GOOGLE_SMTP_PORT,
-            auth_type: AuthType::Oauth2,
-            provider: AccountProvider::Google,
-            password: None,
-        };
-        match accounts::insert_account_with_id(conn, &pending.account_id, &req) {
-            Ok(account) => Ok(account.id),
-            Err(e) => {
-                // Compensating action: remove token from SecureStore if DB insert fails.
-                // 分割保管しているため両方のキーを消す（孤立した秘密を残さない）
-                let _ = secure_store.delete(&format!("oauth_{}", pending.account_id));
-                let _ = secure_store.delete(&access_token_cache_key(&pending.account_id));
-                Err(e)
-            }
+    // Save tokens to SecureStore
+    save_oauth_token(secure_store, account_id, token_data)?;
+
+    // Save account to DB
+    let req = CreateAccountRequest {
+        name: email.to_string(),
+        email: email.to_string(),
+        imap_host: oauth::GOOGLE_IMAP_HOST.into(),
+        imap_port: oauth::GOOGLE_IMAP_PORT,
+        smtp_host: oauth::GOOGLE_SMTP_HOST.into(),
+        smtp_port: oauth::GOOGLE_SMTP_PORT,
+        auth_type: AuthType::Oauth2,
+        provider: AccountProvider::Google,
+        password: None,
+    };
+    match accounts::insert_account_with_id(conn, account_id, &req) {
+        Ok(account) => Ok(account.id),
+        Err(e) => {
+            // Compensating action: remove token from SecureStore if DB insert fails.
+            // 分割保管しているため両方のキーを消す（孤立した秘密を残さない）
+            let _ = secure_store.delete(&format!("oauth_{}", account_id));
+            let _ = secure_store.delete(&access_token_cache_key(account_id));
+            Err(e)
         }
-    })
+    }
 }
 
 /// 再取得不能な部分（リフレッシュトークン・メールアドレス）。
@@ -392,6 +426,57 @@ mod tests {
             expires_at: 1_000,
             email: "user@example.com".into(),
         }
+    }
+
+    fn setup_db_with_google_account(email: &str) -> rusqlite::Connection {
+        crate::db::vec_ext::register();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrations::run_migrations(&conn).unwrap();
+        let req = CreateAccountRequest {
+            name: email.into(),
+            email: email.into(),
+            imap_host: oauth::GOOGLE_IMAP_HOST.into(),
+            imap_port: oauth::GOOGLE_IMAP_PORT,
+            smtp_host: oauth::GOOGLE_SMTP_HOST.into(),
+            smtp_port: oauth::GOOGLE_SMTP_PORT,
+            auth_type: AuthType::Oauth2,
+            provider: AccountProvider::Google,
+            password: None,
+        };
+        accounts::insert_account_with_id(&conn, "acc-a", &req).unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_reauth_with_a_different_google_account_is_rejected() {
+        // A の再認証で B を選んだら、B のトークンを A の行に入れてはならない
+        let conn = setup_db_with_google_account("a@example.com");
+        let store = SecureStore::in_memory();
+        let mut token = token_data("at-b", "rt-b");
+        token.email = "b@example.com".into();
+
+        let result = persist_oauth_account(&conn, &store, "acc-a", "b@example.com", &token);
+
+        assert!(result.is_err());
+        assert!(
+            load_oauth_token(&store, "acc-a").is_err(),
+            "トークンは保存されない"
+        );
+    }
+
+    #[test]
+    fn test_reauth_with_the_same_account_ignores_email_case() {
+        let conn = setup_db_with_google_account("A@Example.com");
+        let store = SecureStore::in_memory();
+        let token = token_data("at-a", "rt-a");
+
+        let id = persist_oauth_account(&conn, &store, "acc-a", "a@example.com", &token).unwrap();
+
+        assert_eq!(id, "acc-a");
+        assert_eq!(
+            load_oauth_token(&store, "acc-a").unwrap().refresh_token,
+            "rt-a"
+        );
     }
 
     #[test]
