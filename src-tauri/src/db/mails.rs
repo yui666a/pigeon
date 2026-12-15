@@ -48,6 +48,7 @@ pub const MAIL_COLUMN_NAMES: &[&str] = &[
     "is_flagged",
     "fetched_at",
     "uid_confirmed",
+    "body_omitted",
 ];
 
 /// Number of columns in MAIL_COLUMNS / MAIL_COLUMNS_PREFIXED.
@@ -91,6 +92,7 @@ pub fn row_to_mail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
         is_flagged: row.get(18)?,
         fetched_at: row.get(19)?,
         uid_confirmed: row.get(20)?,
+        body_omitted: row.get(21)?,
         // 割り当て注釈は mails テーブルに無い。JOIN するクエリだけが
         // `row_to_mail_with_assignment` で埋める
         assigned_by: None,
@@ -134,7 +136,7 @@ fn insert_mail_inner(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
     let affected = conn.execute(
         &format!(
             "INSERT OR IGNORE INTO mails ({})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             *MAIL_COLUMNS
         ),
         params![
@@ -159,6 +161,7 @@ fn insert_mail_inner(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
             mail.is_flagged,
             mail.fetched_at,
             mail.uid_confirmed,
+            mail.body_omitted,
         ],
     )?;
     let inserted = affected > 0;
@@ -765,6 +768,22 @@ mod tests {
         let unread = mails.iter().find(|m| m.id == "m2").unwrap();
         assert!(read.is_read);
         assert!(!unread.is_read);
+    }
+
+    #[test]
+    fn test_insert_mail_persists_body_omitted() {
+        let conn = setup_db();
+        let mut header_only = make_mail("m1", "<msg1@example.com>", "Big", "2026-07-12T10:00:00");
+        header_only.body_omitted = true;
+        insert_mail(&conn, &header_only).unwrap();
+        insert_mail(
+            &conn,
+            &make_mail("m2", "<m2@example.com>", "S", "2026-07-12T11:00:00"),
+        )
+        .unwrap();
+
+        assert!(get_mail_by_id(&conn, "m1").unwrap().body_omitted);
+        assert!(!get_mail_by_id(&conn, "m2").unwrap().body_omitted);
     }
 
     #[test]

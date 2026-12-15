@@ -37,7 +37,7 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
             "INSERT INTO mails ({})
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                     (SELECT COALESCE(MAX(uid), 0) + 1 FROM mails WHERE account_id = ?2 AND folder = ?3),
-                    ?16, ?17, ?18, ?19, 0",
+                    ?16, ?17, ?18, ?19, 0, 0",
             *MAIL_COLUMNS
         ),
         params![
