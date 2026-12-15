@@ -34,6 +34,7 @@ export function ComposeModal() {
   const format = useComposeStore((s) => s.format);
   const attachments = useComposeStore((s) => s.attachments);
   const sending = useComposeStore((s) => s.sending);
+  const closing = useComposeStore((s) => s.closing);
   const accountId = useComposeStore((s) => s.accountId);
   const fromEmail = useAccountStore(
     (s) => s.accounts.find((a) => a.id === accountId)?.email,
@@ -84,7 +85,7 @@ export function ComposeModal() {
           <h2 className="text-sm font-semibold">{MODE_TITLES[mode]}</h2>
           <button
             onClick={() => void closeCompose()}
-            disabled={sending}
+            disabled={sending || closing}
             className="text-gray-400 hover:text-gray-600 disabled:opacity-40"
             aria-label="閉じる"
             title="閉じる（下書きとして保存）"
@@ -234,14 +235,14 @@ export function ComposeModal() {
         <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
           <button
             onClick={() => void discardCompose()}
-            disabled={sending}
+            disabled={sending || closing}
             className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100 disabled:opacity-40"
           >
             破棄
           </button>
           <button
             onClick={() => void send()}
-            disabled={sending || !hasAccount || overLimit}
+            disabled={sending || closing || !hasAccount || overLimit}
             className="flex items-center gap-2 rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-40"
           >
             {sending && (

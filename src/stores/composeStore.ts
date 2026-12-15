@@ -24,6 +24,8 @@ interface ComposeState {
   subject: string;
   body: string;
   sending: boolean;
+  /** 閉じる処理（確認・下書き保存）の実行中。送信・破棄・再度の閉じるを受け付けない */
+  closing: boolean;
   /** 本文形式。rich のとき body は HTML、plain のときプレーンテキスト */
   format: ComposeFormat;
   /** 添付ファイル（送信時にパスを Rust へ渡す） */
@@ -69,15 +71,13 @@ function selectedAccount() {
   return findAccount(useAccountStore.getState().selectedAccountId);
 }
 
-/** closeCompose の再入ガード */
-let closing = false;
-
 export const useComposeStore = create<ComposeState>((set, get) => ({
   isOpen: false,
   mode: "new",
   ...EMPTY_FIELDS,
   format: getDefaultComposeFormat(),
   sending: false,
+  closing: false,
 
   openCompose: (mode, sourceMail = null) => {
     // 返信・転送は元メールのアカウントから送る。見つからないときに選択中へ
@@ -121,8 +121,8 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
 
   closeCompose: async () => {
     // Esc 連打などで下書き保存が並走すると、draftId 確定前に二重保存されて下書きが重複する
-    if (closing) return;
-    closing = true;
+    if (get().closing || get().sending) return;
+    set({ closing: true });
     try {
       const account = findAccount(get().accountId);
       const { to, cc, bcc, subject, body, format, replyToMailId, draftId, attachments } = get();
@@ -157,20 +157,26 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
 
       set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
     } finally {
-      closing = false;
+      set({ closing: false });
     }
   },
 
   discardCompose: async () => {
-    const { to, cc, bcc, subject, body, attachments } = get();
-    const hasInput =
-      attachments.length > 0 ||
-      [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
-    if (hasInput) {
-      const ok = await ask("入力内容を破棄しますか？", { kind: "warning" });
-      if (!ok) return;
+    if (get().closing || get().sending) return;
+    set({ closing: true });
+    try {
+      const { to, cc, bcc, subject, body, attachments } = get();
+      const hasInput =
+        attachments.length > 0 ||
+        [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
+      if (hasInput) {
+        const ok = await ask("入力内容を破棄しますか？", { kind: "warning" });
+        if (!ok) return;
+      }
+      set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
+    } finally {
+      set({ closing: false });
     }
-    set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
   },
 
   setField: (field, value) => set({ [field]: value }),
@@ -198,7 +204,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
 
   send: async () => {
     const account = findAccount(get().accountId);
-    if (!account || get().sending) return;
+    if (!account || get().sending || get().closing) return;
 
     const { to, cc, bcc, subject, body, format, attachments, replyToMailId, draftId } =
       get();

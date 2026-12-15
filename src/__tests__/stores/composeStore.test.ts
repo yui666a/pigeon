@@ -70,6 +70,7 @@ describe("composeStore", () => {
       format: "plain",
       attachments: [],
       sending: false,
+      closing: false,
       replyToMailId: null,
       draftId: null,
       accountId: null,
@@ -452,6 +453,23 @@ describe("composeStore", () => {
       await Promise.all([first, second]);
 
       expect(mockInvoke.mock.calls.filter((c) => c[0] === "save_draft")).toHaveLength(1);
+    });
+
+    it("閉じる処理中は送信と破棄を受け付けない", async () => {
+      let resolve: (v: Draft) => void = () => {};
+      mockInvoke.mockReturnValue(new Promise<Draft>((r) => (resolve = r)));
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com" });
+
+      const closing = useComposeStore.getState().closeCompose();
+      await useComposeStore.getState().send();
+      await useComposeStore.getState().discardCompose();
+      resolve(saved);
+      await closing;
+
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "send_mail")).toHaveLength(0);
+      expect(mockAsk).not.toHaveBeenCalled();
+      expect(useComposeStore.getState().isOpen).toBe(false);
     });
 
     it("添付があるときは確認し、キャンセルされたら閉じない", async () => {
