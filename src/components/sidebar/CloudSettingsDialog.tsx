@@ -8,6 +8,8 @@ import type {
 } from "../../types/directory";
 import { directoryApi } from "../../api/directoryApi";
 import { projectApi } from "../../api/projectApi";
+import { settingsApi } from "../../api/settingsApi";
+import type { LlmProvider } from "../../types/settings";
 import { errorMessage } from "../../api/errors";
 import { effectiveAllow, planToggle } from "../../utils/cloudPolicy";
 import { useErrorStore } from "../../stores/errorStore";
@@ -18,6 +20,14 @@ interface CloudSettingsDialogProps {
   directory: ProjectDirectory;
   onClose: () => void;
 }
+
+/** クラウド系プロバイダの送信先表示。ここに無いものは外部送信の有無を断定しない */
+const CLOUD_DESTINATIONS: Partial<Record<LlmProvider, string>> = {
+  claude: "Anthropic（Claude API）",
+  claude_vertex: "Google Cloud（Vertex AI 上の Claude）",
+  gemini_vertex: "Google Cloud（Vertex AI 上の Gemini）",
+  openai: "OpenAI",
+};
 
 interface TreeNode {
   name: string;
@@ -64,6 +74,15 @@ export function CloudSettingsDialog({
   const [context, setContext] = useState<ProjectContext | null>(null);
   const [effectiveContext, setEffectiveContext] = useState<EffectiveContextEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  // null は未取得・取得失敗。その間は外部送信の有無を断定しない
+  const [provider, setProvider] = useState<LlmProvider | null>(null);
+
+  useEffect(() => {
+    settingsApi
+      .fetchLlmSettings()
+      .then((s) => setProvider(s.provider))
+      .catch(() => setProvider(null));
+  }, []);
 
   const reload = useCallback(async () => {
     try {
@@ -132,6 +151,7 @@ export function CloudSettingsDialog({
           type="checkbox"
           checked={effectiveAllow(rules, node.path)}
           onChange={() => void handleToggleNode(node)}
+          aria-label={node.path}
           className="h-4 w-4"
         />
         <span className="text-sm">
@@ -158,10 +178,17 @@ export function CloudSettingsDialog({
         </p>
       </div>
       <div className="flex-1 overflow-y-auto px-5 py-3">
-        <p className="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700">
-          現在ローカルLLM（Ollama）使用中のため、データは外部に送信されません。
-          この設定は保存され、クラウドLLM導入時に適用されます。
-        </p>
+        {provider === "ollama" && (
+          <p className="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700">
+            現在ローカルLLM（Ollama）使用中のため、データは外部に送信されません。
+            この設定は保存され、クラウドLLM導入時に適用されます。
+          </p>
+        )}
+        {provider !== null && provider !== "ollama" && (
+          <p className="mb-3 rounded bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            現在クラウドLLMを使用中です。チェックしたデータは {CLOUD_DESTINATIONS[provider]} へ送信されます。
+          </p>
+        )}
 
         <label className="mb-1 flex items-start gap-2 rounded border border-gray-200 bg-gray-50 px-3 py-2">
           <input

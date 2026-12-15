@@ -27,6 +27,7 @@ function setupInvoke(
   rules: unknown[] = [],
   context: unknown = null,
   effectiveContext: unknown[] = [],
+  provider: string = "ollama",
 ) {
   mockInvoke.mockImplementation((cmd: unknown) => {
     switch (cmd) {
@@ -34,6 +35,7 @@ function setupInvoke(
       case "get_cloud_rules": return Promise.resolve(rules);
       case "get_project_context": return Promise.resolve(context);
       case "get_effective_context": return Promise.resolve(effectiveContext);
+      case "get_llm_settings": return Promise.resolve({ provider });
       default: return Promise.resolve(null);
     }
   });
@@ -101,10 +103,35 @@ describe("CloudSettingsDialog", () => {
     });
   });
 
-  it("shows the local-LLM notice", async () => {
+  it("Ollama 使用中は外部送信されない旨を表示する", async () => {
     setupInvoke();
     render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
-    expect(await screen.findByText(/ローカルLLM/)).toBeInTheDocument();
+    expect(await screen.findByText(/外部に送信されません/)).toBeInTheDocument();
+  });
+
+  it("クラウド LLM 使用中は外部送信されないと案内せず、送信先を明示する", async () => {
+    setupInvoke([], null, [], "claude_vertex");
+    render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
+    expect(await screen.findByText(/Vertex AI/)).toBeInTheDocument();
+    expect(screen.queryByText(/外部に送信されません/)).not.toBeInTheDocument();
+  });
+
+  it("LLM 設定を取得できない間は外部送信されないと断定しない", async () => {
+    setupInvoke();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: unknown) =>
+      cmd === "get_llm_settings" ? Promise.reject("boom") : base(cmd),
+    );
+    render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
+    await screen.findByText(/香盤表\.md/);
+    expect(screen.queryByText(/外部に送信されません/)).not.toBeInTheDocument();
+  });
+
+  it("ツリーのチェックボックスはパスを aria-label に持つ", async () => {
+    setupInvoke();
+    render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
+    expect(await screen.findByRole("checkbox", { name: "香盤表.md" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "図面" })).toBeInTheDocument();
   });
 
   it("re-syncs rules from the backend even when set_cloud_rule fails (display must never diverge from actual rules)", async () => {
