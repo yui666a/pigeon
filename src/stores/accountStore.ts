@@ -71,7 +71,11 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     try {
       await accountApi.removeAccount(id);
       const accounts = await accountApi.fetchAccounts();
-      set({ accounts, loading: false, selectedAccountId: null });
+      set((s) => ({
+        accounts,
+        loading: false,
+        selectedAccountId: s.selectedAccountId === id ? null : s.selectedAccountId,
+      }));
     } catch (e) {
       set({ loading: false });
       useErrorStore.getState().addError(errorMessage(e));
