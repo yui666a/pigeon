@@ -10,7 +10,12 @@ type SortBy = "relevance" | "date";
 
 /** Sanitize FTS5 snippet HTML, allowing only <b> tags for highlights. */
 function sanitizeSnippet(html: string): string {
-  return DOMPurify.sanitize(html, { ALLOWED_TAGS: ["b"], ALLOWED_ATTR: [] });
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ["b"],
+    ALLOWED_ATTR: [],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
 }
 
 function SearchResultItem({
