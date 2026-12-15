@@ -8,12 +8,28 @@ vi.mock("../components/project-note/ProjectNoteEditor", () => ({
   ProjectNoteEditor: ({
     onChange,
     ariaLabel,
+    readOnly,
   }: {
     onChange: (md: string) => void;
     ariaLabel: string;
+    readOnly?: boolean;
   }) => (
-    <input aria-label={ariaLabel} onChange={(e) => onChange(e.target.value)} />
+    <input
+      aria-label={ariaLabel}
+      readOnly={readOnly}
+      onChange={(e) => onChange(e.target.value)}
+    />
   ),
+}));
+
+let closeHandler: (() => Promise<void>) | null = null;
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested: (h: () => Promise<void>) => {
+      closeHandler = h;
+      return Promise.resolve(() => {});
+    },
+  }),
 }));
 
 const saveUser = vi.fn();
@@ -25,6 +41,7 @@ const generate = vi.fn();
 describe("ProjectNotePanel 保存", () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    closeHandler = null;
     vi.clearAllMocks();
     useProjectNoteStore.setState({
       note: {
@@ -72,5 +89,36 @@ describe("ProjectNotePanel 保存", () => {
   it("表示中のノートが別案件の間はエディタを出さない（編集が保存だけ走るのを防ぐ）", () => {
     render(<ProjectNotePanel projectId="p2" />);
     expect(screen.queryByLabelText("案件ノート")).not.toBeInTheDocument();
+  });
+
+  it("生成中は AI 要約のエディタを読み取り専用にする（古い入力が生成結果を巻き戻さない）", () => {
+    useProjectNoteStore.setState({ generating: true });
+    render(<ProjectNotePanel projectId="p1" />);
+    fireEvent.click(screen.getByRole("tab", { name: "AI要約" }));
+    expect(screen.getByLabelText("AI要約")).toHaveAttribute("readonly");
+  });
+
+  it("読込中はノートのエディタを読み取り専用にする（応答が入力を巻き戻さない）", () => {
+    useProjectNoteStore.setState({ loading: true });
+    render(<ProjectNotePanel projectId="p1" />);
+    expect(screen.getByLabelText("案件ノート")).toHaveAttribute("readonly");
+  });
+
+  it("ウィンドウを閉じる前に保存待ちを確定させる", async () => {
+    render(<ProjectNotePanel projectId="p1" />);
+    fireEvent.change(screen.getByLabelText("案件ノート"), { target: { value: "終了直前" } });
+    expect(saveUser).not.toHaveBeenCalled();
+    await act(async () => {
+      await closeHandler?.();
+    });
+    expect(saveUser).toHaveBeenCalledWith("p1", "終了直前");
+  });
+
+  it("保存待ちは schedule 時点の案件に保存される", () => {
+    const { rerender } = render(<ProjectNotePanel projectId="p1" />);
+    fireEvent.change(screen.getByLabelText("案件ノート"), { target: { value: "p1 の入力" } });
+    rerender(<ProjectNotePanel projectId="p2" />);
+    act(() => void vi.advanceTimersByTime(1000));
+    expect(saveUser).toHaveBeenCalledWith("p1", "p1 の入力");
   });
 });

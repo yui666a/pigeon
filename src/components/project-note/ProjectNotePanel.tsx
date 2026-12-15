@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useProjectNoteStore } from "../../stores/projectNoteStore";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useDebouncedSave } from "../../hooks/useDebouncedSave";
 import { ProjectNoteEditor } from "./ProjectNoteEditor";
 import { Modal } from "../common/Modal";
@@ -23,6 +24,7 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
     note,
     history,
     generating,
+    loading,
     load,
     editUser,
     editAi,
@@ -39,14 +41,40 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
 
+  // 保存先の案件は schedule 時点のものを値に含める（再マウントに依存しない）
   const userSave = useDebouncedSave(
-    (md: string) => void saveUser(projectId, md),
+    (v: { projectId: string; md: string }) => saveUser(v.projectId, v.md),
     SAVE_DEBOUNCE_MS,
   );
   const aiSave = useDebouncedSave(
-    (md: string) => void saveAi(projectId, md),
+    (v: { projectId: string; md: string }) => saveAi(v.projectId, v.md),
     SAVE_DEBOUNCE_MS,
   );
+
+  // ウィンドウを閉じるときは React の cleanup が走る保証が無いため、閉じる前に確定させる
+  const { flush: flushUser } = userSave;
+  const { flush: flushAi } = aiSave;
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    try {
+      void getCurrentWindow()
+        .onCloseRequested(async () => {
+          await Promise.all([flushUser(), flushAi()]);
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Tauri ウィンドウが無い環境（テスト・ブラウザ）では登録しない
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [flushUser, flushAi]);
 
   useEffect(() => {
     void load(projectId);
@@ -54,7 +82,7 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
 
   const onRegenerate = () => {
     // 保存待ちの手修正が再生成の結果を後から上書きしないよう、先に確定させる
-    aiSave.flush();
+    void aiSave.flush();
     if (note?.ai_edited) {
       setConfirmOpen(true);
       return;
@@ -103,9 +131,10 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
           value={note?.user_md ?? ""}
           onChange={(md) => {
             editUser(projectId, md);
-            userSave.schedule(md);
+            userSave.schedule({ projectId, md });
           }}
           ariaLabel="案件ノート"
+          readOnly={loading}
         />
       )}
 
@@ -138,9 +167,10 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
             value={note?.ai_md ?? ""}
             onChange={(md) => {
               editAi(projectId, md);
-              aiSave.schedule(md);
+              aiSave.schedule({ projectId, md });
             }}
             ariaLabel="AI要約"
+            readOnly={loading || generating}
           />
         </div>
       )}
@@ -193,7 +223,7 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      aiSave.flush();
+                      void aiSave.flush();
                       void restore(projectId, h.id);
                     }}
                     className="mt-1 rounded border px-2 py-0.5 text-xs"
