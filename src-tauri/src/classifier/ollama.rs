@@ -17,7 +17,7 @@ pub const MIN_NUM_CTX: u32 = 2048;
 
 /// 評価した入力トークン数が文脈長に達していれば、切り詰められた可能性がある。
 /// Ollama は超えた入力を黙って切り詰め、評価数は文脈長付近に張り付く。
-// ponytail: 95% を閾値にした目安。切り詰めの有無を Ollama が直接返さないため
+// 95% は目安。Ollama は切り詰めの有無を直接返さず、プロンプトキャッシュが効くと評価数が小さく出るので見逃しもある
 pub(crate) fn prompt_may_be_truncated(prompt_eval_count: u32, num_ctx: u32) -> bool {
     u64::from(prompt_eval_count) * 100 >= u64::from(num_ctx) * 95
 }
