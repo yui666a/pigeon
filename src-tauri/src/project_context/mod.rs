@@ -178,7 +178,6 @@ pub async fn rescan_project(
         );
         let cached =
             context_file::build_cached_context(&composed, context_file::MAX_CACHED_CONTEXT_CHARS);
-        let context_hash = extractor::sha256_hex(composed.as_bytes());
 
         // ファイルへの書き出しは sync_note_to_disk 経由のみ（書き込み経路を1つに保つ）。
         // DBが正本なので、ミラー書き出しの失敗はDB側の更新（直後のupsert_generatedに
@@ -187,13 +186,7 @@ pub async fn rescan_project(
             eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
         }
 
-        project_contexts::upsert_generated(
-            &conn,
-            project_id,
-            &cached,
-            &context_hash,
-            &scan.inventory_hash,
-        )?;
+        project_contexts::upsert_generated(&conn, project_id, &cached, &scan.inventory_hash)?;
     }
 
     Ok(RescanOutcome {
