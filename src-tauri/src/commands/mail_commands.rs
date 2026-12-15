@@ -98,16 +98,13 @@ pub async fn backfill_account(
     account_id: String,
     limit: u32,
 ) -> Result<BackfillOutcome, AppError> {
-    if !sync_locks.try_begin(&account_id) {
+    let Some(_running) = sync_locks.try_begin(&account_id) else {
         return Ok(BackfillOutcome {
             fetched: 0,
             exhausted: false,
         });
-    }
-    let result =
-        backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await;
-    sync_locks.finish(&account_id);
-    result
+    };
+    backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await
 }
 
 /// backfill_account のロック取得後の本体。バックフィルのドメインロジックは
