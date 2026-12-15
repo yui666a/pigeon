@@ -480,9 +480,6 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
     Ok(followed)
 }
 
-/// アカウント配下メールの割り当てを一括で読み出す（mail_id → project_id）。
-/// `auto_follow_threads` がメール毎に `get_assignment_info` を発行する N+1 を
-/// 避けるための先読み用。
 /// スレッド追従の判定に使う割り当ての要約。
 struct Assignment {
     project_id: String,
@@ -499,6 +496,9 @@ impl Assignment {
     }
 }
 
+/// アカウント配下メールの割り当てを一括で読み出す（mail_id → 割り当て）。
+/// `auto_follow_threads` がメール毎に `get_assignment_info` を発行する N+1 を
+/// 避けるための先読み用。
 fn get_assignment_map_by_account(
     conn: &Connection,
     account_id: &str,
@@ -1380,6 +1380,40 @@ mod tests {
                 "{assigned_by} {confidence:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_auto_follow_skips_when_uncertain_assignment_points_elsewhere() {
+        // 要確認の割り当ては追従元にならなくても、別案件の候補として曖昧さの判定に入る
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        create_project(&conn, "proj2", "acc1", "Project Beta");
+        insert_reply_pair(&conn);
+        let mut m3 = make_mail("m3", "acc1", "Re: Test", "2026-04-13T12:00:00");
+        m3.in_reply_to = Some("<m1@example.com>".into());
+        insert_mail(&conn, &m3);
+        assign_mail(&conn, "m1", "proj1", "ai", Some(0.9)).unwrap();
+        assign_mail(&conn, "m2", "proj2", "ai", Some(0.55)).unwrap();
+
+        assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_auto_follow_continues_from_source_alongside_followed_mails() {
+        // 追従元と追従済み（確信度なし）が同じ案件に混在するスレッドへ、新しい返信が追従する
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_reply_pair(&conn);
+        let mut m3 = make_mail("m3", "acc1", "Re: Test", "2026-04-13T12:00:00");
+        m3.in_reply_to = Some("<m1@example.com>".into());
+        insert_mail(&conn, &m3);
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+        assign_mail(&conn, "m2", "proj1", "ai", None).unwrap();
+
+        assert_eq!(
+            auto_follow_threads(&conn, "acc1").unwrap(),
+            vec!["m3".to_string()]
+        );
     }
 
     #[test]
