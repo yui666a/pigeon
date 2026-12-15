@@ -231,6 +231,13 @@ function acquireMailIds(ids: string[]): string[] {
   return free;
 }
 
+/** 処理中のメールを除外したことを利用者に知らせる */
+function reportSkipped(count: number): void {
+  if (count > 0) {
+    useErrorStore.getState().addError(`${count} 件は処理中のためスキップしました`);
+  }
+}
+
 function releaseMailIds(ids: string[]): void {
   for (const id of ids) inFlightMailIds.delete(id);
 }
@@ -634,6 +641,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   // 一覧再読み込みと選択解除を行う（設計書 2026-07-13-bulk-actions-design.md）
   bulkDeleteMails: async (accountId, requestedIds) => {
     const mailIds = acquireMailIds(requestedIds);
+    reportSkipped(requestedIds.length - mailIds.length);
     if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkDeleteMails(accountId, mailIds);
@@ -650,6 +658,7 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   bulkArchiveMails: async (accountId, requestedIds) => {
     const mailIds = acquireMailIds(requestedIds);
+    reportSkipped(requestedIds.length - mailIds.length);
     if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkArchiveMails(accountId, mailIds);

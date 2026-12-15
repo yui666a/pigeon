@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { useMailStore } from "../stores/mailStore";
 import { useSelectionStore } from "../stores/selectionStore";
@@ -27,15 +27,22 @@ export function useBulkActions({ accountId, threads, reload }: UseBulkActionsOpt
   const clearSelection = useSelectionStore((s) => s.clear);
   // 一括操作の実行中。BulkActionBar を無効にして二重実行を防ぎ、進行を示す
   const [busy, setBusy] = useState(false);
+  // state の更新は次の描画まで反映されないため、同一 tick の二重クリックは ref で弾く
+  const inFlight = useRef(false);
 
   const run = async (op: () => Promise<unknown>) => {
-    if (busy) return;
+    if (inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     try {
-      await op();
+      const result = await op();
+      // 全件が処理中でスキップされた場合（null）は何も起きていないため、
+      // 選択を残して再操作できるようにする
+      if (result === null) return;
       clearSelection();
       reload();
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };

@@ -153,4 +153,42 @@ describe("useBulkActions", () => {
     expect(bulkMoveMails).not.toHaveBeenCalled();
     expect(reload).not.toHaveBeenCalled();
   });
+
+  it("同一 tick の二重呼び出しは 1 回だけ実行し、実行中は busy を true にする", async () => {
+    let finish: (v: { succeeded: string[]; failed: never[] }) => void = () => {};
+    bulkArchiveMails.mockImplementationOnce(
+      () => new Promise((r) => (finish = r)) as ReturnType<typeof bulkArchiveMails>,
+    );
+    const reload = vi.fn();
+    const { result } = renderHook(() =>
+      useBulkActions({ accountId: "acc1", threads, reload }),
+    );
+
+    let first: Promise<void>;
+    let second: Promise<void>;
+    act(() => {
+      first = result.current.handleBulkArchive();
+      second = result.current.handleBulkArchive();
+    });
+    expect(result.current.busy).toBe(true);
+    await act(async () => {
+      finish({ succeeded: ["m1", "m2"], failed: [] });
+      await Promise.all([first, second]);
+    });
+
+    expect(bulkArchiveMails).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(result.current.busy).toBe(false);
+  });
+
+  it("全件が処理中でスキップ（null）のときは選択を残す", async () => {
+    bulkArchiveMails.mockResolvedValueOnce(null as never);
+    const reload = vi.fn();
+    const { result } = renderHook(() =>
+      useBulkActions({ accountId: "acc1", threads, reload }),
+    );
+    await act(() => result.current.handleBulkArchive());
+    expect(reload).not.toHaveBeenCalled();
+    expect(useSelectionStore.getState().selectedThreadIds.size).toBe(1);
+  });
 });

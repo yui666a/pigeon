@@ -630,6 +630,7 @@ describe("mailStore", () => {
 
       const bulk = mockInvoke.mock.calls.find((c) => c[0] === "bulk_archive_mails");
       expect(bulk?.[1]).toMatchObject({ mailIds: ["m2"] });
+      expect(useErrorStore.getState().toasts.some((t) => t.message.includes("1 件は処理中"))).toBe(true);
     });
   });
 
