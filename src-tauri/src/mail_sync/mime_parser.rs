@@ -1,7 +1,7 @@
 use mail_parser::{MessageParser, MimeHeaders};
 use uuid::Uuid;
 
-use crate::models::mail::Mail;
+use crate::models::mail::{format_mail_date, Mail};
 
 /// MIMEから抽出した添付ファイル（DB登録前の生データ）
 #[derive(Debug, Clone)]
@@ -136,8 +136,9 @@ pub fn parse_mime(
 
     let date = message
         .date()
-        .map(|d| d.to_rfc3339())
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        .and_then(|d| chrono::DateTime::from_timestamp(d.to_timestamp(), 0))
+        .map(format_mail_date)
+        .unwrap_or_else(|| format_mail_date(chrono::Utc::now()));
 
     let has_attachments = message.attachment_count() > 0;
 
@@ -267,6 +268,22 @@ mod tests {
         let cc = mail.cc_addr.unwrap();
         assert!(cc.contains("cc1@example.com"));
         assert!(cc.contains("cc2@example.com"));
+    }
+
+    #[test]
+    fn test_parse_normalizes_date_to_utc() {
+        // 元のオフセットのまま保存すると、JST と UTC が混在して文字列順が時系列順にならない
+        let mail = parse_mime(SIMPLE_EMAIL, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert_eq!(mail.date, "2026-04-13T01:00:00Z");
+    }
+
+    #[test]
+    fn test_format_mail_date_is_utc_without_fraction() {
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let dt = chrono::DateTime::parse_from_rfc3339("2026-04-13T10:00:00.987+09:00")
+            .unwrap()
+            .with_timezone(&jst);
+        assert_eq!(format_mail_date(dt), "2026-04-13T01:00:00Z");
     }
 
     #[test]

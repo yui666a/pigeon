@@ -184,7 +184,7 @@ pub(crate) fn build_sent_record(
     outgoing: &OutgoingMail,
     raw_size: usize,
 ) -> Mail {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = chrono::Utc::now();
     Mail {
         id: uuid::Uuid::new_v4().to_string(),
         account_id: account.id.clone(),
@@ -202,7 +202,7 @@ pub(crate) fn build_sent_record(
         subject: outgoing.subject.clone(),
         body_text: Some(outgoing.body_text.clone()),
         body_html: outgoing.body_html.clone(),
-        date: now.clone(),
+        date: crate::models::mail::format_mail_date(now),
         has_attachments: !outgoing.attachments.is_empty(),
         raw_size: Some(raw_size as i64),
         // 挿入時に insert_sent_mail_with_next_uid が採番するプレースホルダ
@@ -211,7 +211,7 @@ pub(crate) fn build_sent_record(
         // 自分が送ったメールは常に既読
         is_read: true,
         is_flagged: false,
-        fetched_at: now,
+        fetched_at: now.to_rfc3339(),
         // 送信時の uid は max_uid+1 の推定値。Sent 同期で後追い確定するまで未確定
         uid_confirmed: false,
         // 送信直後のローカル行。案件への割り当てはまだ無い
@@ -435,6 +435,12 @@ mod tests {
         assert_eq!(record.flags.as_deref(), Some("\\Seen"));
         assert_eq!(record.raw_size, Some(1234));
         assert_eq!(record.body_text.as_deref(), Some("本文"));
+        // 受信メールと同じ UTC 固定書式（文字列比較で時系列順に並ぶ）
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(&record.date, "%Y-%m-%dT%H:%M:%SZ").is_ok(),
+            "date: {}",
+            record.date
+        );
     }
 
     #[test]

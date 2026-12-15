@@ -109,7 +109,7 @@ CREATE TABLE mails (
     subject      TEXT NOT NULL,
     body_text    TEXT,
     body_html    TEXT,
-    date         DATETIME NOT NULL,
+    date         DATETIME NOT NULL,  -- UTC の 'YYYY-MM-DDTHH:MM:SSZ' 固定（文字列順 = 時系列順。元のオフセットは保存しない）
     has_attachments BOOLEAN DEFAULT FALSE,
     raw_size     INTEGER,
     uid          INTEGER NOT NULL,
