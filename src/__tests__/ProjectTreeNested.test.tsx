@@ -238,6 +238,7 @@ describe("ProjectTree archive confirmation", () => {
     vi.mocked(ask).mockResolvedValue(false);
     await clickArchive();
     await waitFor(() => expect(ask).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
     expect(mockInvoke).not.toHaveBeenCalledWith("archive_project", expect.anything());
   });
 

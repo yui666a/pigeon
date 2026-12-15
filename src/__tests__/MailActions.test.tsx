@@ -133,6 +133,7 @@ describe("MailActions", () => {
       render(<MailActions mail={makeMail()} />);
       fireEvent.click(screen.getByRole("button", { name: "削除" }));
       await waitFor(() => expect(ask).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 0));
       expect(deleteMail).not.toHaveBeenCalled();
     });
 

@@ -212,6 +212,7 @@ describe("AccountList remove confirmation", () => {
     renderList(onRemove);
     fireEvent.click(screen.getByTitle("アカウントを削除"));
     await waitFor(() => expect(ask).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
     expect(onRemove).not.toHaveBeenCalled();
   });
 });

@@ -184,14 +184,13 @@ function ProjectListInner({
 
   const handleArchive = async (projectId: string) => {
     if (structuralActionInFlight) return;
-    const ok = await ask(
-      "この案件をアーカイブしますか？子案件もすべてアーカイブされ、アプリ上から元に戻す手段はありません。",
-      { kind: "warning" },
-    );
-    if (!ok) return;
     setStructuralActionInFlight(true);
     try {
-      await archiveProject(projectId);
+      const ok = await ask(
+        "この案件をアーカイブしますか？子案件もすべてアーカイブされ、アプリ上から元に戻す手段はありません。",
+        { kind: "warning" },
+      );
+      if (ok) await archiveProject(projectId);
     } finally {
       setStructuralActionInFlight(false);
     }
