@@ -493,20 +493,34 @@ fn carry_over_note(
     crate::db::project_notes::upsert_user_md(conn, target_id, &merged)
 }
 
-/// 統合元のディレクトリ連携を統合先へ付け替える。統合先が既に primary を
-/// 持つ場合は一意制約（idx_project_directories_one_primary）を守るため非 primary にする。
+/// 統合元のディレクトリ連携を、統合先に primary が無いときだけ統合先へ付け替える。
+/// 統合先が既に primary を持つなら付け替えず連携を解除する（削除の CASCADE に任せる）。
+/// アプリは primary のみを読む（1 案件 1 ディレクトリ）ため、非 primary で残すと
+/// 画面にも再スキャンにも出ない孤児行になる。
 /// path は UNIQUE なので、統合先と同じパスを持つことは起こらない。
 fn carry_over_directories(
     conn: &Connection,
     source_id: &str,
     target_id: &str,
 ) -> Result<(), AppError> {
+    // クラウド送信ルールは統合元のプロジェクト単位ゲート（allow_cloud_context）の下で
+    // 許可されたもの。統合先のゲートが開いていると意図せず有効になるため引き継がず、
+    // 既定の不許可に戻す
     conn.execute(
-        "UPDATE project_directories
-         SET project_id = ?2,
-             is_primary = is_primary AND NOT EXISTS (
-                 SELECT 1 FROM project_directories WHERE project_id = ?2 AND is_primary = TRUE)
-         WHERE project_id = ?1",
+        "DELETE FROM project_cloud_rules WHERE directory_id IN (
+             SELECT id FROM project_directories WHERE project_id = ?1)",
+        params![source_id],
+    )?;
+    let target_has_primary: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_directories WHERE project_id = ?1 AND is_primary = TRUE)",
+        params![target_id],
+        |r| r.get(0),
+    )?;
+    if target_has_primary {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE project_directories SET project_id = ?2 WHERE project_id = ?1",
         params![source_id, target_id],
     )?;
     Ok(())
@@ -810,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_projects_moves_directory_as_non_primary_when_target_has_primary() {
+    fn test_merge_projects_unlinks_source_directory_when_target_has_primary() {
         use crate::db::directories;
         let mut conn = setup_db();
         let (source, target) = two_projects(&conn);
@@ -819,20 +833,35 @@ mod tests {
 
         merge_projects(&conn, &source.id, &target.id).unwrap();
 
-        let rows: Vec<(String, bool)> = conn
-            .prepare("SELECT path, is_primary FROM project_directories WHERE project_id = ?1 ORDER BY path")
+        let paths: Vec<String> = conn
+            .prepare("SELECT path FROM project_directories ORDER BY path")
             .unwrap()
-            .query_map(params![target.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                ("/tmp/src".to_string(), false),
-                ("/tmp/tgt".to_string(), true)
-            ]
-        );
+        assert_eq!(paths, vec!["/tmp/tgt".to_string()]);
+    }
+
+    #[test]
+    fn test_merge_projects_drops_cloud_rules_of_moved_directory() {
+        use crate::db::directories;
+        let mut conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        let dir = directories::link_directory(&mut conn, &source.id, "/tmp/src").unwrap();
+        conn.execute(
+            "INSERT INTO project_cloud_rules (directory_id, scope, relative_path, allow)
+             VALUES (?1, 'file', 'a.md', TRUE)",
+            params![dir.id],
+        )
+        .unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_cloud_rules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

@@ -54,6 +54,18 @@ pub fn refresh_cached_context(conn: &Connection, project_id: &str) -> Result<(),
     project_contexts::update_cache_only(conn, project_id, &cached, &hash)
 }
 
+/// 案件マージ後に統合先のキャッシュとディスクのミラーを DB の最新ノートへ揃える。
+/// 揃えないと、次の再スキャンの `import_note_from_disk` が古いファイルで
+/// 引き継いだノートを上書きして失わせる。ディスク書き込みの失敗は DB 正本を
+/// 巻き戻さず警告に留める。
+pub fn sync_after_merge(conn: &Connection, target_id: &str) -> Result<(), AppError> {
+    refresh_cached_context(conn, target_id)?;
+    if let Err(e) = sync_note_to_disk(conn, target_id) {
+        eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {}", e);
+    }
+    Ok(())
+}
+
 /// ディレクトリ上の PIGEON-CONTEXT.md をDBへ取り込む（ファイル→DB、自己修復・初期移行用）。
 /// 外部エディタでの編集を DB 正本へ反映する。
 pub fn import_note_from_disk(conn: &Connection, project_id: &str) -> Result<bool, AppError> {
@@ -172,5 +184,38 @@ mod tests {
         assert!(note.user_md.contains("担当: 伊藤"));
         assert_eq!(note.ai_md.as_deref(), Some("- 公演: 春公演"));
         assert!(!note.ai_edited);
+    }
+    #[test]
+    fn test_merged_note_survives_rescan_import_after_sync_after_merge() {
+        use crate::db::projects::{insert_project, merge_projects};
+        use crate::models::project::CreateProjectRequest;
+        let mut conn = setup_db();
+        create_project(&conn); // 統合先 p1
+        let source = insert_project(
+            &conn,
+            &CreateProjectRequest {
+                account_id: "acc1".into(),
+                name: "旧案件".into(),
+                description: None,
+                color: None,
+                parent_id: None,
+            },
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        directories::link_directory(&mut conn, "p1", dir.path().to_str().unwrap()).unwrap();
+        project_notes::upsert_user_md(&conn, "p1", "統合先のメモ").unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, "p1").unwrap();
+        sync_after_merge(&conn, "p1").unwrap();
+        // 再スキャンは先にディスクを取り込む
+        import_note_from_disk(&conn, "p1").unwrap();
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert!(note.user_md.contains("統合先のメモ"));
+        assert!(note.user_md.contains("## 統合元: 旧案件"));
+        assert!(note.user_md.contains("統合元のメモ"));
     }
 }
