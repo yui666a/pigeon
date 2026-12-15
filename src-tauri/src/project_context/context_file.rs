@@ -69,6 +69,15 @@ pub fn read_context_file(dir: &Path) -> Result<Option<String>, AppError> {
     }
 }
 
+/// PIGEON-CONTEXT.md を PIGEON-CONTEXT.md.bak へ複製する（既存の .bak は置き換える）。
+pub fn backup_context_file(dir: &Path) -> Result<(), AppError> {
+    let path = dir.join(FILE_NAME);
+    let backup = dir.join(format!("{FILE_NAME}.bak"));
+    std::fs::copy(&path, &backup)
+        .map(|_| ())
+        .map_err(|e| AppError::DirectoryScan(format!("{}: {}", backup.display(), e)))
+}
+
 pub fn write_context_file(dir: &Path, content: &str) -> Result<(), AppError> {
     let path = dir.join(FILE_NAME);
     std::fs::write(&path, content)

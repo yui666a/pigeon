@@ -1,8 +1,8 @@
 use crate::db::{directories, project_contexts, project_notes};
 use crate::error::AppError;
 use crate::project_context::context_file::{
-    build_cached_context, read_context_file, split_at_marker, upsert_auto_section,
-    write_context_file, MAX_CACHED_CONTEXT_CHARS, USER_SECTION_TEMPLATE_NOTE,
+    backup_context_file, build_cached_context, read_context_file, split_at_marker,
+    upsert_auto_section, write_context_file, MAX_CACHED_CONTEXT_CHARS, USER_SECTION_TEMPLATE_NOTE,
 };
 use crate::project_context::extractor::sha256_hex;
 use rusqlite::Connection;
@@ -67,6 +67,27 @@ pub fn refresh_cached_context(conn: &Connection, project_id: &str) -> Result<(),
     project_contexts::update_cache_only(conn, project_id, &cached)
 }
 
+/// 連携直後にノートがあるとき、DB を正としてファイル側を揃え、同期を記録する。
+/// 揃えないと記録が無いままになり、その間の外部編集は取り込まれずに次の書き出しで消える。
+/// 内容が違う既存ファイルは取り込まないので、上書き前に .bak へ退避する。
+/// 退避や書き出しに失敗したら何もしない（ファイルを消さない）。再スキャンは止めない。
+fn adopt_db_note_on_disk(conn: &Connection, project_id: &str, dir: &Path, full_md: &str) {
+    let result = (|| -> Result<(), AppError> {
+        let Some(note) = project_notes::get_note(conn, project_id)? else {
+            return Ok(());
+        };
+        let project_name = crate::db::projects::get_project(conn, project_id)?.name;
+        let composed = compose_markdown(&note.user_md, note.ai_md.as_deref(), &project_name);
+        if composed != full_md {
+            backup_context_file(dir)?;
+        }
+        sync_note_to_disk(conn, project_id)
+    })();
+    if let Err(e) = result {
+        eprintln!("[warn] PIGEON-CONTEXT.md を DB のノートに揃えられませんでした: {e}");
+    }
+}
+
 /// ディレクトリ上の PIGEON-CONTEXT.md をDBへ取り込む（ファイル→DB、自己修復・初期移行用）。
 /// 外部エディタでの編集を DB 正本へ反映する。取り込んだら true。
 ///
@@ -94,6 +115,7 @@ pub fn import_note_from_disk(conn: &Connection, project_id: &str) -> Result<bool
                 .as_ref()
                 .is_some_and(|n| !n.user_md.trim().is_empty() || n.ai_md.is_some());
             if has_note {
+                adopt_db_note_on_disk(conn, project_id, Path::new(&dir.path), &full_md);
                 return Ok(false);
             }
         }
@@ -278,6 +300,23 @@ mod tests {
 
         let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
         assert_eq!(note.user_md, "アプリで書いたメモ");
+        // ファイル側を DB に揃え、取り込まなかった既存ファイルは退避する
+        let dir_path = dir.path().to_path_buf();
+        assert!(std::fs::read_to_string(dir_path.join("PIGEON-CONTEXT.md"))
+            .unwrap()
+            .contains("アプリで書いたメモ"));
+        assert_eq!(
+            std::fs::read_to_string(dir_path.join("PIGEON-CONTEXT.md.bak")).unwrap(),
+            "# 既存ファイル\n"
+        );
+        // 同期が記録されたので、その後の外部編集は取り込まれる
+        let edited = std::fs::read_to_string(dir_path.join("PIGEON-CONTEXT.md"))
+            .unwrap()
+            .replace("アプリで書いたメモ", "外部で直したメモ");
+        std::fs::write(dir_path.join("PIGEON-CONTEXT.md"), edited).unwrap();
+        assert!(import_note_from_disk(&conn, "p1").unwrap());
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert_eq!(note.user_md, "外部で直したメモ");
     }
 
     #[test]
