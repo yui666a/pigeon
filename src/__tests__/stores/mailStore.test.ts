@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useMailStore } from "../../stores/mailStore";
+import { isSyncing, useMailStore } from "../../stores/mailStore";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -74,8 +74,8 @@ describe("mailStore", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-      syncing: false,
-      needsReauth: false,
+      syncingAccounts: {},
+      reauthAccounts: {},
       unclassifiedMails: [],
       unclassifiedThreads: [],
       syncProgress: null,
@@ -178,7 +178,7 @@ describe("mailStore", () => {
       const count = await useMailStore.getState().syncAccount("acc1");
 
       expect(count).toBe(5);
-      expect(useMailStore.getState().syncing).toBe(false);
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
     });
 
     it("returns 0 and reports an error toast on failure", async () => {
@@ -187,7 +187,7 @@ describe("mailStore", () => {
       const count = await useMailStore.getState().syncAccount("acc1");
 
       expect(count).toBe(0);
-      expect(useMailStore.getState().syncing).toBe(false);
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
       expect(
         useErrorStore.getState().toasts.some((t) => t.kind === "error" && t.message === "sync error"),
       ).toBe(true);
@@ -199,8 +199,8 @@ describe("mailStore", () => {
       const count = await useMailStore.getState().syncAccount("acc1");
 
       expect(count).toBe(0);
-      expect(useMailStore.getState().needsReauth).toBe(true);
-      expect(useMailStore.getState().syncing).toBe(false);
+      expect(useMailStore.getState().reauthAccounts).toEqual({ acc1: true });
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
     });
 
     it("refreshes unread counts after successful sync", async () => {
@@ -222,7 +222,39 @@ describe("mailStore", () => {
 
       await useMailStore.getState().syncAccount("acc1");
 
-      expect(useMailStore.getState().needsReauth).toBe(false);
+      expect(useMailStore.getState().reauthAccounts.acc1).toBeFalsy();
+    });
+
+    it("tracks syncing per account", async () => {
+      let resolve!: (n: number) => void;
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account"
+          ? new Promise<number>((r) => {
+              resolve = r;
+            })
+          : Promise.resolve({ by_project: {}, unclassified: 0 }),
+      );
+
+      const pending = useMailStore.getState().syncAccount("acc1");
+
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(true);
+      expect(isSyncing(useMailStore.getState(), "acc2")).toBe(false);
+      resolve(0);
+      await pending;
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
+    });
+
+    it("keeps another account's reauth flag when this account syncs", async () => {
+      useMailStore.setState({ reauthAccounts: { acc2: true } });
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account"
+          ? Promise.resolve(1)
+          : Promise.resolve({ by_project: {}, unclassified: 0 }),
+      );
+
+      await useMailStore.getState().syncAccount("acc1");
+
+      expect(useMailStore.getState().reauthAccounts).toEqual({ acc2: true });
     });
   });
 
@@ -880,12 +912,28 @@ describe("mailStore", () => {
       expect(useMailStore.getState().syncProgress).toBeNull();
     });
 
-    it("does not start another sync while one is in flight", async () => {
-      useMailStore.setState({ syncing: true });
-      const count = await useMailStore.getState().syncAccount("acc1");
-      expect(count).toBe(0);
-      expect(mockInvoke).not.toHaveBeenCalledWith("sync_account", expect.anything());
-      expect(useMailStore.getState().syncing).toBe(true);
+    it("still syncs when another sync of the same account is in flight", async () => {
+      // バックエンドが進行中の同期の後に実行する。捨てると同期中の新着を取りこぼす
+      let resolveFirst!: (n: number) => void;
+      mockInvoke.mockImplementation((cmd: unknown) => {
+        if (cmd === "sync_account") {
+          if (!resolveFirst) {
+            return new Promise<number>((r) => {
+              resolveFirst = r;
+            });
+          }
+          return Promise.resolve(2);
+        }
+        return Promise.resolve({ by_project: {}, unclassified: 0 });
+      });
+
+      const first = useMailStore.getState().syncAccount("acc1");
+      const second = useMailStore.getState().syncAccount("acc1");
+      expect(await second).toBe(2);
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(true);
+      resolveFirst(0);
+      await first;
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
     });
   });
 
@@ -902,13 +950,14 @@ describe("mailStore", () => {
       });
     });
 
-    it("does not start a sync while another sync is in flight", async () => {
-      useMailStore.setState({ syncing: true });
+    it("requests a sync even while another sync of the account is in flight", async () => {
+      useMailStore.setState({ syncingAccounts: { acc1: 1 } });
+      mockInvoke.mockResolvedValue(0);
       await useMailStore.getState().initNewMailListener();
 
       newMailHandler!({ payload: { account_id: "acc1" } });
 
-      expect(mockInvoke).not.toHaveBeenCalledWith("sync_account", expect.anything());
+      expect(mockInvoke).toHaveBeenCalledWith("sync_account", { accountId: "acc1" });
     });
 
     it("returns an unlisten function", async () => {
@@ -948,17 +997,6 @@ describe("mailStore", () => {
         });
       });
       await Promise.resolve();
-      expect(mockNotifyNewMail).not.toHaveBeenCalled();
-    });
-
-    it("does not notify when the sync was skipped by the in-flight guard", async () => {
-      useMailStore.setState({ syncing: true });
-      await useMailStore.getState().initNewMailListener();
-
-      newMailHandler!({ payload: { account_id: "acc1" } });
-      await Promise.resolve();
-      await Promise.resolve();
-
       expect(mockNotifyNewMail).not.toHaveBeenCalled();
     });
   });

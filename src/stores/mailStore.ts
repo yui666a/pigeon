@@ -16,8 +16,10 @@ interface MailState {
   threads: Thread[];
   selectedThread: Thread | null;
   selectedMail: Mail | null;
-  syncing: boolean;
-  needsReauth: boolean;
+  /** account_id -> 進行中の同期の数（同じアカウントの同期はバックエンドで直列に実行される） */
+  syncingAccounts: Record<string, number>;
+  /** account_id -> 再認証が必要か */
+  reauthAccounts: Record<string, boolean>;
   unclassifiedMails: Mail[];
   /** 未分類メールのスレッド表示用（unclassifiedMails と同一内容のスレッド版） */
   unclassifiedThreads: Thread[];
@@ -62,6 +64,23 @@ interface MailState {
   bulkDeleteMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkArchiveMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkMoveMails: (mailIds: string[], projectId: string) => Promise<BulkResult | null>;
+}
+
+/** そのアカウントの同期が進行中か */
+export function isSyncing(state: Pick<MailState, "syncingAccounts">, accountId: string): boolean {
+  return (state.syncingAccounts[accountId] ?? 0) > 0;
+}
+
+function addCount(counts: Record<string, number>, key: string, delta: number) {
+  const next = (counts[key] ?? 0) + delta;
+  if (next > 0) return { ...counts, [key]: next };
+  return omitKey(counts, key);
+}
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const { [key]: _removed, ...rest } = record;
+  return rest;
 }
 
 function markReadInMails(mails: Mail[], mailId: string): Mail[] {
@@ -219,8 +238,8 @@ export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
   selectedMail: null,
-  syncing: false,
-  needsReauth: false,
+  syncingAccounts: {},
+  reauthAccounts: {},
   unclassifiedMails: [],
   unclassifiedThreads: [],
   syncProgress: null,
@@ -304,19 +323,30 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   syncAccount: async (accountId) => {
-    // 多重実行ガード（バックエンドにもアカウント単位ロックがあり、これは
-    // 画面遷移や開発モードの二重effectで無駄なinvokeを出さないための前段）
-    if (get().syncing) return 0;
-    set({ syncing: true, needsReauth: false });
+    // 同期中でも捨てずに invoke する。バックエンドは進行中の同期の後に実行するため、
+    // 同期中に届いた新着（IDLE）も取りこぼさない
+    set((state) => ({
+      syncingAccounts: addCount(state.syncingAccounts, accountId, 1),
+      reauthAccounts: omitKey(state.reauthAccounts, accountId),
+    }));
     try {
       const count = await mailApi.syncAccount(accountId);
-      set({ syncing: false, syncProgress: null });
+      set((state) => ({
+        syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
+        syncProgress: null,
+      }));
       // 同期でフラグ再同期（他クライアントの既読変更）が反映されるため取り直す
       void get().fetchUnreadCounts(accountId);
       return count;
     } catch (e) {
       const isReauth = isReauthError(e);
-      set({ syncing: false, needsReauth: isReauth, syncProgress: null });
+      set((state) => ({
+        syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
+        reauthAccounts: isReauth
+          ? { ...state.reauthAccounts, [accountId]: true }
+          : state.reauthAccounts,
+        syncProgress: null,
+      }));
       if (!isReauth) {
         useErrorStore.getState().addError(errorMessage(e));
       }
@@ -563,7 +593,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   initNewMailListener: async () => {
     // バックエンドの IMAP IDLE 監視が新着を検知したら、既存の同期経路で取り込む。
     // 表示中アカウントと無関係に同期してよい（一覧への反映可否は sync-progress
-    // リスナーが判断する）。多重実行は syncing フラグと SyncLocks が抑止する
+    // リスナーが判断する）。同じアカウントの同期はバックエンドの SyncLocks が直列にする
     const unlisten = await listen<NewMailEvent>("new-mail-detected", (event) => {
       void get()
         .syncAccount(event.payload.account_id)
