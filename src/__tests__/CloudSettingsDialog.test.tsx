@@ -104,7 +104,7 @@ describe("CloudSettingsDialog", () => {
   it("shows the local-LLM notice", async () => {
     setupInvoke();
     render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
-    expect(await screen.findByText(/ローカルの Ollama（localhost）を使っている間は/)).toBeInTheDocument();
+    expect(await screen.findByText(/このマシン内で推論する Ollama を使っている間は/)).toBeInTheDocument();
   });
 
   it("re-syncs rules from the backend even when set_cloud_rule fails (display must never diverge from actual rules)", async () => {

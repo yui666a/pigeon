@@ -143,6 +143,9 @@ export function LlmSettingsDialog({ onClose }: Props) {
                 onChange={(e) => update("ollama_model", e.target.value)}
               />
             </label>
+            <p className="text-xs text-gray-500">
+              クラウドモデルを <code>ollama cp</code> で別名にすると、Pigeon はクラウドと判定できず、ローカルと同じ範囲のデータを送ります。
+            </p>
           </div>
         )}
 

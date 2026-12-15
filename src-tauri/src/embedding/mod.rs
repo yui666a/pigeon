@@ -17,11 +17,9 @@ pub mod worker;
 /// 揃えると reqwest タイムアウトが OllamaConnection にマップされ、バックフィルが
 /// 無進捗のままキューに滞留し続ける（cold load を毎回払ってゼロ進捗）ため、
 /// 埋め込みには専用の長めのタイムアウトを設ける。
+/// 埋め込みはローカルの Ollama にしか送らないので、常にプロキシを使わない。
 fn build_embedding_http_client() -> Result<reqwest::Client, AppError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| AppError::HttpRequest(e.to_string()))
+    crate::classifier::ollama::local_http_client(Duration::from_secs(120))
 }
 
 #[async_trait]

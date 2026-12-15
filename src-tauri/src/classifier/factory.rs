@@ -168,6 +168,13 @@ mod tests {
     }
 
     #[test]
+    fn test_saved_remote_ollama_endpoint_builds_cloud_classifier() {
+        let (conn, store) = setup();
+        settings::set(&conn, "ollama_endpoint", "http://192.168.1.10:11434").unwrap();
+        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
+    }
+
+    #[test]
     fn test_claude_without_key_errs_missing_api_key() {
         let (conn, store) = setup();
         settings::set(&conn, "llm_provider", "claude").unwrap();
@@ -368,7 +375,7 @@ mod tests {
         store
             .insert("vertex_sa_json", test_sa_json().as_bytes())
             .unwrap();
-        assert!(build_classifier(&conn, &store).is_ok());
+        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
     }
 
     // --- gemini_vertex（SA/project/location は claude_vertex と共通、モデルのみ別）---
@@ -421,6 +428,6 @@ mod tests {
         store
             .insert("vertex_sa_json", test_sa_json().as_bytes())
             .unwrap();
-        assert!(build_classifier(&conn, &store).is_ok());
+        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
     }
 }

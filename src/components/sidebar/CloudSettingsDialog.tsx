@@ -159,7 +159,7 @@ export function CloudSettingsDialog({
       </div>
       <div className="flex-1 overflow-y-auto px-5 py-3">
         <p className="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700">
-          ローカルの Ollama（localhost）を使っている間は、データは外部に送信されません。
+          このマシン内で推論する Ollama を使っている間は、データは外部に送信されません。
           この設定は、クラウドLLMまたはローカル以外の Ollama を使うときに適用されます。
         </p>
 

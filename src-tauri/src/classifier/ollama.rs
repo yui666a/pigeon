@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::classifier::{build_http_client, LlmClassifier};
+use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
 use crate::error::AppError;
 
 pub struct OllamaClassifier {
@@ -13,10 +13,16 @@ pub struct OllamaClassifier {
 
 impl OllamaClassifier {
     pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Result<Self, AppError> {
-        let client = build_http_client()?;
+        let endpoint = endpoint.into();
+        let model = model.into();
+        let client = if is_local_ollama(&endpoint, &model) {
+            local_http_client(Duration::from_secs(30))?
+        } else {
+            build_http_client()?
+        };
         Ok(Self {
-            endpoint: endpoint.into(),
-            model: model.into(),
+            endpoint,
+            model,
             client,
         })
     }
@@ -60,6 +66,17 @@ impl OllamaClassifier {
             .map_err(|e| AppError::InvalidLlmResponse(e.to_string()))?;
         Ok(chat_response.message.content)
     }
+}
+
+/// ローカルと判定した Ollama 用のクライアント。システムや環境変数のプロキシを
+/// 通すと loopback 宛てでもマシンの外へ出うるので、プロキシを使わない。
+/// リモートの Ollama は社内プロキシ越しに使う場合があるので、こちらは使わない。
+pub(crate) fn local_http_client(timeout: Duration) -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .build()
+        .map_err(|e| AppError::HttpRequest(e.to_string()))
 }
 
 /// Ollama の送信先がこのマシンの中か。endpoint は任意 URL、モデルは自由入力なので、
@@ -129,8 +146,13 @@ impl LlmClassifier for OllamaClassifier {
 
     async fn health_check(&self) -> Result<(), AppError> {
         let url = format!("{}/api/tags", self.endpoint);
-        let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+        let builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+        let builder = if self.is_cloud() {
+            builder
+        } else {
+            builder.no_proxy()
+        };
+        let response = builder
             .build()
             .map_err(|e| AppError::OllamaConnection(e.to_string()))?
             .get(&url)
@@ -152,7 +174,6 @@ impl LlmClassifier for OllamaClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classifier::TextGenerator;
 
     #[test]
     fn test_loopback_endpoint_with_local_model_is_local() {
