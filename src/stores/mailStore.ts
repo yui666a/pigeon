@@ -217,6 +217,24 @@ function toPage(page: ThreadPage | undefined | null): ThreadPage {
   };
 }
 
+/**
+ * 処理中のメール ID。連打・二度押しで同じメールの COPY→\Deleted→EXPUNGE が別接続で
+ * 並行すると、一般 IMAP では後続の COPY が黙って成功して Archive に重複する。
+ * 同じメールへの操作は完了するまで捨てる。
+ */
+const inFlightMailIds = new Set<string>();
+
+/** ids のうち処理中でないものを確保して返す。呼び出し側は必ず release する */
+function acquireMailIds(ids: string[]): string[] {
+  const free = ids.filter((id) => !inFlightMailIds.has(id));
+  for (const id of free) inFlightMailIds.add(id);
+  return free;
+}
+
+function releaseMailIds(ids: string[]): void {
+  for (const id of ids) inFlightMailIds.delete(id);
+}
+
 export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
@@ -450,6 +468,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   // 削除は破壊的操作のため楽観更新しない: サーバー反映（invoke）が成功した
   // 場合のみローカル状態から除去する。失敗時はエラー表示のみで状態は変えない
   deleteMail: async (mail) => {
+    if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.deleteMail(mail.account_id, mail.id);
       set((state) => removeMailFromState(state, mail.id));
@@ -457,10 +476,13 @@ export const useMailStore = create<MailState>((set, get) => ({
       useErrorStore.getState().addSuccess("削除しました");
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      releaseMailIds([mail.id]);
     }
   },
 
   archiveMail: async (mail) => {
+    if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.archiveMail(mail.account_id, mail.id);
       set((state) => removeMailFromState(state, mail.id));
@@ -468,6 +490,8 @@ export const useMailStore = create<MailState>((set, get) => ({
       useErrorStore.getState().addSuccess("アーカイブしました");
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      releaseMailIds([mail.id]);
     }
   },
 
@@ -475,12 +499,15 @@ export const useMailStore = create<MailState>((set, get) => ({
   // エンドが行わない: UID を追跡できないため。設計書「アーカイブ解除」参照）。
   // 成功時のみ folder を 'INBOX' へ更新する（除去はしない）
   unarchiveMail: async (mail) => {
+    if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.unarchiveMail(mail.account_id, mail.id);
       set((state) => setFolderInState(state, mail.id, INBOX_FOLDER));
       void get().fetchUnreadCounts(mail.account_id);
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      releaseMailIds([mail.id]);
     }
   },
 
@@ -605,7 +632,9 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   // 一括操作。呼び出し元（ThreadList / UnclassifiedList）が結果を見て
   // 一覧再読み込みと選択解除を行う（設計書 2026-07-13-bulk-actions-design.md）
-  bulkDeleteMails: async (accountId, mailIds) => {
+  bulkDeleteMails: async (accountId, requestedIds) => {
+    const mailIds = acquireMailIds(requestedIds);
+    if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkDeleteMails(accountId, mailIds);
       reportBulkResult(result, "削除");
@@ -614,10 +643,14 @@ export const useMailStore = create<MailState>((set, get) => ({
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
       return null;
+    } finally {
+      releaseMailIds(mailIds);
     }
   },
 
-  bulkArchiveMails: async (accountId, mailIds) => {
+  bulkArchiveMails: async (accountId, requestedIds) => {
+    const mailIds = acquireMailIds(requestedIds);
+    if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkArchiveMails(accountId, mailIds);
       reportBulkResult(result, "アーカイブ");
@@ -626,6 +659,8 @@ export const useMailStore = create<MailState>((set, get) => ({
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
       return null;
+    } finally {
+      releaseMailIds(mailIds);
     }
   },
 

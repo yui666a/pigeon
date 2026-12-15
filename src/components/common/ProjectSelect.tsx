@@ -10,6 +10,7 @@ interface ProjectSelectProps {
   /** 選択を保持したい場合に渡す。省略時は選択後に placeholder へ戻る */
   value?: string;
   className?: string;
+  disabled?: boolean;
 }
 
 /**
@@ -26,6 +27,7 @@ export function ProjectSelect({
   onSelect,
   value,
   className = "min-w-0 flex-1 rounded border px-2 py-1 text-sm",
+  disabled = false,
 }: ProjectSelectProps) {
   const sortedProjects = [...projects].sort((a, b) =>
     projectPathString(projects, a.id).localeCompare(
@@ -36,6 +38,7 @@ export function ProjectSelect({
   return (
     <select
       aria-label={ariaLabel}
+      disabled={disabled}
       {...(value === undefined ? { defaultValue: "" } : { value })}
       onChange={(e) => {
         if (!e.target.value) return;
