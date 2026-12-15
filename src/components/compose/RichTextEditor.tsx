@@ -18,7 +18,9 @@ interface RichTextEditorProps {
 export function RichTextEditor({ value, onChange }: RichTextEditorProps) {
   const editor = useEditor({
     extensions: [
-      StarterKit.configure({ heading: false }),
+      // TipTap 3 の StarterKit は Link を内蔵するため無効化し、下で openOnClick:false の
+      // 明示登録だけを有効にする（二重登録だとクリックでメイン webview が遷移する）
+      StarterKit.configure({ heading: false, link: false }),
       Link.configure({ openOnClick: false }),
     ],
     content: value,

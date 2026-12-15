@@ -163,7 +163,11 @@ impl UseCase for MergeProjectsUseCase {
         Ok(Risk::Sensitive)
     }
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        ctx.with_conn(|conn| projects::merge_projects(conn, &input.source_id, &input.target_id))
+        ctx.with_conn(|conn| {
+            let moved = projects::merge_projects(conn, &input.source_id, &input.target_id)?;
+            crate::project_notes_sync::sync_after_merge(conn, &input.target_id);
+            Ok(moved)
+        })
     }
 }
 

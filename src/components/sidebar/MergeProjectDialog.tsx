@@ -43,6 +43,8 @@ export function MergeProjectDialog({
       </h3>
       <p className="mt-1 text-xs text-gray-500">
         すべてのメールがマージ先に移動し、この案件は削除されます。
+        案件ノートはマージ先のノート末尾に「統合元: {sourceProject.name}」の見出し付きで追記され、
+        紐付けたフォルダは、マージ先にフォルダが無ければマージ先へ付け替わり、あれば連携が解除されます（フォルダ自体は消えません）。AI要約・その履歴・クラウド送信の許可設定は引き継がれません。
       </p>
 
       <div className="mt-3 max-h-48 overflow-y-auto border rounded">

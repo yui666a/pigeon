@@ -228,6 +228,7 @@ PIGEON-CONTEXT.md 自体はインベントリ・抽出対象から除外する�
 2. `allow_cloud_context = false` の案件のコンテキストはクラウド LLM に注入しない
 3. 判定関数は曖昧な場合（ルール不在・パス不一致・状態不明）常に `false` を返す
 4. ルール評価は最長 relative_path マッチ優先。明示的 `allow = false`（除外）が親ディレクトリの許可に勝つ
+5. ローカル LLM で生成した（または生成時のポリシーが分からない）ダイジェストは、`allow_cloud_context = true` でもクラウド LLM に注入しない。その案件ではユーザーのノートだけを注入する（ADR 0002 §3 の `digest_policy`）
 
 ### AGENTS.md セキュリティルールの改訂
 
