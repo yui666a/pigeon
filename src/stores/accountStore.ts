@@ -49,14 +49,21 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     set({ loading: true });
     try {
       await accountApi.createAccount(req);
-      const accounts = await accountApi.fetchAccounts();
-      set({ accounts, loading: false });
-      return true;
     } catch (e) {
       set({ loading: false });
       useErrorStore.getState().addError(errorMessage(e));
       return false;
     }
+    // 作成後の再取得に失敗しても作成自体は成功している。false を返すと
+    // フォームが残り、再送信で二重作成になる
+    try {
+      set({ accounts: await accountApi.fetchAccounts() });
+    } catch (e) {
+      useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      set({ loading: false });
+    }
+    return true;
   },
 
   removeAccount: async (id) => {

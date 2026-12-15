@@ -26,15 +26,15 @@ export function ManualAccountForm({ onSubmit, onBack }: ManualAccountFormProps) 
     setSubmitting(true);
     try {
       await onSubmit({
-      name,
-      email,
-      imap_host: imapHost,
-      imap_port: imapPort,
-      smtp_host: smtpHost,
-      smtp_port: smtpPort,
-      auth_type: "plain",
-      provider: "other",
-      password,
+        name,
+        email,
+        imap_host: imapHost,
+        imap_port: imapPort,
+        smtp_host: smtpHost,
+        smtp_port: smtpPort,
+        auth_type: "plain",
+        provider: "other",
+        password,
       });
     } finally {
       inFlight.current = false;

@@ -39,6 +39,13 @@ describe("accountStore", () => {
       expect(await useAccountStore.getState().createAccount(req)).toBe(true);
     });
 
+    it("作成後の再取得だけ失敗しても true を返す（二重作成を防ぐ）", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "get_accounts" ? Promise.reject("fetch failed") : Promise.resolve(null),
+      );
+      expect(await useAccountStore.getState().createAccount(req)).toBe(true);
+    });
+
     it("失敗すると false を返し、呼び出し側がフォームを閉じずに済む", async () => {
       mockInvoke.mockRejectedValue("boom");
       expect(await useAccountStore.getState().createAccount(req)).toBe(false);
