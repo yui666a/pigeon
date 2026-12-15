@@ -249,6 +249,14 @@ pub async fn classify_batch(
         }
         let response = match classify_one(db, classifier, pending, &queue[index]).await {
             Ok(response) => response,
+            // 再試行しても通らない一時的な失敗と、壊れた応答は、その 1 通だけ未分類のまま
+            // 飛ばす。中断するのはヘルスチェックの失敗など、続けても通らない失敗だけ
+            Err(e @ (AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_))) => {
+                eprintln!("[warn] メール {} の分類を飛ばします: {e}", queue[index]);
+                index += 1;
+                on_progress(index, total, None);
+                continue;
+            }
             // スナップショット後に削除されたメールは飛ばす（バッチ全体は続ける）
             Err(AppError::MailNotFound(_)) => {
                 index += 1;
@@ -286,6 +294,16 @@ pub async fn classify_batch(
     batches.finish(account_id)?;
     Ok(ClassifyBatchOutcome::Completed { done: index, total })
 }
+
+/// LLM の一時的な失敗（レート制限・混雑・タイムアウト）を再試行する間隔。
+/// 回数はこの長さ。テストでは待たない。
+#[cfg(not(test))]
+const RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(8),
+];
+#[cfg(test)]
+const RETRY_DELAYS: [std::time::Duration; 2] = [std::time::Duration::ZERO; 2];
 
 /// メール1通を分類するユースケース一式。
 ///
@@ -326,9 +344,22 @@ pub async fn classify_one(
 
     // --- 2. LLM 実行（ロック外） ---
     classifier.health_check().await?;
-    let raw = classifier
-        .classify(&mail_summary, &project_summaries, &corrections)
-        .await?;
+    let mut delays = RETRY_DELAYS.iter();
+    let raw = loop {
+        match classifier
+            .classify(&mail_summary, &project_summaries, &corrections)
+            .await
+        {
+            Err(AppError::LlmTransient(e)) => match delays.next() {
+                Some(delay) => {
+                    eprintln!("[warn] LLM の一時的な失敗のため再試行します: {e}");
+                    tokio::time::sleep(*delay).await;
+                }
+                None => return Err(AppError::LlmTransient(e)),
+            },
+            other => break other?,
+        }
+    };
 
     // --- 3. 確信度ゲート + 永続化（ロック内） ---
     let model_id = classifier.model_id();
@@ -1578,6 +1609,90 @@ mod tests {
             outcome,
             ClassifyBatchOutcome::Completed { done: 3, total: 3 }
         ));
+    }
+
+    /// 呼び出しごとに用意した応答（一時的な失敗を含む）を順に返すスタブ。
+    struct FlakyLlm {
+        responses: Mutex<Vec<Result<ClassifyResult, AppError>>>,
+    }
+
+    impl FlakyLlm {
+        fn new(responses: Vec<Result<ClassifyResult, AppError>>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+            }
+        }
+
+        fn remaining(&self) -> usize {
+            self.responses.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl TextGenerator for FlakyLlm {
+        async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
+            let next = self.responses.lock().unwrap().remove(0)?;
+            serde_json::to_string(&next).map_err(|e| AppError::Classifier(e.to_string()))
+        }
+    }
+
+    #[async_trait]
+    impl LlmClassifier for FlakyLlm {
+        fn model_id(&self) -> String {
+            "stub:test".into()
+        }
+
+        async fn health_check(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn transient() -> Result<ClassifyResult, AppError> {
+        Err(AppError::LlmTransient("429".into()))
+    }
+
+    #[tokio::test]
+    async fn test_classify_one_retries_transient_failure() {
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_test_mail(&conn, "m1", "Subject");
+            insert_project(&conn, "Proj")
+        };
+        let llm = FlakyLlm::new(vec![transient(), Ok(assign_result(&proj.id, 0.9))]);
+
+        classify_one(&db, &llm, &pending, "m1").await.unwrap();
+
+        assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_skips_mail_that_keeps_failing_transiently() {
+        // 一時的な失敗が続いた 1 通は未分類のまま飛ばし、バッチ全体は破棄しない
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+            insert_project(&conn, "Proj")
+        };
+        let mut responses: Vec<_> = (0..=RETRY_DELAYS.len()).map(|_| transient()).collect();
+        responses.push(Err(AppError::InvalidLlmResponse("空の応答".into())));
+        responses.push(Ok(assign_result(&proj.id, 0.9)));
+        let llm = FlakyLlm::new(responses);
+
+        let outcome = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+        ));
+        assert_eq!(llm.remaining(), 0);
+        assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m3".to_string()]);
     }
 
     #[tokio::test]

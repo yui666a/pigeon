@@ -93,7 +93,14 @@ impl OllamaClassifier {
             .json(&request_body)
             .send()
             .await
-            .map_err(|e| AppError::OllamaConnection(e.to_string()))?;
+            .map_err(|e| {
+                // 生成中のタイムアウトは一時的な失敗。接続できないのはサーバーが止まっている
+                if e.is_timeout() {
+                    AppError::LlmTransient(e.to_string())
+                } else {
+                    AppError::OllamaConnection(e.to_string())
+                }
+            })?;
 
         if !response.status().is_success() {
             return Err(AppError::OllamaConnection(format!(

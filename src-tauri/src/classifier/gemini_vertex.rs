@@ -83,6 +83,12 @@ impl GeminiVertexClassifier {
             .candidates
             .first()
             .ok_or_else(|| AppError::InvalidLlmResponse("no candidates in response".to_string()))?;
+        // 思考トークンで上限を使い切ると、本文が途中で切れたまま返る
+        if candidate.finish_reason.as_deref() == Some("MAX_TOKENS") {
+            return Err(AppError::InvalidLlmResponse(
+                "output truncated by maxOutputTokens".to_string(),
+            ));
+        }
         let text: String = candidate
             .content
             .parts
@@ -111,13 +117,13 @@ impl GeminiVertexClassifier {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::HttpRequest(e.to_string()))?;
+            .map_err(crate::classifier::send_error)?;
 
         if !response.status().is_success() {
-            return Err(AppError::Classifier(format!(
-                "Vertex AI (Gemini) returned status {}",
-                response.status()
-            )));
+            return Err(crate::classifier::status_error(
+                "Vertex AI (Gemini)",
+                response.status(),
+            ));
         }
 
         let parsed: GenerateContentResponse = response
@@ -165,8 +171,11 @@ struct GenerateContentResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Candidate {
     content: Content,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[async_trait]
@@ -291,6 +300,17 @@ mod tests {
         let json = r#"{"candidates":[{"content":{"role":"model"}}]}"#;
         let resp: GenerateContentResponse = serde_json::from_str(json).unwrap();
         assert!(GeminiVertexClassifier::extract_text(&resp).is_err());
+    }
+
+    #[test]
+    fn test_extract_text_truncated_by_max_tokens_errs() {
+        // 思考トークンで上限を使い切ると、途中で切れた本文が返る
+        let json = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"action\":"}]},"finishReason":"MAX_TOKENS"}]}"#;
+        let resp: GenerateContentResponse = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            GeminiVertexClassifier::extract_text(&resp),
+            Err(AppError::InvalidLlmResponse(_))
+        ));
     }
 
     #[test]

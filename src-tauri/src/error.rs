@@ -75,6 +75,10 @@ pub enum AppError {
     #[error("Invalid LLM response: {0}")]
     InvalidLlmResponse(String),
 
+    /// 混雑・レート制限・タイムアウトなど、時間をおけば通りうる LLM の失敗。
+    #[error("LLM temporarily unavailable: {0}")]
+    LlmTransient(String),
+
     #[error("API key not configured for provider: {0}")]
     MissingApiKey(String),
 

@@ -24,6 +24,26 @@ pub(crate) fn build_http_client() -> Result<reqwest::Client, AppError> {
         .map_err(|e| AppError::HttpRequest(e.to_string()))
 }
 
+/// 生成 API の失敗ステータスを AppError にする。429（レート制限）・5xx・529
+/// （Anthropic の過負荷）は時間をおけば通りうるので一時的な失敗として区別する。
+pub(crate) fn status_error(provider: &str, status: reqwest::StatusCode) -> AppError {
+    let message = format!("{provider} returned status {status}");
+    if status.as_u16() == 429 || status.as_u16() == 529 || status.is_server_error() {
+        AppError::LlmTransient(message)
+    } else {
+        AppError::Classifier(message)
+    }
+}
+
+/// 生成 API への送信の失敗を AppError にする。タイムアウトは一時的な失敗。
+pub(crate) fn send_error(e: reqwest::Error) -> AppError {
+    if e.is_timeout() {
+        AppError::LlmTransient(e.to_string())
+    } else {
+        AppError::HttpRequest(e.to_string())
+    }
+}
+
 /// パース失敗時のフォールバック結果を組み立てる。
 /// 生応答のプレビューは char 境界で切り詰める（バイト境界だとマルチバイト応答でパニックする）。
 fn fallback_unclassified(content: &str) -> ClassifyResult {
@@ -202,6 +222,25 @@ mod tests {
         let result = fallback_unclassified("short");
         assert!(matches!(result.action, ClassifyAction::Unclassified));
         assert!(result.reason.contains("short"));
+    }
+
+    #[test]
+    fn test_status_error_marks_rate_limit_and_overload_as_transient() {
+        use reqwest::StatusCode;
+        for code in [429, 500, 502, 503, 504, 529] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(
+                matches!(status_error("X", status), AppError::LlmTransient(_)),
+                "{code}"
+            );
+        }
+        for code in [400, 401, 403, 404] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(
+                matches!(status_error("X", status), AppError::Classifier(_)),
+                "{code}"
+            );
+        }
     }
 
     #[test]
