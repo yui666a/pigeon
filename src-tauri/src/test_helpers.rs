@@ -3,9 +3,11 @@
 //! This module consolidates duplicated setup_db / make_mail / insert_test_mail
 //! helpers that were previously copy-pasted in commands and db test modules.
 
+use crate::db::mails::{row_to_mail_with_assignment, MAIL_COLUMNS_PREFIXED};
 use crate::db::migrations;
+use crate::error::AppError;
 use crate::models::mail::Mail;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 /// Create an in-memory SQLite database with migrations applied and a default test account.
 ///
@@ -107,6 +109,28 @@ pub fn insert_test_mail(conn: &Connection, id: &str, subject: &str) {
         "2026-04-13T10:00:00",
     );
     crate::db::mails::insert_mail(conn, &mail).unwrap();
+}
+
+/// フォルダ内のメールを全件返す（date DESC・割り当て注釈つき）。
+/// 件数の上限が無いため本番には置かない（ADR 0006 決定5。本番は db::mails のページング版を使う）。
+pub fn get_mails_by_account(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+) -> Result<Vec<Mail>, AppError> {
+    // 未分類メールも返す必要があるため LEFT JOIN。割り当てが無い行では
+    // assigned_by / confidence が NULL になり、注釈は None になる
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
+         LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
+         WHERE m.account_id = ?1 AND m.folder = ?2
+         ORDER BY m.date DESC",
+        *MAIL_COLUMNS_PREFIXED
+    ))?;
+    let mails = stmt
+        .query_map(params![account_id, folder], row_to_mail_with_assignment)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(mails)
 }
 
 #[cfg(test)]

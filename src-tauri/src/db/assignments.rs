@@ -218,36 +218,21 @@ pub fn get_unclassified_mails_by_ids(
 }
 
 /// Get mails assigned to a specific project.
+///
+/// 本文込みの全件を返す。AI 要約は案件の全メールを入力にするため上限を持たない。
+/// 一覧表示には `mails::get_thread_page_by_project` を使うこと（ADR 0006 決定5）。
 pub fn get_mails_by_project(conn: &Connection, project_id: &str) -> Result<Vec<Mail>, AppError> {
-    get_mails_by_projects(conn, std::slice::from_ref(&project_id.to_string()))
-}
-
-/// 複数案件（サブツリー展開済み ID 集合）に所属するメールを一括取得する。
-/// 集約表示（`mails::get_threads_by_project`）が選択ノード配下の全メールを
-/// 1クエリで読むために使う。
-pub fn get_mails_by_projects(
-    conn: &Connection,
-    project_ids: &[String],
-) -> Result<Vec<Mail>, AppError> {
-    if project_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = vec!["?"; project_ids.len()].join(",");
     // 割り当て注釈（assigned_by / confidence）は MAIL_COLUMNS の直後に並べ、
     // row_to_mail_with_assignment がオフセットで読む
-    let sql = format!(
+    let mut stmt = conn.prepare(&format!(
         "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
          JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
-         WHERE mpa.project_id IN ({placeholders})
+         WHERE mpa.project_id = ?1
          ORDER BY m.date DESC",
         *MAIL_COLUMNS_PREFIXED
-    );
-    let mut stmt = conn.prepare(&sql)?;
+    ))?;
     let mails = stmt
-        .query_map(
-            rusqlite::params_from_iter(project_ids.iter()),
-            mails::row_to_mail_with_assignment,
-        )?
+        .query_map(params![project_id], mails::row_to_mail_with_assignment)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(mails)
 }
@@ -686,22 +671,6 @@ mod tests {
         let m2 = result.iter().find(|m| m.id == "m2").unwrap();
         assert_eq!(m2.assigned_by.as_deref(), Some("user"));
         assert_eq!(m2.confidence, None);
-    }
-
-    /// 階層案件の集約表示で「正しい」の確定先を、選択中のノードではなく
-    /// メール自身の割り当て先にするため、割り当て先 project_id も載せる
-    #[test]
-    fn test_get_mails_by_projects_carries_assigned_project_id() {
-        let conn = setup_db();
-        create_project(&conn, "parent", "acc1", "Parent");
-        create_project(&conn, "child", "acc1", "Child");
-        insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
-        assign_mail(&conn, "m1", "child", "ai", Some(0.55)).unwrap();
-
-        let result =
-            get_mails_by_projects(&conn, &["parent".to_string(), "child".to_string()]).unwrap();
-
-        assert_eq!(result[0].assigned_project_id.as_deref(), Some("child"));
     }
 
     #[test]

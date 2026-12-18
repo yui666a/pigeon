@@ -534,7 +534,7 @@ mod tests {
 
         persist_sent_local_best_effort(&conn, &account, &outgoing, 100);
 
-        let mails = mails::get_mails_by_account(&conn, "acc1", "Sent").unwrap();
+        let mails = crate::test_helpers::get_mails_by_account(&conn, "acc1", "Sent").unwrap();
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].message_id, "<mid@pigeon.local>");
         assert_eq!(mails[0].uid, 1);

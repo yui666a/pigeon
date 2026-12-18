@@ -2,11 +2,17 @@
 //! - 返信引用（`>` 行・引用ヘッダ以降）は索引の重複を招くため除去する
 //! - 分割は文字数ベース約800文字、段落境界（空行）優先、100文字オーバーラップ
 //! - 各チャンクに件名をプレフィックスとして付与する（件名は強い検索シグナル）
+//! - 件名と索引する本文には上限がある（巨大な 1 通が埋め込みキューを塞がないように）
 
 /// 1チャンクの目標文字数（本文部分。プレフィックスは含まない）
 pub const CHUNK_TARGET_CHARS: usize = 800;
 /// 隣接チャンクとのオーバーラップ文字数
 pub const CHUNK_OVERLAP_CHARS: usize = 100;
+/// 全チャンクに前置する件名の最大文字数
+const SUBJECT_PREFIX_MAX_CHARS: usize = 200;
+/// 1 通のうち索引する本文の最大文字数（引用を除いた先頭から、70 チャンク強）。
+/// 超えた部分はセマンティック検索に掛からないが、全文検索は本文全体を見る
+const INDEXED_BODY_MAX_CHARS: usize = 50_000;
 /// 段落境界を探して切り戻す最大文字数
 const BREAK_LOOKBACK_CHARS: usize = 200;
 
@@ -35,12 +41,13 @@ fn is_quote_block_header(line: &str) -> bool {
 }
 
 pub fn chunk_mail(subject: &str, body_text: Option<&str>) -> Vec<String> {
+    let subject: String = subject.chars().take(SUBJECT_PREFIX_MAX_CHARS).collect();
     let prefix = format!("件名: {}\n", subject);
     let body = body_text.map(remove_quoted_lines).unwrap_or_default();
     if body.trim().is_empty() {
         return vec![format!("件名: {}", subject)];
     }
-    let chars: Vec<char> = body.chars().collect();
+    let chars: Vec<char> = body.chars().take(INDEXED_BODY_MAX_CHARS).collect();
     let mut chunks = Vec::new();
     let mut start = 0usize;
     while start < chars.len() {
@@ -149,6 +156,33 @@ mod tests {
         let chunks = chunk_mail("s", Some(&body));
         let first_body = chunks[0].trim_start_matches("件名: s\n");
         assert_eq!(first_body, "い".repeat(750));
+    }
+
+    #[test]
+    fn test_huge_mail_is_bounded() {
+        // 巨大な 1 通で数万チャンクを作り、後続メールの埋め込みを止めない
+        let subject = "件".repeat(10_000);
+        let body = "あ".repeat(1_000_000);
+        let chunks = chunk_mail(&subject, Some(&body));
+        assert!(chunks.len() <= 80, "{} チャンク", chunks.len());
+        for c in &chunks {
+            assert!(c.chars().count() <= SUBJECT_PREFIX_MAX_CHARS + CHUNK_TARGET_CHARS + 10);
+        }
+    }
+
+    #[test]
+    fn test_huge_subject_is_bounded_without_body() {
+        let chunks = chunk_mail(&"件".repeat(10_000), None);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].chars().count() <= SUBJECT_PREFIX_MAX_CHARS + 10);
+    }
+
+    #[test]
+    fn test_body_limit_is_applied_after_removing_quotes() {
+        // 上限を超える引用の後ろにある本文も索引する
+        let body = format!("{}結論は承認です", "> 引用行\n".repeat(50_000));
+        let chunks = chunk_mail("s", Some(&body));
+        assert_eq!(chunks, vec!["件名: s\n結論は承認です".to_string()]);
     }
 
     #[test]

@@ -4,12 +4,14 @@ pub mod digest;
 pub mod extractor;
 pub mod scanner;
 
+use crate::classifier::factory::build_classifier;
 use crate::classifier::TextGenerator;
 use crate::db::{
     cloud_rules, directories, project_contexts, project_files, project_notes, projects,
 };
 use crate::error::AppError;
 use crate::models::directory::ProjectFileEntry;
+use crate::state::{DbState, SecureStoreState};
 use chrono::Utc;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -21,6 +23,25 @@ pub struct RescanOutcome {
     pub status: String,    // 'ok' | 'missing' | 'inaccessible' | 'error' | 'unlinked'
     pub regenerated: bool, // auto セクションを再生成したか
     pub file_count: usize,
+}
+
+/// ディレクトリの紐付いた案件をすべて再スキャンする。1 件の失敗では止めず、警告を残して続ける。
+/// 紐付けが無ければ SecureStore に触れない（開くだけで数十秒かかるため。ADR 0006 決定 1）。
+pub async fn rescan_all_linked(
+    db: &DbState,
+    secure_store: &SecureStoreState,
+) -> Result<(), AppError> {
+    let project_ids = db.with_conn(directories::list_linked_project_ids)?;
+    if project_ids.is_empty() {
+        return Ok(());
+    }
+    let classifier = build_classifier(db, secure_store.get()?)?;
+    for project_id in project_ids {
+        if let Err(e) = rescan_project(&db.0, classifier.as_ref(), &project_id).await {
+            eprintln!("[warn] startup scan failed for {project_id}: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// 案件ディレクトリの再スキャン一式。
@@ -281,6 +302,29 @@ mod tests {
         async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
             Err(AppError::OllamaConnection("down".to_string()))
         }
+    }
+
+    // --- rescan_all_linked（起動時の一括スキャン） ---
+
+    #[tokio::test]
+    async fn test_rescan_all_does_not_open_the_secure_store_without_links() {
+        let db = DbState(Mutex::new(crate::test_helpers::setup_db()));
+        let store = SecureStoreState::lazy(|| panic!("紐付けが無ければ開かない"));
+        rescan_all_linked(&db, &store).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rescan_all_reports_why_it_could_not_start() {
+        // API キー未設定で黙って打ち切ると、スキャンされない理由が分からない
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbState(setup(&dir.path().to_string_lossy()));
+        db.with_conn(|conn| crate::db::settings::set(conn, "llm_provider", "claude"))
+            .unwrap();
+        let store = SecureStoreState::ready(crate::secure_store::SecureStore::in_memory());
+        assert!(matches!(
+            rescan_all_linked(&db, &store).await,
+            Err(AppError::MissingApiKey(_))
+        ));
     }
 
     fn setup(dir_path: &str) -> Mutex<rusqlite::Connection> {

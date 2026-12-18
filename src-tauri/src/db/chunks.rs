@@ -13,10 +13,13 @@ pub struct PendingChunk {
     pub content: String,
 }
 
+/// チャンクを保存する。分割はロックの外で行うので、その間に削除されたメールには
+/// 何もしない（外部キー違反で埋め込みパス全体を止めない）。
 pub fn insert_chunks(conn: &Connection, mail_id: &str, chunks: &[String]) -> Result<(), AppError> {
     crate::db::tx::with_tx(conn, |conn| {
         let mut stmt = conn.prepare(
-            "INSERT INTO mail_chunks (mail_id, chunk_index, content) VALUES (?1, ?2, ?3)",
+            "INSERT INTO mail_chunks (mail_id, chunk_index, content)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM mails WHERE id = ?1)",
         )?;
         for (i, content) in chunks.iter().enumerate() {
             stmt.execute(params![mail_id, i as i64, content])?;
@@ -126,6 +129,15 @@ mod tests {
     use super::*;
     use crate::db::{accounts, mails};
     use crate::test_helpers::{make_mail, setup_db};
+
+    #[test]
+    fn test_insert_chunks_ignores_mail_deleted_meanwhile() {
+        let conn = setup_db();
+
+        insert_chunks(&conn, "deleted", &["件名: S".to_string()]).unwrap();
+
+        assert_eq!(pending_totals(&conn).unwrap(), (0, 0));
+    }
 
     fn vec_row_count(conn: &Connection) -> i64 {
         conn.query_row("SELECT COUNT(*) FROM vec_chunks", [], |r| r.get(0))

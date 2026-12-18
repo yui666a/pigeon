@@ -34,7 +34,8 @@ pub(crate) async fn access_token(
 /// Vertex AI のモデル呼び出しエンドポイント URL を組み立てる。
 ///
 /// `global` はホスト名が特殊で、`global-aiplatform...` ではなく
-/// `aiplatform.googleapis.com`（プレフィックス無し）になる。それ以外の
+/// `aiplatform.googleapis.com`（プレフィックス無し）になる。マルチリージョンの
+/// `us` / `eu` は `aiplatform.{location}.rep.googleapis.com`。それ以外の
 /// リージョンは `{location}-aiplatform.googleapis.com`。
 pub(crate) fn endpoint_url(
     location: &str,
@@ -43,10 +44,10 @@ pub(crate) fn endpoint_url(
     model: &str,
     method: &str,
 ) -> String {
-    let host = if location == "global" {
-        "aiplatform.googleapis.com".to_string()
-    } else {
-        format!("{location}-aiplatform.googleapis.com")
+    let host = match location {
+        "global" => "aiplatform.googleapis.com".to_string(),
+        "us" | "eu" => format!("aiplatform.{location}.rep.googleapis.com"),
+        _ => format!("{location}-aiplatform.googleapis.com"),
     };
     format!(
         "https://{host}/v1/projects/{project_id}/locations/{location}/publishers/{publisher}/models/{model}:{method}"
@@ -56,6 +57,14 @@ pub(crate) fn endpoint_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_endpoint_url_multi_region_uses_rep_host() {
+        assert_eq!(
+            endpoint_url("eu", "proj", "anthropic", "claude-haiku-5-5", "rawPredict"),
+            "https://aiplatform.eu.rep.googleapis.com/v1/projects/proj/locations/eu/publishers/anthropic/models/claude-haiku-5-5:rawPredict"
+        );
+    }
 
     #[test]
     fn test_endpoint_url_regional_has_region_prefixed_host() {

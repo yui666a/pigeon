@@ -19,6 +19,15 @@ fn row_to_directory(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectDirector
 
 const SELECT_COLS: &str = "id, project_id, path, is_primary, status, last_scanned_at, created_at";
 
+/// ディレクトリが紐付いている案件の ID をすべて返す。
+pub fn list_linked_project_ids(conn: &Connection) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare("SELECT project_id FROM project_directories")?;
+    let ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
 /// 案件にディレクトリを紐付ける。既存の紐付けがあれば置換する。
 /// DELETE+INSERT+SELECT をトランザクションで包み、INSERT が UNIQUE(path) 違反等で
 /// 失敗した場合でも既存の紐付けが失われないようにする（db/project_files.rs の

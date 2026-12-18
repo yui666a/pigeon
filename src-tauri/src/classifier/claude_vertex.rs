@@ -3,7 +3,7 @@ use gcp_auth::CustomServiceAccount;
 use serde::Serialize;
 
 use crate::classifier::anthropic_common::{
-    extract_text, user_messages, MessageParam, MessagesResponse,
+    extract_text, user_messages, MessageParam, MessagesResponse, MAX_TOKENS,
 };
 use crate::classifier::vertex_common;
 use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
@@ -11,7 +11,6 @@ use crate::error::AppError;
 
 /// Vertex 上では anthropic_version はヘッダではなくボディに入れ、値はこの固定文字列。
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
-const MAX_TOKENS: u32 = 1024;
 const PUBLISHER: &str = "anthropic";
 const METHOD: &str = "rawPredict";
 
