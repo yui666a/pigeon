@@ -188,22 +188,34 @@ mod tests {
             &store,
             "claude",
             "http://x:11434",
-            "llama3.1:8b",
-            "claude-sonnet-5",
+            "ollama-x",
+            "claude-x",
             Some("sk-ant-xxx".to_string()),
-            "",
-            "us-east5",
-            "claude-haiku-4-5@20251001",
-            None,
-            "gemini-3.5-flash",
-            "nomic-embed-text",
+            "proj-x",
+            "region-x",
+            "vertex-x",
+            Some("{}".to_string()),
+            "gemini-x",
+            "embed-x",
         )
         .unwrap();
-        let s = load_llm_settings(&conn, &store).unwrap();
-        assert_eq!(s.provider, "claude");
-        assert_eq!(s.claude_model, "claude-sonnet-5");
-        assert!(s.claude_api_key_set);
-        assert_eq!(s.embedding_model, "nomic-embed-text");
+        // 読み書きのキー名が食い違うと既定値が返るので、全項目を既定値と違う値で比べる
+        assert_eq!(
+            load_llm_settings(&conn, &store).unwrap(),
+            LlmSettings {
+                provider: "claude".into(),
+                ollama_endpoint: "http://x:11434".into(),
+                ollama_model: "ollama-x".into(),
+                claude_model: "claude-x".into(),
+                claude_api_key_set: true,
+                vertex_project_id: "proj-x".into(),
+                vertex_location: "region-x".into(),
+                vertex_model: "vertex-x".into(),
+                vertex_sa_json_set: true,
+                gemini_model: "gemini-x".into(),
+                embedding_model: "embed-x".into(),
+            }
+        );
     }
 
     #[test]

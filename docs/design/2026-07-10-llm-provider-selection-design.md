@@ -125,7 +125,7 @@ APIキーを settings（平文DB）に置かないのは AGENTS.md セキュリ�
   ```json
   {
     "model": "claude-haiku-4-5",
-    "max_tokens": 1024,
+    "max_tokens": 8192,
     "system": "<システムプロンプト>",
     "messages": [{ "role": "user", "content": "<ユーザープロンプト>" }]
   }

@@ -23,7 +23,8 @@ fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
 }
 
 /// 保存済みの LLM 設定を既定値込みで読む。設定画面の表示と分類器の構築が
-/// 同じ値を使うよう、キー名と既定値はここだけに書く。
+/// 同じ値を使うよう、既定値はここだけに書く。キー名は `store_llm_settings` の書き込みと
+/// 対になり、往復のテストが全項目の一致を確かめる。
 pub(crate) fn load_llm_settings(
     conn: &Connection,
     store: &SecureStore,
