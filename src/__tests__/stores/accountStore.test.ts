@@ -89,22 +89,6 @@ describe("accountStore", () => {
       expect(useAccountStore.getState().oauthError).toBeNull();
     });
 
-    it("resyncs the reauthenticated account after a successful reauth", async () => {
-      mockInvoke.mockImplementation((cmd: unknown) => {
-        if (cmd === "handle_oauth_callback") return Promise.resolve("acc2");
-        if (cmd === "get_accounts") return Promise.resolve([]);
-        if (cmd === "sync_account") return Promise.resolve(0);
-        return Promise.resolve({ by_project: {}, unclassified: 0 });
-      });
-      useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: "acc2" });
-
-      await useAccountStore
-        .getState()
-        .handleOAuthCallback("pigeon://oauth/callback?code=abc");
-
-      expect(mockInvoke).toHaveBeenCalledWith("sync_account", { accountId: "acc2" });
-    });
-
     it("sets oauthStatus to 'error' when the callback fails", async () => {
       mockInvoke.mockImplementation((cmd: unknown) => {
         if (cmd === "handle_oauth_callback") {

@@ -320,6 +320,34 @@ describe("mailStore", () => {
 
       expect(useMailStore.getState().reauthAccounts).toEqual({ acc2: true });
     });
+
+    it("resyncs the reauthenticated account after a successful reauth", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) => {
+        if (cmd === "handle_oauth_callback") return Promise.resolve("acc2");
+        if (cmd === "get_accounts") return Promise.resolve([]);
+        if (cmd === "sync_account") return Promise.resolve(0);
+        return Promise.resolve({ by_project: {}, unclassified: 0 });
+      });
+      useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: "acc2" });
+
+      await useAccountStore
+        .getState()
+        .handleOAuthCallback("pigeon://oauth/callback?code=abc");
+
+      expect(mockInvoke).toHaveBeenCalledWith("sync_account", { accountId: "acc2" });
+    });
+
+    it("does not sync when a new account is added by OAuth", async () => {
+      mockInvoke.mockResolvedValue([]);
+      useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: null });
+
+      await useAccountStore
+        .getState()
+        .handleOAuthCallback("pigeon://oauth/callback?code=abc");
+
+      expect(useAccountStore.getState().oauthStatus).toBe("success");
+      expect(mockInvoke).not.toHaveBeenCalledWith("sync_account", expect.anything());
+    });
   });
 
   describe("selectThread", () => {

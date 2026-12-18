@@ -6,7 +6,6 @@ import { accountApi } from "../api/accountApi";
 import { errorMessage } from "../api/errors";
 import { isOAuthCallbackUrl } from "../utils/oauthCallback";
 import { useErrorStore } from "./errorStore";
-import { useMailStore } from "./mailStore";
 
 interface AccountState {
   accounts: Account[];
@@ -114,10 +113,7 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     try {
       await accountApi.handleOAuthCallback(url);
       const accounts = await accountApi.fetchAccounts();
-      const reauthAccountId = get().reauthAccountId;
       set({ accounts, oauthStatus: "success", oauthError: null, reauthAccountId: null });
-      // 再認証が済んだアカウントを同期し直す（同期の開始で再認証フラグも下りる）
-      if (reauthAccountId) void useMailStore.getState().syncAccount(reauthAccountId);
     } catch (e) {
       set({ oauthStatus: "error", oauthError: errorMessage(e), reauthAccountId: null });
       useErrorStore.getState().addError(errorMessage(e));

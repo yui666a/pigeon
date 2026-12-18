@@ -725,6 +725,14 @@ function reportBulkResult(result: BulkResult, actionLabel: string): void {
   }
 }
 
+// 再認証が済んだアカウントを同期し直す（成功すれば再ログイン表示も下りる）。accountStore から
+// 呼ばないのは、accountStore が本ストアを import すると循環し、先に accountStore を読み込んだとき
+// 下の subscribe が未初期化の useAccountStore に触れてロードに失敗するため。
+useAccountStore.subscribe((state, prev) => {
+  if (state.oauthStatus !== "success" || prev.oauthStatus === "success") return;
+  if (prev.reauthAccountId) void useMailStore.getState().syncAccount(prev.reauthAccountId);
+});
+
 // アカウントを切り替えたら前アカウントの一覧を即座に空にする。応答待ちの間や取得失敗時に
 // 前アカウントのメールが残ると、そのまま一括操作が「新アカウント × 前アカウントのメール」で
 // 実行されてしまう。進行中の取得も世代を進めて捨てる。
