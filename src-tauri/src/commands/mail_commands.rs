@@ -7,6 +7,7 @@ use crate::usecase::{dispatch, Registry};
 use crate::commands::mail_policy::{plan_archive, plan_delete, ArchivePlan, DeletePlan};
 use crate::db::{accounts, mails};
 use crate::error::AppError;
+use crate::mail_sync::imap_client::ImapCredentials;
 use crate::mail_sync::sync_service;
 use crate::mail_sync::{imap_client, oauth};
 use crate::models::account::{Account, AccountProvider, AuthType};
@@ -166,7 +167,7 @@ async fn backfill_account_locked(
 pub(crate) async fn resolve_imap_credentials(
     account: &Account,
     secure_store: &crate::secure_store::SecureStore,
-) -> Result<(AuthType, String, String), AppError> {
+) -> Result<ImapCredentials, AppError> {
     match account.provider {
         AccountProvider::Google => {
             let mut token_data =
@@ -291,21 +292,12 @@ pub(crate) async fn mark_read_service(
     }
 
     let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
-    let (auth_type, username, credential) =
-        resolve_imap_credentials(&account, secure_store).await?;
+    let credentials = resolve_imap_credentials(&account, secure_store).await?;
 
     // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
     let label = format!("mark_read (mail {mail_id}, uid {})", location.uid);
     run_server_push(background, label, async move {
-        push_flag_remote(
-            &account,
-            &auth_type,
-            &username,
-            &credential,
-            &location,
-            RemoteFlagOp::SetSeen,
-        )
-        .await
+        push_flag_remote(&account, &credentials, &location, RemoteFlagOp::SetSeen).await
     })
     .await
 }
@@ -323,20 +315,11 @@ pub(crate) enum RemoteFlagOp {
 /// バックグラウンド処理の共通本体。AppHandle 非依存）。
 pub(crate) async fn push_flag_remote(
     account: &Account,
-    auth_type: &AuthType,
-    username: &str,
-    credential: &str,
+    credentials: &ImapCredentials,
     location: &ServerLocation,
     op: RemoteFlagOp,
 ) -> Result<(), AppError> {
-    let mut session = imap_client::connect(
-        &account.imap_host,
-        account.imap_port,
-        auth_type,
-        username,
-        credential,
-    )
-    .await?;
+    let mut session = imap_client::connect(account, credentials).await?;
     let store_result = match op {
         RemoteFlagOp::SetSeen => imap_client::store_seen_flag(&mut session, location).await,
         RemoteFlagOp::RemoveSeen => imap_client::remove_seen_flag(&mut session, location).await,
@@ -345,9 +328,7 @@ pub(crate) async fn push_flag_remote(
             imap_client::store_flagged(&mut session, location, false).await
         }
     };
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed: {}", e);
-    }
+    imap_client::close(session).await;
     store_result
 }
 
@@ -363,16 +344,13 @@ fn load_mail_context(
     Ok((account, mail))
 }
 
-/// IMAP 資格情報 (auth_type, username, credential)。
-/// 削除・アーカイブの共通本体（*_inner）では tokio::sync::OnceCell に包んで
-/// 「必要になった時点で一度だけ解決」を表現する（単体は遅延解決、
-/// bulk は解決済みを事前投入して全メールで使い回す）。
-pub(crate) use crate::mail_sync::sync_service::ImapCredentials;
-
 /// delete_mail の本体。単体（delete_mail）と一括（bulk_delete_mails）の
 /// 両方から呼ばれる。サーバー処理（\Deleted + EXPUNGE）を同期的に実行し、
 /// 成功した場合のみローカル DB から行を削除する（既読と違い楽観更新しない。
 /// 案件割り当て等は CASCADE で消える）。
+///
+/// `creds` を OnceCell で受けるのは「必要になった時点で一度だけ解決」を表すため
+/// （単体は遅延解決、bulk は解決済みを事前投入して全メールで使い回す）。
 pub(crate) async fn delete_mail_inner(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
@@ -384,18 +362,10 @@ pub(crate) async fn delete_mail_inner(
     let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
 
     if plan_delete(&location.folder, location.uid_confirmed) == DeletePlan::Server {
-        let (auth_type, username, credential) = creds
+        let credentials = creds
             .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
             .await?;
-        imap_client::delete_message_remote(
-            &account.imap_host,
-            account.imap_port,
-            auth_type,
-            username,
-            credential,
-            &location,
-        )
-        .await?;
+        imap_client::delete_message_remote(account, credentials, &location).await?;
     }
 
     // サーバー成功後にのみローカルへ反映する（設計書「エラー・順序の原則」）
@@ -454,19 +424,10 @@ pub(crate) async fn archive_mail_inner(
             ArchivePlan::CopyThenDelete(dest) => Some(dest.as_str()),
             _ => None,
         };
-        let (auth_type, username, credential) = creds
+        let credentials = creds
             .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
             .await?;
-        imap_client::archive_message_remote(
-            &account.imap_host,
-            account.imap_port,
-            auth_type,
-            username,
-            credential,
-            &location,
-            copy_dest,
-        )
-        .await?;
+        imap_client::archive_message_remote(account, credentials, &location, copy_dest).await?;
     }
 
     state.with_conn(|conn| mails::update_folder(conn, mail_id, "Archive"))

@@ -54,8 +54,7 @@ pub(crate) async fn set_flagged_service(
     }
 
     let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
-    let (auth_type, username, credential) =
-        resolve_imap_credentials(&account, secure_store).await?;
+    let credentials = resolve_imap_credentials(&account, secure_store).await?;
 
     let op = if flagged {
         RemoteFlagOp::SetFlagged
@@ -64,7 +63,7 @@ pub(crate) async fn set_flagged_service(
     };
     let label = format!("set_flagged (mail {mail_id}, uid {})", location.uid);
     run_server_push(background, label, async move {
-        push_flag_remote(&account, &auth_type, &username, &credential, &location, op).await
+        push_flag_remote(&account, &credentials, &location, op).await
     })
     .await
 }
@@ -109,20 +108,11 @@ pub(crate) async fn mark_unread_service(
     }
 
     let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
-    let (auth_type, username, credential) =
-        resolve_imap_credentials(&account, secure_store).await?;
+    let credentials = resolve_imap_credentials(&account, secure_store).await?;
 
     let label = format!("mark_unread (mail {mail_id}, uid {})", location.uid);
     run_server_push(background, label, async move {
-        push_flag_remote(
-            &account,
-            &auth_type,
-            &username,
-            &credential,
-            &location,
-            RemoteFlagOp::RemoveSeen,
-        )
-        .await
+        push_flag_remote(&account, &credentials, &location, RemoteFlagOp::RemoveSeen).await
     })
     .await
 }
