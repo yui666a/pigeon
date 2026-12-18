@@ -84,6 +84,10 @@ pub enum AppError {
     #[error("SMTP error: {0}")]
     Smtp(String),
 
+    /// ブロッキング用スレッドの処理が panic などで結果を返さずに終わった
+    #[error("Background task failed: {0}")]
+    BackgroundTask(String),
+
     /// 送信を打ち切ったが、相手に届いたかが分からない。フロントはこの表示文の
     /// 先頭（"Send outcome unknown"）で見分け、ワンクリックの再送を止める
     #[error("Send outcome unknown: {0}")]
