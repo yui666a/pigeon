@@ -2,7 +2,7 @@
 
 ## ステータス
 
-進行中（2026-07-14 起草）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）と 5-1（MCP server driver）は実装済み。4-5 は async UseCase 対応と、`classify_batch` / `sync_account` の bus 載せ替えまで実装済み。残りは D13 の基準に当たる command の載せ替え（#275）、5-2（承認キューの UI）、5-3（常駐エージェント）。
+進行中（2026-07-14 起草）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）と 5-1（MCP server driver）は実装済み。4-5 も実装済みで、D13 の基準に当たる command はすべてバスに載っている。残りは 5-2（承認キューの UI）、5-3（常駐エージェント）。
 
 `Driver` は `Ui` / `CliInteractive` / `CliAutomated` / `Mcp` / `Agent` の 5 バリアントを持つ。CLI（`pigeon-cli`）は stdin が端末かどうかで `CliInteractive` / `CliAutomated` を選ぶ。Sensitive は `Ui` では実行し、`CliInteractive` では端末で人の確認を取ってから実行し、`CliAutomated` / `Mcp` / `Agent` では承認キューに積む。
 

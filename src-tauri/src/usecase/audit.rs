@@ -29,6 +29,7 @@ impl AuditEntry {
 
 /// 利用者が書いた本文や、下書きの宛先・件名のキー。切り詰めでは短い値が全文残るため、
 /// 文字数だけにする。`subject` は足さない。送信の監査で、何を送ったかの手がかりになる。
+/// 外部画像の URL（`urls`）は、受信者ごとのトークンを含みうるので件数だけにする。
 const CONTENT_KEYS: &[&str] = &[
     "body_text",
     "body_html",
@@ -40,6 +41,7 @@ const CONTENT_KEYS: &[&str] = &[
     "draft_subject",
     "email",
     "account_name",
+    "urls",
 ];
 
 /// 利用者が入力した URL のキー。ユーザー名・パスワードやトークンを含みうるので、
@@ -98,6 +100,9 @@ pub fn summarize_input(input: &Value) -> String {
                             }
                             Value::String(s) if HOST_KEYS.contains(&k.as_str()) => {
                                 truncate_values(&Value::String(plain_host_only(s)))
+                            }
+                            Value::Array(items) if CONTENT_KEYS.contains(&k.as_str()) => {
+                                Value::String(format!("（{} 件）", items.len()))
                             }
                             other => truncate_values(other),
                         };

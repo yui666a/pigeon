@@ -54,14 +54,6 @@ const OFF_BUS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// 基準ではバスに載せるが、まだ載せていない command（#275）。減らすだけで、足さない。
-const PENDING: &[&str] = &[
-    "backfill_account",
-    "list_attachments",
-    "get_inline_images",
-    "fetch_external_images",
-];
-
 fn read_source(relative: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
@@ -132,7 +124,6 @@ fn test_every_command_is_on_the_bus_or_has_a_reason_not_to_be() {
     let explained: BTreeSet<String> = OFF_BUS
         .iter()
         .flat_map(|(_, names)| names.iter())
-        .chain(PENDING)
         .map(|name| name.to_string())
         .collect();
     assert_eq!(

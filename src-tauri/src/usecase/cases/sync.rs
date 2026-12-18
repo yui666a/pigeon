@@ -4,7 +4,7 @@
 //! payload のキー（account_id / done / total）は frontend の
 //! `SyncProgress` 型（src/types/events.ts）と一致させること。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::context::Ctx;
 use crate::credentials::resolve_imap_credentials;
@@ -124,8 +124,109 @@ fn sync_progress_payload(account_id: &str, done: usize, total: usize) -> serde_j
     })
 }
 
+/// 1 回の遡りで取得する上限。画面が指定する件数（Sidebar.tsx の BACKFILL_LIMIT）と同じ。
+/// MCP からも呼べるので、INBOX 全体の取得を 1 回で始められないようにする。
+const MAX_BACKFILL: u32 = 5000;
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct BackfillAccountInput {
+    pub account_id: String,
+    /// 取得する最大件数。5000 を超える値は 5000 として扱う。続きは、exhausted が true に
+    /// なるまで繰り返し呼んで取得する。
+    ///
+    /// fetched が 0 で exhausted が false なら、起点になるメールが無いか、同期中である。
+    /// 繰り返しても進まないので、先に sync_account を呼ぶ。一度も同期していない
+    /// アカウントでは、サーバーにメールがあっても exhausted が true になる。
+    #[serde(deserialize_with = "capped_backfill_limit")]
+    pub limit: u32,
+}
+
+/// 入力を読むときに切り詰めるのは、上限の適用を実行側で忘れないようにするため。
+fn capped_backfill_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.min(MAX_BACKFILL))
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackfillOutcome {
+    pub fetched: u32,
+    /// true なら、これ以上サーバーに遡れる古いメールが無い
+    pub exhausted: bool,
+}
+
+/// 手元で最も古いメール（INBOX）より前のメールを、新しい→古いの順に最大 limit 件
+/// サーバーから取得する。SyncLocks は通常の同期と共有し、同じアカウントの同期と
+/// 同時に走らせない。
+pub struct BackfillAccountUseCase;
+
+#[async_trait::async_trait]
+impl UseCase for BackfillAccountUseCase {
+    type Input = BackfillAccountInput;
+    type Output = BackfillOutcome;
+
+    fn name(&self) -> &'static str {
+        "backfill_account"
+    }
+
+    fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
+        Ok(Risk::Reversible)
+    }
+
+    async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
+        let Some(running) = ctx.sync_locks().try_begin(&input.account_id) else {
+            return Ok(BackfillOutcome {
+                fetched: 0,
+                exhausted: false,
+            });
+        };
+        let result = backfill_locked(&input, ctx).await;
+        release_and_resend_new_mail(running, &input.account_id, ctx);
+        result
+    }
+}
+
+async fn backfill_locked(
+    input: &BackfillAccountInput,
+    ctx: &Ctx<'_>,
+) -> Result<BackfillOutcome, AppError> {
+    let account_id = input.account_id.as_str();
+    let secure_store = ctx.secure_store()?;
+    let account = ctx.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let result = sync_service::backfill_account(
+        ctx.db(),
+        &account,
+        || resolve_imap_credentials(&account, secure_store),
+        input.limit,
+        |done, total| {
+            // sync-progress と分けるのは、同じアカウントの同期の進捗と区別するため
+            ctx.progress().emit(
+                "backfill-progress",
+                &sync_progress_payload(account_id, done, total),
+            );
+        },
+    )
+    .await?;
+    Ok(BackfillOutcome {
+        fetched: result.fetched as u32,
+        exhausted: result.exhausted,
+    })
+}
+
+/// 同期のロックを手放す。ロック中に届いた IDLE の新着検知は同期を走らせられなかったので、
+/// 手放した後に検知を送り直してフロントに同期させる。
+fn release_and_resend_new_mail(running: SyncLockGuard<'_>, account_id: &str, ctx: &Ctx) {
+    let missed = running.take_rerun() == Some(true);
+    drop(running);
+    if missed {
+        ctx.progress().emit(
+            "new-mail-detected",
+            &serde_json::json!({ "account_id": account_id }),
+        );
+    }
+}
+
 pub fn register_sync_cases(registry: &mut Registry) {
     registry.register(SyncAccountUseCase);
+    registry.register(BackfillAccountUseCase);
 }
 
 #[cfg(test)]
@@ -165,6 +266,112 @@ mod tests {
             .expect("run");
         assert_eq!(out, 0);
         assert_eq!(running.take_rerun(), Some(true));
+    }
+
+    #[test]
+    fn test_backfill_limit_is_capped() {
+        for (requested, expected) in [(100, 100), (5000, 5000), (5001, 5000), (u32::MAX, 5000)] {
+            let input: BackfillAccountInput = serde_json::from_value(
+                serde_json::json!({ "account_id": "a", "limit": requested }),
+            )
+            .expect("deserialize");
+            assert_eq!(input.limit, expected, "{requested}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backfill_during_a_sync_returns_at_once() {
+        let (db, pending, batches, sync_locks) = build_states();
+        let running = sync_locks.try_begin("acc1").expect("begin");
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
+
+        let out = BackfillAccountUseCase
+            .run(
+                BackfillAccountInput {
+                    account_id: "acc1".into(),
+                    limit: 100,
+                },
+                &ctx,
+            )
+            .await
+            .expect("run");
+
+        // まだ遡れるかもしれないので、尽きたとは言わない
+        assert_eq!(
+            out,
+            BackfillOutcome {
+                fetched: 0,
+                exhausted: false
+            }
+        );
+        assert_eq!(running.take_rerun(), None, "同期の再実行は求めない");
+    }
+
+    #[tokio::test]
+    async fn test_failed_backfill_releases_the_lock_and_resends_missed_mail() {
+        use crate::state::SecureStoreState;
+
+        let (db, pending, batches, _) = build_states();
+        // 初期化の処理は 'static を求めるので、ロックを共有するには leak する
+        let sync_locks: &'static SyncLocks = Box::leak(Box::new(SyncLocks::new()));
+        // 遡っている最中に IDLE の新着が届き、その後で失敗する
+        let store = SecureStoreState::lazy(|| {
+            assert!(sync_locks.begin_or_request_rerun("acc1", true).is_none());
+            Err(AppError::Stronghold("keychain denied".into()))
+        });
+        let sink = crate::usecase::progress::RecordingProgressSink::new();
+        let ctx = Ctx::new(&db, &store, &pending, &batches, sync_locks).with_progress(&sink);
+
+        BackfillAccountUseCase
+            .run(
+                BackfillAccountInput {
+                    account_id: "acc1".into(),
+                    limit: 100,
+                },
+                &ctx,
+            )
+            .await
+            .expect_err("SecureStore を開けない");
+
+        assert!(sync_locks.try_begin("acc1").is_some());
+        let events = sink.events.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "new-mail-detected");
+    }
+
+    #[test]
+    fn test_new_mail_detected_during_backfill_is_sent_again_after_the_lock_is_released() {
+        /// 通知を受けた時点で、同じアカウントの同期を始められたか
+        struct Probe<'a>(&'a SyncLocks, Mutex<Vec<(String, serde_json::Value, bool)>>);
+        impl crate::usecase::ProgressSink for Probe<'_> {
+            fn emit(&self, event: &str, payload: &serde_json::Value) {
+                let can_sync = self.0.try_begin("acc1").is_some();
+                self.1
+                    .lock()
+                    .expect("lock")
+                    .push((event.into(), payload.clone(), can_sync));
+            }
+        }
+
+        // 通知を求めない再実行要求（画面からの同期）では送らない
+        for (requested_by_idle, expected) in [(true, 1), (false, 0)] {
+            let (db, pending, batches, sync_locks) = build_states();
+            let probe = Probe(&sync_locks, Mutex::new(Vec::new()));
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks).with_progress(&probe);
+            let running = sync_locks.try_begin("acc1").expect("begin");
+            assert!(sync_locks
+                .begin_or_request_rerun("acc1", requested_by_idle)
+                .is_none());
+
+            release_and_resend_new_mail(running, "acc1", &ctx);
+
+            let events = probe.1.lock().expect("lock");
+            assert_eq!(events.len(), expected);
+            for event in events.iter() {
+                let payload = serde_json::json!({ "account_id": "acc1" });
+                assert_eq!(event, &("new-mail-detected".to_string(), payload, true));
+            }
+        }
     }
 
     #[tokio::test]

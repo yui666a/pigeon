@@ -43,11 +43,11 @@ MailBody 描画
 
 ### バックエンド（Rust）
 
-`src-tauri/src/commands/remote_image_commands.rs`
+`src-tauri/src/usecase/cases/remote_image.rs`
 
 ```rust
-#[tauri::command]
-pub async fn fetch_external_images(urls: Vec<String>) -> Result<Vec<FetchedImage>, AppError>
+// dispatch バス経由（Sensitive・UI 専用。ADR 0004 D13）。監査ログには URL を残さず件数だけにする
+pub struct FetchExternalImagesUseCase; // urls: Vec<String> -> Vec<FetchedImage>
 // FetchedImage { url: String, data_uri: String }
 ```
 

@@ -1,13 +1,13 @@
 use tauri::{AppHandle, Emitter, State};
 
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+use crate::commands::bus;
 use crate::context::Ctx;
+use crate::usecase::cases::sync::BackfillOutcome;
 use crate::usecase::{dispatch, Registry};
 
-use crate::credentials::resolve_imap_credentials;
-use crate::db::{accounts, mails};
+use crate::db::mails;
 use crate::error::AppError;
-use crate::mail_sync::sync_service;
 use crate::models::mail::{ThreadPage, UnreadCounts};
 use crate::state::{DbState, SecureStoreState, SyncLocks};
 
@@ -72,89 +72,16 @@ pub async fn sync_account(
     Ok(count)
 }
 
-/// backfill-progress イベントの payload。sync-progress とは別イベントにしている
-/// （同一アカウントで通常同期とバックフィルの進捗が同時に UI へ届くと区別できないため）。
-#[derive(Clone, serde::Serialize)]
-struct BackfillProgressEvent {
-    account_id: String,
-    done: usize,
-    total: usize,
-}
-
-/// backfill_account の戻り値。exhausted が true なら、これ以上サーバーに
-/// 遡れる古いメールがないことをフロントに伝える（ボタン無効化の判定に使う）。
-#[derive(Clone, serde::Serialize)]
-pub struct BackfillOutcome {
-    pub fetched: u32,
-    pub exhausted: bool,
-}
-
-/// ローカル最古メール（INBOX）より古いメールを、新しい→古いの順に最大 limit 件
-/// 遡ってサーバーから取得する（バックログ項目8）。SyncLocks は通常同期と共有し、
-/// 同一アカウントの同期・バックフィルが同時に走ることを防ぐ。
+/// 手元で最も古いメール（INBOX）より前のメールを、最大 limit 件までサーバーから取得する。
+/// 処理本体は BackfillAccountUseCase（usecase/cases/sync.rs）。
 #[tauri::command]
 pub async fn backfill_account(
     app: AppHandle,
-    state: State<'_, DbState>,
-    secure_store: State<'_, SecureStoreState>,
-    sync_locks: State<'_, SyncLocks>,
     account_id: String,
     limit: u32,
 ) -> Result<BackfillOutcome, AppError> {
-    let Some(running) = sync_locks.try_begin(&account_id) else {
-        return Ok(BackfillOutcome {
-            fetched: 0,
-            exhausted: false,
-        });
-    };
-    let result =
-        backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await;
-    // バックフィル中に届いた IDLE の新着検知は同期を走らせられなかったので、
-    // 解放後に検知を送り直してフロントに同期させる
-    if running.take_rerun() == Some(true) {
-        drop(running);
-        let _ = app.emit(
-            "new-mail-detected",
-            crate::mail_sync::idle::NewMailEvent {
-                account_id: account_id.clone(),
-            },
-        );
-    }
-    result
-}
-
-/// backfill_account のロック取得後の本体。バックフィルのドメインロジックは
-/// mail_sync::sync_service に委譲し、ここでは資格情報解決の注入と
-/// backfill-progress イベントの emit、BackfillOutcome への変換のみを行う。
-async fn backfill_account_locked(
-    app: &AppHandle,
-    state: &DbState,
-    secure_store: &crate::secure_store::SecureStore,
-    account_id: &str,
-    limit: u32,
-) -> Result<BackfillOutcome, AppError> {
-    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
-    let result = sync_service::backfill_account(
-        state,
-        &account,
-        || resolve_imap_credentials(&account, secure_store),
-        limit,
-        |done, total| {
-            let _ = app.emit(
-                "backfill-progress",
-                BackfillProgressEvent {
-                    account_id: account_id.to_string(),
-                    done,
-                    total,
-                },
-            );
-        },
-    )
-    .await?;
-    Ok(BackfillOutcome {
-        fetched: result.fetched as u32,
-        exhausted: result.exhausted,
-    })
+    let input = serde_json::json!({ "account_id": account_id, "limit": limit });
+    bus::dispatch(&app, "backfill_account", input).await
 }
 
 /// メールを既読にする。DB は即時更新し、IMAP への \Seen 反映は
