@@ -135,22 +135,71 @@ pub fn list_projects_with_directories(
     Ok(rows)
 }
 
-/// 自分+全子孫の ID を深い順（depth DESC）で返す。
-/// 深い順は delete_project の葉先行削除の前提（FK CASCADE の再帰上限を踏まない）。
-/// 存在しない id は空 Vec（呼び出し側で ProjectNotFound にする）。
-pub fn subtree_ids(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
-    let mut stmt = conn.prepare(
+/// サブツリーのどこまでを含めるか。
+enum Subtree {
+    /// 全子孫。削除・アーカイブ・件数のように、案件そのものを扱う操作に使う
+    Whole,
+    /// 画面に出す範囲。アーカイブ済みのノードで枝を切る（その配下も含めない）。
+    /// 起点の案件は、アーカイブ済みでも含める
+    Visible,
+}
+
+/// 案件のサブツリーを `subtree(id, depth)` として定義する CTE。`root_param` は起点の
+/// 案件 ID のバインド番号。サブツリーの展開は必ずこれを使う（写しを作ると、一覧と検索で
+/// アーカイブの扱いが食い違う）。
+fn subtree_cte(root_param: usize, subtree: Subtree) -> String {
+    let descend_into = match subtree {
+        Subtree::Whole => "",
+        // 等号で書くと、SQLite が idx_projects_parent を使わず、検索のたびに案件の表全体から
+        // 一時索引を作る
+        Subtree::Visible => "WHERE NOT p.is_archived",
+    };
+    format!(
         "WITH RECURSIVE subtree(id, depth) AS (
-             SELECT id, 0 FROM projects WHERE id = ?1
+             SELECT id, 0 FROM projects WHERE id = ?{root_param}
              UNION ALL
              SELECT p.id, s.depth + 1 FROM projects p JOIN subtree s ON p.parent_id = s.id
-         )
-         SELECT id FROM subtree ORDER BY depth DESC, id",
-    )?;
+             {descend_into}
+         )"
+    )
+}
+
+fn query_subtree_ids(
+    conn: &Connection,
+    id: &str,
+    subtree: Subtree,
+) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare(&format!(
+        "{} SELECT id FROM subtree ORDER BY depth DESC, id",
+        subtree_cte(1, subtree)
+    ))?;
     let ids = stmt
         .query_map(params![id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(ids)
+}
+
+/// 自分+全子孫の ID を深い順（depth DESC）で返す。
+/// 深い順は delete_project の葉先行削除の前提（FK CASCADE の再帰上限を踏まない）。
+/// 存在しない id は空 Vec（呼び出し側で ProjectNotFound にする）。
+pub fn subtree_ids(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
+    query_subtree_ids(conn, id, Subtree::Whole)
+}
+
+/// 案件を選んだときに表示するメールの範囲（`Subtree::Visible`）の案件 ID。
+/// 存在しない id は空 Vec。
+pub fn visible_subtree_ids(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
+    query_subtree_ids(conn, id, Subtree::Visible)
+}
+
+/// 案件内検索の WHERE 述語。範囲は一覧（`visible_subtree_ids`）と同じ。
+/// `?N`（案件 ID）が NULL なら常に真で、指定時は未分類メールを含めない。
+/// 呼び出し側のクエリは mail_project_assignments を `mpa` として結合しておくこと。
+pub(crate) fn scope_predicate(param_num: usize) -> String {
+    format!(
+        "(?{param_num} IS NULL OR mpa.project_id IN ({} SELECT id FROM subtree))",
+        subtree_cte(param_num, Subtree::Visible)
+    )
 }
 
 /// ルート→自ノード順の祖先パス（自分を含む）。
@@ -327,12 +376,11 @@ pub fn build_effective_context(
 /// サブツリー配下の所属メール数（削除確認ダイアログ用）。
 pub fn count_subtree_mails(conn: &Connection, id: &str) -> Result<u32, AppError> {
     let count: u32 = conn.query_row(
-        "WITH RECURSIVE subtree(id) AS (
-             SELECT id FROM projects WHERE id = ?1
-             UNION ALL
-             SELECT p.id FROM projects p JOIN subtree s ON p.parent_id = s.id
-         )
-         SELECT COUNT(*) FROM mail_project_assignments WHERE project_id IN (SELECT id FROM subtree)",
+        &format!(
+            "{} SELECT COUNT(*) FROM mail_project_assignments
+             WHERE project_id IN (SELECT id FROM subtree)",
+            subtree_cte(1, Subtree::Whole)
+        ),
         params![id],
         |r| r.get(0),
     )?;
@@ -1058,6 +1106,45 @@ mod tests {
             rows[0].directory.as_ref().unwrap().path,
             "/tmp/primary",
             "主ディレクトリだけを返す"
+        );
+    }
+
+    #[test]
+    fn test_search_scope_is_evaluated_once_per_query() {
+        // 相関サブクエリになると、サブツリーの展開がメールの行ごとに走る
+        // 計画の文言は SQLite の版で変わりうる。SQLite は rusqlite に同梱されているので、
+        // 落ちるとすれば依存を上げたとき。文言だけの違いなら期待値を直す
+        let conn = setup_db();
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN
+                 SELECT m.id FROM fts_mails fts
+                 JOIN mails m ON fts.mail_id = m.id
+                 LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
+                 WHERE fts_mails MATCH 'abc' AND {}",
+                scope_predicate(1)
+            ))
+            .unwrap()
+            .query_map(params!["root"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        assert!(
+            plan.iter().any(|step| step.starts_with("LIST SUBQUERY")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("CORRELATED")),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.contains("idx_projects_parent")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("AUTOMATIC")),
+            "{plan:#?}"
         );
     }
 
