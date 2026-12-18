@@ -17,14 +17,13 @@ pub async fn bulk_delete_mails(
     pending: State<'_, PendingClassifications>,
     batches: State<'_, ClassifyBatches>,
     sync_locks: State<'_, SyncLocks>,
-    account_id: String,
     mail_ids: Vec<String>,
 ) -> Result<BulkResult, AppError> {
     let ctx = Ctx::new(&state, &secure_store, &pending, &batches, &sync_locks);
     let out = dispatch(
         &registry,
         "bulk_delete_mails",
-        serde_json::json!({ "account_id": account_id, "mail_ids": mail_ids }),
+        serde_json::json!({ "mail_ids": mail_ids }),
         &ctx,
     )
     .await?;
@@ -43,14 +42,13 @@ pub async fn bulk_archive_mails(
     pending: State<'_, PendingClassifications>,
     batches: State<'_, ClassifyBatches>,
     sync_locks: State<'_, SyncLocks>,
-    account_id: String,
     mail_ids: Vec<String>,
 ) -> Result<BulkResult, AppError> {
     let ctx = Ctx::new(&state, &secure_store, &pending, &batches, &sync_locks);
     let out = dispatch(
         &registry,
         "bulk_archive_mails",
-        serde_json::json!({ "account_id": account_id, "mail_ids": mail_ids }),
+        serde_json::json!({ "mail_ids": mail_ids }),
         &ctx,
     )
     .await?;

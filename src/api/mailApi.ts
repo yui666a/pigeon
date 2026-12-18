@@ -33,23 +33,23 @@ export const mailApi = {
   backfillAccount: (accountId: string, limit: number) =>
     invokeCommand<BackfillOutcome>("backfill_account", { accountId, limit }),
 
-  markRead: (accountId: string, mailId: string) =>
-    invokeCommand<void>("mark_read", { accountId, mailId }),
+  markRead: (mailId: string) =>
+    invokeCommand<void>("mark_read", { mailId }),
 
-  markUnread: (accountId: string, mailId: string) =>
-    invokeCommand<void>("mark_unread", { accountId, mailId }),
+  markUnread: (mailId: string) =>
+    invokeCommand<void>("mark_unread", { mailId }),
 
-  setFlagged: (accountId: string, mailId: string, flagged: boolean) =>
-    invokeCommand<void>("set_flagged", { accountId, mailId, flagged }),
+  setFlagged: (mailId: string, flagged: boolean) =>
+    invokeCommand<void>("set_flagged", { mailId, flagged }),
 
-  deleteMail: (accountId: string, mailId: string) =>
-    invokeCommand<void>("delete_mail", { accountId, mailId }),
+  deleteMail: (mailId: string) =>
+    invokeCommand<void>("delete_mail", { mailId }),
 
-  archiveMail: (accountId: string, mailId: string) =>
-    invokeCommand<void>("archive_mail", { accountId, mailId }),
+  archiveMail: (mailId: string) =>
+    invokeCommand<void>("archive_mail", { mailId }),
 
-  unarchiveMail: (accountId: string, mailId: string) =>
-    invokeCommand<void>("unarchive_mail", { accountId, mailId }),
+  unarchiveMail: (mailId: string) =>
+    invokeCommand<void>("unarchive_mail", { mailId }),
 
   fetchUnreadCounts: (accountId: string) =>
     invokeCommand<UnreadCounts>("get_unread_counts", { accountId }),
@@ -57,11 +57,11 @@ export const mailApi = {
   fetchUnclassifiedThreads: (accountId: string, limit: number, offset: number) =>
     invokeCommand<ThreadPage>("get_unclassified_threads", { accountId, limit, offset }),
 
-  bulkDeleteMails: (accountId: string, mailIds: string[]) =>
-    invokeCommand<BulkResult>("bulk_delete_mails", { accountId, mailIds }),
+  bulkDeleteMails: (mailIds: string[]) =>
+    invokeCommand<BulkResult>("bulk_delete_mails", { mailIds }),
 
-  bulkArchiveMails: (accountId: string, mailIds: string[]) =>
-    invokeCommand<BulkResult>("bulk_archive_mails", { accountId, mailIds }),
+  bulkArchiveMails: (mailIds: string[]) =>
+    invokeCommand<BulkResult>("bulk_archive_mails", { mailIds }),
 
   bulkMoveMails: (mailIds: string[], projectId: string) =>
     invokeCommand<BulkResult>("bulk_move_mails", { mailIds, projectId }),

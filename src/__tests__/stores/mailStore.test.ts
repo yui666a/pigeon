@@ -306,7 +306,6 @@ describe("mailStore", () => {
       useMailStore.getState().selectMail(mail);
 
       expect(mockInvoke).toHaveBeenCalledWith("mark_read", {
-        accountId: "acc1",
         mailId: "m1",
       });
       expect(useMailStore.getState().selectedMail?.is_read).toBe(true);
@@ -347,7 +346,6 @@ describe("mailStore", () => {
       useMailStore.getState().selectThread(thread);
 
       expect(mockInvoke).toHaveBeenCalledWith("mark_read", {
-        accountId: "acc1",
         mailId: "m2",
       });
       expect(useMailStore.getState().selectedThread?.mails[1].is_read).toBe(true);
@@ -637,7 +635,6 @@ describe("mailStore", () => {
       await useMailStore.getState().deleteMail(m1);
 
       expect(mockInvoke).toHaveBeenCalledWith("delete_mail", {
-        accountId: "acc1",
         mailId: "m1",
       });
       const s = useMailStore.getState();
@@ -776,7 +773,6 @@ describe("mailStore", () => {
       await useMailStore.getState().archiveMail(m1);
 
       expect(mockInvoke).toHaveBeenCalledWith("archive_mail", {
-        accountId: "acc1",
         mailId: "m1",
       });
       const s = useMailStore.getState();
@@ -848,7 +844,6 @@ describe("mailStore", () => {
       await useMailStore.getState().toggleFlagged(m1);
 
       expect(mockInvoke).toHaveBeenCalledWith("set_flagged", {
-        accountId: "acc1",
         mailId: "m1",
         flagged: true,
       });
@@ -867,7 +862,6 @@ describe("mailStore", () => {
       await useMailStore.getState().toggleFlagged(m1);
 
       expect(mockInvoke).toHaveBeenCalledWith("set_flagged", {
-        accountId: "acc1",
         mailId: "m1",
         flagged: false,
       });
@@ -903,7 +897,6 @@ describe("mailStore", () => {
       await useMailStore.getState().markMailUnread(m1);
 
       expect(mockInvoke).toHaveBeenCalledWith("mark_unread", {
-        accountId: "acc1",
         mailId: "m1",
       });
       const s = useMailStore.getState();
@@ -966,7 +959,6 @@ describe("mailStore", () => {
       await useMailStore.getState().unarchiveMail(m1);
 
       expect(mockInvoke).toHaveBeenCalledWith("unarchive_mail", {
-        accountId: "acc1",
         mailId: "m1",
       });
       const s = useMailStore.getState();
@@ -1021,7 +1013,6 @@ describe("mailStore", () => {
       const result = await useMailStore.getState().bulkDeleteMails("acc1", ["m1", "m2"]);
 
       expect(mockInvoke).toHaveBeenCalledWith("bulk_delete_mails", {
-        accountId: "acc1",
         mailIds: ["m1", "m2"],
       });
       expect(result).toEqual({ succeeded: ["m1", "m2"], failed: [] });
@@ -1069,7 +1060,6 @@ describe("mailStore", () => {
       await useMailStore.getState().bulkArchiveMails("acc1", ["m1"]);
 
       expect(mockInvoke).toHaveBeenCalledWith("bulk_archive_mails", {
-        accountId: "acc1",
         mailIds: ["m1"],
       });
     });
