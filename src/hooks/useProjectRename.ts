@@ -7,6 +7,7 @@ export function useProjectRename(projects: Project[]) {
   const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const submittingIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (renamingProjectId && renameInputRef.current) {
@@ -23,8 +24,15 @@ export function useProjectRename(projects: Project[]) {
   };
 
   const submitRename = async () => {
+    // Enter の送信中に blur でも呼ばれる
+    if (renamingProjectId && submittingIdRef.current === renamingProjectId) return;
     if (renamingProjectId && renameValue.trim()) {
-      await updateProject(renamingProjectId, renameValue.trim());
+      submittingIdRef.current = renamingProjectId;
+      try {
+        await updateProject(renamingProjectId, renameValue.trim());
+      } finally {
+        submittingIdRef.current = null;
+      }
     }
     setRenamingProjectId(null);
     setRenameValue("");

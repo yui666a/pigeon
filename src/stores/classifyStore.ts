@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { classifyApi } from "../api/classifyApi";
 import { errorMessage } from "../api/errors";
 import { useErrorStore } from "./errorStore";
+import { useAccountStore } from "./accountStore";
 import { useMailStore } from "./mailStore";
 import { useProjectStore } from "./projectStore";
 import type {
@@ -140,6 +141,9 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
         return;
       }
       set({ pendingProposal: null });
+      // 承認でメールが新案件へ移るため、未読バッジを取り直す
+      const selectedAccountId = useAccountStore.getState().selectedAccountId;
+      if (selectedAccountId) void useMailStore.getState().fetchUnreadCounts(selectedAccountId);
       const accountId = get()._accountId;
       if (accountId) await runBatch(accountId); // 新案件込みで続きから再開
     },

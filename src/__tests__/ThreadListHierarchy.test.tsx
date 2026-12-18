@@ -50,8 +50,8 @@ describe("ThreadList hierarchy display", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-      syncing: false,
-      needsReauth: false,
+      syncingAccounts: {},
+      reauthAccounts: {},
       syncProgress: null,
     });
     useSelectionStore.getState().clear();

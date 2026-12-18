@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useMailStore } from "../../stores/mailStore";
+import { isSyncing, useMailStore } from "../../stores/mailStore";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -56,12 +56,14 @@ vi.mock("../../utils/notifyNewMail", () => ({
 
 let syncProgressHandler: ((event: { payload: unknown }) => void) | null = null;
 let newMailHandler: ((event: { payload: unknown }) => void) | null = null;
+let newMailImportedHandler: ((event: { payload: unknown }) => void) | null = null;
 let backfillProgressHandler: ((event: { payload: unknown }) => void) | null = null;
 const mockUnlisten = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
     if (name === "sync-progress") syncProgressHandler = handler;
     if (name === "new-mail-detected") newMailHandler = handler;
+    if (name === "new-mail-imported") newMailImportedHandler = handler;
     if (name === "backfill-progress") backfillProgressHandler = handler;
     return Promise.resolve(mockUnlisten);
   }),
@@ -74,8 +76,8 @@ describe("mailStore", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-      syncing: false,
-      needsReauth: false,
+      syncingAccounts: {},
+      reauthAccounts: {},
       unclassifiedMails: [],
       unclassifiedThreads: [],
       syncProgress: null,
@@ -185,6 +187,82 @@ describe("mailStore", () => {
     });
   });
 
+  describe("メールの案件移動の反映（#363）", () => {
+    const unreadCalls = () => mockInvoke.mock.calls.filter((c) => c[0] === "get_unread_counts");
+
+    beforeEach(() => {
+      useAccountStore.setState({ selectedAccountId: "acc1" });
+      mockInvoke.mockImplementation((cmd: unknown) => {
+        if (cmd === "bulk_move_mails") return Promise.resolve({ succeeded: ["m1"], failed: [] });
+        if (cmd === "get_unread_counts") return Promise.resolve({ by_project: {}, unclassified: 0 });
+        return Promise.resolve(null);
+      });
+    });
+
+    it("一括移動は未読バッジを取り直す", async () => {
+      await useMailStore.getState().bulkMoveMails(["m1"], "p2");
+      expect(unreadCalls()).toHaveLength(1);
+    });
+
+    it.each(["threads", "search", "unclassified", "project"] as const)(
+      "%s ビューでの割り当ては、表示に残るべきメールを除かない",
+      (viewMode) => {
+        const m1 = makeMail("m1");
+        useProjectStore.setState({ selectedProjectId: "p1" });
+        useUiStore.setState({ viewMode });
+        useMailStore.setState({
+          threads: [makeThread([m1])],
+          selectedThread: makeThread([m1]),
+          selectedMail: m1,
+          unclassifiedMails: [m1],
+          unclassifiedThreads: [makeThread([m1])],
+        });
+        useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p2" });
+        const s = useMailStore.getState();
+        // 未分類側はどのビューでも除く。INBOX と検索は案件に関係なくメールを出し続ける
+        expect(s.unclassifiedMails).toHaveLength(0);
+        expect(s.unclassifiedThreads).toHaveLength(0);
+        const keepsOpen = viewMode === "threads" || viewMode === "search";
+        expect(s.selectedMail?.id ?? null).toBe(keepsOpen ? "m1" : null);
+        expect(s.selectedThread === null).toBe(!keepsOpen);
+        expect(s.threads).toHaveLength(viewMode === "project" ? 0 : 1);
+        expect(unreadCalls()).toHaveLength(1);
+      },
+    );
+
+    it("移動先が表示中の案件なら一覧から消さず、右ペインのメールも保つ（再取得で最新化）", () => {
+      const m1 = makeMail("m1");
+      useProjectStore.setState({ selectedProjectId: "p2" });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ threads: [makeThread([m1])], selectedMail: m1 });
+      useMailStore.getState().onMailsMoved(["m1"], "p2");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+      expect(useMailStore.getState().selectedMail?.id).toBe("m1");
+      expect(mockInvoke.mock.calls.some((c) => c[0] === "get_threads_by_project")).toBe(true);
+    });
+
+    it("表示中の案件の外へ移したら一覧から除く", () => {
+      useProjectStore.setState({ selectedProjectId: "p1" });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+      useMailStore.getState().onMailsMoved(["m1"], "p2");
+      expect(useMailStore.getState().threads).toHaveLength(0);
+    });
+
+    it("成功が 0 件なら何もしない（未読も取り直さない）", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "bulk_move_mails" ? Promise.resolve({ succeeded: [], failed: [{ id: "m1", error: "x" }] }) : Promise.resolve(null),
+      );
+      await useMailStore.getState().bulkMoveMails(["m1"], "p2");
+      expect(unreadCalls()).toHaveLength(0);
+    });
+
+    it("分類の承認で別案件へ修正したときも未読を取り直す", () => {
+      useMailStore.getState().applyAssignmentApproved("m1", "p2");
+      expect(unreadCalls()).toHaveLength(1);
+    });
+  });
+
   describe("fetchThreads", () => {
     it("sets threads on success", async () => {
       const threads = [
@@ -221,7 +299,7 @@ describe("mailStore", () => {
       const count = await useMailStore.getState().syncAccount("acc1");
 
       expect(count).toBe(5);
-      expect(useMailStore.getState().syncing).toBe(false);
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
     });
 
     it("returns 0 and reports an error toast on failure", async () => {
@@ -230,7 +308,7 @@ describe("mailStore", () => {
       const count = await useMailStore.getState().syncAccount("acc1");
 
       expect(count).toBe(0);
-      expect(useMailStore.getState().syncing).toBe(false);
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
       expect(
         useErrorStore.getState().toasts.some((t) => t.kind === "error" && t.message === "sync error"),
       ).toBe(true);
@@ -242,8 +320,8 @@ describe("mailStore", () => {
       const count = await useMailStore.getState().syncAccount("acc1");
 
       expect(count).toBe(0);
-      expect(useMailStore.getState().needsReauth).toBe(true);
-      expect(useMailStore.getState().syncing).toBe(false);
+      expect(useMailStore.getState().reauthAccounts).toEqual({ acc1: true });
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
     });
 
     it("refreshes unread counts after successful sync", async () => {
@@ -265,7 +343,86 @@ describe("mailStore", () => {
 
       await useMailStore.getState().syncAccount("acc1");
 
-      expect(useMailStore.getState().needsReauth).toBe(false);
+      expect(useMailStore.getState().reauthAccounts.acc1).toBeFalsy();
+    });
+
+    it("tracks syncing per account", async () => {
+      let resolve!: (n: number) => void;
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account"
+          ? new Promise<number>((r) => {
+              resolve = r;
+            })
+          : Promise.resolve({ by_project: {}, unclassified: 0 }),
+      );
+
+      const pending = useMailStore.getState().syncAccount("acc1");
+
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(true);
+      expect(isSyncing(useMailStore.getState(), "acc2")).toBe(false);
+      resolve(0);
+      await pending;
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
+    });
+
+    it("keeps the reauth prompt until the account syncs successfully", async () => {
+      // 同期の開始で下ろすと、失敗が続くたびに再ログイン表示がちらつく
+      useMailStore.setState({ reauthAccounts: { acc1: true } });
+      let resolve!: (n: number) => void;
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account"
+          ? new Promise<number>((r) => {
+              resolve = r;
+            })
+          : Promise.resolve({ by_project: {}, unclassified: 0 }),
+      );
+
+      const pending = useMailStore.getState().syncAccount("acc1");
+      expect(useMailStore.getState().reauthAccounts.acc1).toBe(true);
+      resolve(0);
+      await pending;
+      expect(useMailStore.getState().reauthAccounts.acc1).toBeUndefined();
+    });
+
+    it("keeps another account's reauth flag when this account syncs", async () => {
+      useMailStore.setState({ reauthAccounts: { acc2: true } });
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account"
+          ? Promise.resolve(1)
+          : Promise.resolve({ by_project: {}, unclassified: 0 }),
+      );
+
+      await useMailStore.getState().syncAccount("acc1");
+
+      expect(useMailStore.getState().reauthAccounts).toEqual({ acc2: true });
+    });
+
+    it("resyncs the reauthenticated account after a successful reauth", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) => {
+        if (cmd === "handle_oauth_callback") return Promise.resolve("acc2");
+        if (cmd === "get_accounts") return Promise.resolve([]);
+        if (cmd === "sync_account") return Promise.resolve(0);
+        return Promise.resolve({ by_project: {}, unclassified: 0 });
+      });
+      useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: "acc2" });
+
+      await useAccountStore
+        .getState()
+        .handleOAuthCallback("pigeon://oauth/callback?code=abc");
+
+      expect(mockInvoke).toHaveBeenCalledWith("sync_account", { accountId: "acc2" });
+    });
+
+    it("does not sync when a new account is added by OAuth", async () => {
+      mockInvoke.mockResolvedValue([]);
+      useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: null });
+
+      await useAccountStore
+        .getState()
+        .handleOAuthCallback("pigeon://oauth/callback?code=abc");
+
+      expect(useAccountStore.getState().oauthStatus).toBe("success");
+      expect(mockInvoke).not.toHaveBeenCalledWith("sync_account", expect.anything());
     });
   });
 
@@ -463,6 +620,26 @@ describe("mailStore", () => {
     });
   });
 
+  describe("markMailRead の未読数の再取得（#339）", () => {
+    it("続けて既読にしても、未読数の取り直しは落ち着いてから1回", async () => {
+      vi.useFakeTimers();
+      try {
+        useAccountStore.setState({ selectedAccountId: "acc1" });
+        mockInvoke.mockResolvedValue(null);
+        for (const id of ["m1", "m2", "m3"]) {
+          useMailStore.getState().markMailRead(makeMail(id));
+          await vi.advanceTimersByTimeAsync(50);
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        const calls = mockInvoke.mock.calls.map((c) => c[0]);
+        expect(calls.filter((c) => c === "mark_read")).toHaveLength(3);
+        expect(calls.filter((c) => c === "get_unread_counts")).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe("fetchUnreadCounts", () => {
     it("stores unread counts on success", async () => {
       const counts = { by_project: { p1: 3 }, unclassified: 2 };
@@ -537,6 +714,11 @@ describe("mailStore", () => {
   });
 
   describe("bulkMoveMails", () => {
+    beforeEach(() => {
+      useProjectStore.setState({ selectedProjectId: "src" });
+      useUiStore.setState({ viewMode: "project" });
+    });
+
     it("removes succeeded mails from threads (案件ビューから移動元メールを消す)", async () => {
       const m1 = makeMail("m1");
       const m2 = makeMail("m2");
@@ -679,6 +861,58 @@ describe("mailStore", () => {
       const toasts = useErrorStore.getState().toasts;
       expect(toasts).toHaveLength(1);
       expect(toasts[0].kind).toBe("error");
+    });
+  });
+
+  describe("同じメールへの操作の二重実行ガード（#413）", () => {
+    it("アーカイブの連打は 1 回しかバックエンドを呼ばない", async () => {
+      const m1 = makeMail("m1");
+      let release: () => void = () => {};
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "archive_mail" ? new Promise<void>((r) => (release = r)) : Promise.resolve(undefined),
+      );
+
+      const a = useMailStore.getState().archiveMail(m1);
+      const b = useMailStore.getState().archiveMail(m1);
+      release();
+      await Promise.all([a, b]);
+
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(1);
+    });
+
+    it("完了後は同じメールを再び操作できる（ガードを解放する）", async () => {
+      const m1 = makeMail("m1");
+      mockInvoke.mockResolvedValue(undefined);
+      await useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().archiveMail(m1);
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(2);
+    });
+
+    it("失敗してもガードを解放する", async () => {
+      const m1 = makeMail("m1");
+      mockInvoke.mockRejectedValueOnce("boom").mockResolvedValue(undefined);
+      await useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().archiveMail(m1);
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(2);
+    });
+
+    it("一括アーカイブは処理中のメールを除いて送る", async () => {
+      const m1 = makeMail("m1");
+      let release: () => void = () => {};
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "archive_mail"
+          ? new Promise<void>((r) => (release = r))
+          : Promise.resolve({ succeeded: ["m2"], failed: [] }),
+      );
+
+      const single = useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().bulkArchiveMails("acc1", ["m1", "m2"]);
+      release();
+      await single;
+
+      const bulk = mockInvoke.mock.calls.find((c) => c[0] === "bulk_archive_mails");
+      expect(bulk?.[1]).toMatchObject({ mailIds: ["m2"] });
+      expect(useErrorStore.getState().toasts.some((t) => t.message.includes("1 件は処理中"))).toBe(true);
     });
   });
 
@@ -1023,17 +1257,33 @@ describe("mailStore", () => {
       expect(useMailStore.getState().syncProgress).toBeNull();
     });
 
-    it("does not start another sync while one is in flight", async () => {
-      useMailStore.setState({ syncing: true });
-      const count = await useMailStore.getState().syncAccount("acc1");
-      expect(count).toBe(0);
-      expect(mockInvoke).not.toHaveBeenCalledWith("sync_account", expect.anything());
-      expect(useMailStore.getState().syncing).toBe(true);
+    it("still syncs when another sync of the same account is in flight", async () => {
+      // バックエンドが進行中の同期の後に実行する。捨てると同期中の新着を取りこぼす
+      let resolveFirst!: (n: number) => void;
+      mockInvoke.mockImplementation((cmd: unknown) => {
+        if (cmd === "sync_account") {
+          if (!resolveFirst) {
+            return new Promise<number>((r) => {
+              resolveFirst = r;
+            });
+          }
+          return Promise.resolve(2);
+        }
+        return Promise.resolve({ by_project: {}, unclassified: 0 });
+      });
+
+      const first = useMailStore.getState().syncAccount("acc1");
+      const second = useMailStore.getState().syncAccount("acc1");
+      expect(await second).toBe(2);
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(true);
+      resolveFirst(0);
+      await first;
+      expect(isSyncing(useMailStore.getState(), "acc1")).toBe(false);
     });
   });
 
   describe("new mail detection (IMAP IDLE)", () => {
-    it("syncs the detected account on new-mail-detected", async () => {
+    it("syncs the detected account asking for a new-mail notification", async () => {
       mockInvoke.mockResolvedValue(0);
       await useMailStore.getState().initNewMailListener();
 
@@ -1042,67 +1292,57 @@ describe("mailStore", () => {
       // 表示中アカウント（acc1）と無関係に、検知されたアカウントを同期する
       expect(mockInvoke).toHaveBeenCalledWith("sync_account", {
         accountId: "acc2",
+        notifyNewMail: true,
       });
     });
 
-    it("does not start a sync while another sync is in flight", async () => {
-      useMailStore.setState({ syncing: true });
+    it("requests a sync even while another sync of the account is in flight", async () => {
+      // バックエンドが進行中の同期への再実行要求にまとめる
+      useMailStore.setState({ syncingAccounts: { acc1: 1 } });
+      mockInvoke.mockResolvedValue(0);
       await useMailStore.getState().initNewMailListener();
 
       newMailHandler!({ payload: { account_id: "acc1" } });
 
-      expect(mockInvoke).not.toHaveBeenCalledWith("sync_account", expect.anything());
+      expect(mockInvoke).toHaveBeenCalledWith("sync_account", {
+        accountId: "acc1",
+        notifyNewMail: true,
+      });
     });
 
-    it("returns an unlisten function", async () => {
-      const unlisten = await useMailStore.getState().initNewMailListener();
-      expect(unlisten).toBe(mockUnlisten);
+    it("notifies with the count the backend reports as newly imported", async () => {
+      // 合流した再実行で取り込まれても通知できるよう、件数は呼び出しの戻り値ではなく
+      // バックエンドの new-mail-imported で受け取る
+      await useMailStore.getState().initNewMailListener();
+
+      newMailImportedHandler!({ payload: { account_id: "acc1", count: 4 } });
+
+      expect(mockNotifyNewMail).toHaveBeenCalledWith(4, "acc1");
     });
 
-    it("notifies with the synced count when new mails were imported", async () => {
+    it("does not notify from the sync result itself", async () => {
       mockInvoke.mockImplementation((cmd: unknown) =>
         cmd === "sync_account"
-          ? Promise.resolve(4)
+          ? Promise.resolve(5)
           : Promise.resolve({ by_project: {}, unclassified: 0 }),
       );
       await useMailStore.getState().initNewMailListener();
 
       newMailHandler!({ payload: { account_id: "acc1" } });
-
-      await vi.waitFor(() => {
-        expect(mockNotifyNewMail).toHaveBeenCalledWith(4, "acc1");
-      });
-    });
-
-    it("does not notify when the sync imported nothing", async () => {
-      mockInvoke.mockImplementation((cmd: unknown) =>
-        cmd === "sync_account"
-          ? Promise.resolve(0)
-          : Promise.resolve({ by_project: {}, unclassified: 0 }),
-      );
-      await useMailStore.getState().initNewMailListener();
-
-      newMailHandler!({ payload: { account_id: "acc1" } });
-
-      // syncAccount(0件) の解決を待ってから未通知を検証する
       await vi.waitFor(() => {
         expect(mockInvoke).toHaveBeenCalledWith("sync_account", {
           accountId: "acc1",
+          notifyNewMail: true,
         });
       });
       await Promise.resolve();
       expect(mockNotifyNewMail).not.toHaveBeenCalled();
     });
 
-    it("does not notify when the sync was skipped by the in-flight guard", async () => {
-      useMailStore.setState({ syncing: true });
-      await useMailStore.getState().initNewMailListener();
-
-      newMailHandler!({ payload: { account_id: "acc1" } });
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(mockNotifyNewMail).not.toHaveBeenCalled();
+    it("stops both listeners on unlisten", async () => {
+      const unlisten = await useMailStore.getState().initNewMailListener();
+      unlisten();
+      expect(mockUnlisten).toHaveBeenCalledTimes(2);
     });
   });
 

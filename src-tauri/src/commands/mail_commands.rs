@@ -44,13 +44,17 @@ pub async fn sync_account(
     batches: State<'_, ClassifyBatches>,
     sync_locks: State<'_, SyncLocks>,
     account_id: String,
+    notify_new_mail: Option<bool>,
 ) -> Result<u32, AppError> {
     let sink = crate::TauriProgressSink::new(app.clone());
     let ctx = Ctx::new(&state, &secure_store, &pending, &batches, &sync_locks).with_progress(&sink);
     let out = dispatch(
         &registry,
         "sync_account",
-        serde_json::json!({ "account_id": account_id }),
+        serde_json::json!({
+            "account_id": account_id,
+            "notify_new_mail": notify_new_mail.unwrap_or(false),
+        }),
         &ctx,
     )
     .await?;
@@ -98,13 +102,26 @@ pub async fn backfill_account(
     account_id: String,
     limit: u32,
 ) -> Result<BackfillOutcome, AppError> {
-    let Some(_running) = sync_locks.try_begin(&account_id) else {
+    let Some(running) = sync_locks.try_begin(&account_id) else {
         return Ok(BackfillOutcome {
             fetched: 0,
             exhausted: false,
         });
     };
-    backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await
+    let result =
+        backfill_account_locked(&app, &state, secure_store.get()?, &account_id, limit).await;
+    // バックフィル中に届いた IDLE の新着検知は同期を走らせられなかったので、
+    // 解放後に検知を送り直してフロントに同期させる
+    if running.take_rerun() == Some(true) {
+        drop(running);
+        let _ = app.emit(
+            "new-mail-detected",
+            crate::mail_sync::idle::NewMailEvent {
+                account_id: account_id.clone(),
+            },
+        );
+    }
+    result
 }
 
 /// backfill_account のロック取得後の本体。バックフィルのドメインロジックは
