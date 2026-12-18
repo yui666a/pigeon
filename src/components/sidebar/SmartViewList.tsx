@@ -3,26 +3,19 @@ import { ContextMenu } from "../common/ContextMenu";
 import { useSavedSearchStore } from "../../stores/savedSearchStore";
 import { useSearchStore } from "../../stores/searchStore";
 import { useUiStore } from "../../stores/uiStore";
-import { useProjectStore } from "../../stores/projectStore";
-
-interface SmartViewListProps {
-  accountId: string | null;
-}
 
 /**
  * サイドバーの「スマートビュー」（保存検索）セクション。
  * 行クリックで保存されたモード・クエリで検索を再実行し検索ビューへ切り替える。
  * 右クリックで名前変更（インライン入力）・削除ができる。0件時は非表示。
  */
-export function SmartViewList({ accountId }: SmartViewListProps) {
+export function SmartViewList() {
   const savedSearches = useSavedSearchStore((s) => s.savedSearches);
   const fetch = useSavedSearchStore((s) => s.fetch);
   const rename = useSavedSearchStore((s) => s.rename);
   const remove = useSavedSearchStore((s) => s.remove);
-  const setMode = useSearchStore((s) => s.setMode);
-  const search = useSearchStore((s) => s.search);
+  const runSearch = useSearchStore((s) => s.runSearch);
   const setViewMode = useUiStore((s) => s.setViewMode);
-  const selectedProjectId = useProjectStore((s) => s.selectedProjectId);
   const [menu, setMenu] = useState<{ x: number; y: number; id: number } | null>(
     null,
   );
@@ -38,10 +31,7 @@ export function SmartViewList({ accountId }: SmartViewListProps) {
 
   const run = (id: number) => {
     const s = savedSearches.find((v) => v.id === id);
-    if (!s || !accountId) return;
-    setMode(s.mode);
-    void search(accountId, s.query, selectedProjectId ?? undefined);
-    setViewMode("search");
+    if (s && runSearch(s.query, s.mode)) setViewMode("search");
   };
 
   return (

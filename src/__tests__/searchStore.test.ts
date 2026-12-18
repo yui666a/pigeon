@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { useSearchStore, SEARCH_MODE_KEY } from "../stores/searchStore";
 import type { SearchResult, Mail } from "../types/mail";
+import { useAccountStore } from "../stores/accountStore";
+import { useProjectStore } from "../stores/projectStore";
 
 const mockInvoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -264,5 +266,45 @@ describe("search scope toggle passes projectId to search API", () => {
       await first;
       expect(useSearchStore.getState().results.map((r) => r.mail.id)).toEqual(["new"]);
     });
+  });
+});
+
+describe("runSearch（#298）", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    mockInvoke.mockResolvedValue([]);
+    useAccountStore.setState({ selectedAccountId: "acc1" });
+    useProjectStore.setState({ selectedProjectId: "p1" });
+    useSearchStore.setState({ mode: "fulltext", query: "", results: [], scopeToProject: true });
+  });
+
+  it("アカウントと案件スコープは表示中の状態から読む", () => {
+    expect(useSearchStore.getState().runSearch("灯体")).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("search_mails", {
+      accountId: "acc1",
+      query: "灯体",
+      projectId: "p1",
+    });
+  });
+
+  it("指定したモードはその検索にだけ使い、既定は書き換えない", () => {
+    useSearchStore.getState().runSearch("灯体", "semantic");
+    expect(useSearchStore.getState().mode).toBe("semantic");
+    expect(localStorage.getItem(SEARCH_MODE_KEY)).toBeNull();
+    useSearchStore.getState().runSearch("音響");
+    expect(useSearchStore.getState().mode).toBe("fulltext");
+  });
+
+  it("クリアすると既定のモードに戻る", () => {
+    useSearchStore.getState().runSearch("灯体", "semantic");
+    useSearchStore.getState().clearSearch();
+    expect(useSearchStore.getState().mode).toBe("fulltext");
+  });
+
+  it("アカウント未選択なら何もせず false を返す", () => {
+    useAccountStore.setState({ selectedAccountId: null });
+    expect(useSearchStore.getState().runSearch("灯体")).toBe(false);
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 });
