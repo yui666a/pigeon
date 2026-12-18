@@ -10,7 +10,6 @@ use crate::secure_store::{self, MasterKeyMigration, SecureStore};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-/// アプリのデータディレクトリ（`~/Library/Application Support/Pigeon` 等）を作って返す。
 /// データディレクトリの差し替えに使う環境変数。
 ///
 /// 既定では OS のデータディレクトリ配下（macOS なら
@@ -19,13 +18,20 @@ use std::path::{Path, PathBuf};
 /// ため、テストと検証用に差し替え口を用意している。
 pub const DATA_DIR_ENV: &str = "PIGEON_DATA_DIR";
 
-pub fn resolve_data_dir() -> Result<PathBuf, AppError> {
-    let data_dir = match std::env::var_os(DATA_DIR_ENV) {
+/// アプリのデータディレクトリの場所。ディスク上のデータの置き場所はすべてここから
+/// 決める（一部だけ差し替わると、検証用のデータが実ユーザーのプロファイルに混ざる）。
+pub fn data_dir_path() -> PathBuf {
+    match std::env::var_os(DATA_DIR_ENV) {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => dirs::data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Pigeon"),
-    };
+    }
+}
+
+/// アプリのデータディレクトリ（`~/Library/Application Support/Pigeon` 等）を作って返す。
+pub fn resolve_data_dir() -> Result<PathBuf, AppError> {
+    let data_dir = data_dir_path();
     std::fs::create_dir_all(&data_dir).map_err(|e| {
         AppError::FileIo(format!(
             "failed to create data directory {}: {e}",
@@ -77,6 +83,7 @@ pub fn report_master_key_migration(migration: &MasterKeyMigration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachment_cache::attachments_cache_root;
     use std::sync::Mutex;
 
     /// 環境変数はプロセス全体で共有されるため、書き換えるテストは直列化する。
@@ -90,9 +97,11 @@ mod tests {
 
         std::env::set_var(DATA_DIR_ENV, &want);
         let got = resolve_data_dir().expect("resolve");
+        let attachments = attachments_cache_root();
         std::env::remove_var(DATA_DIR_ENV);
 
         assert_eq!(got, want, "環境変数で差し替えたディレクトリを使う");
+        assert_eq!(attachments, want.join("attachments"));
         assert!(got.is_dir(), "存在しなければ作成する");
     }
 
@@ -101,6 +110,7 @@ mod tests {
         let _guard = ENV_GUARD.lock().expect("env guard");
         std::env::set_var(DATA_DIR_ENV, "");
         let got = resolve_data_dir().expect("resolve");
+        let attachments = attachments_cache_root();
         std::env::remove_var(DATA_DIR_ENV);
 
         assert!(
@@ -108,5 +118,7 @@ mod tests {
             "空文字は未設定と同じに扱う: {}",
             got.display()
         );
+        // 変えると、保存済みの添付が孤立する
+        assert_eq!(attachments, got.join("attachments"));
     }
 }
