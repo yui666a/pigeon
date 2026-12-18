@@ -54,6 +54,19 @@ pub struct Mail {
     pub body_omitted: bool,
 }
 
+/// サーバー上のメールを指す位置。uid は `uid_validity` の体系でだけ意味を持つ
+/// （RFC 3501 §2.3.1.1）ため、必ず組で運ぶ。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerLocation {
+    pub folder: String,
+    pub uid: u32,
+    /// false なら uid はサーバー上の別メールを指しうる（mail_policy::is_local_only）
+    pub uid_confirmed: bool,
+    /// uid を取り込んだときのフォルダの UIDVALIDITY。未記録（v27 より前に取り込み、
+    /// まだ同期していない）・サーバーが返さない場合は None
+    pub uid_validity: Option<u32>,
+}
+
 /// アカウント内の未読件数の集計（folder='INBOX' のみ対象）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnreadCounts {

@@ -2470,6 +2470,29 @@ mod tests {
     }
 
     #[test]
+    fn test_migration_v27_scopes_uid_validity_to_the_account() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('a1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        crate::db::mails::apply_uid_validity(&conn, "a1", "INBOX", 100).unwrap();
+
+        // 同じ ID でアカウントを作り直しても、前のサーバーの値と照合しない
+        conn.execute("DELETE FROM accounts WHERE id = 'a1'", [])
+            .unwrap();
+        assert_eq!(
+            crate::db::mails::get_uid_validity(&conn, "a1", "INBOX").unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn test_migration_v24_normalizes_mail_dates_to_utc() {
         crate::db::vec_ext::register();
         let conn = Connection::open_in_memory().unwrap();

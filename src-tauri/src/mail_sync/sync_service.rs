@@ -20,12 +20,12 @@ use crate::state::DbState;
 pub type ImapCredentials = (AuthType, String, String);
 
 /// フォルダ取り込み時の DB 反映方式。
-/// INBOX は素朴な INSERT OR IGNORE、Sent は message_id マージ（二重行防止・
-/// 送信時ローカル行の uid 確定）を使う。
+/// INBOX は挿入（uid 未確定の行があれば付け直し）、Sent は message_id マージ
+/// （二重行防止・送信時ローカル行の uid 確定）を使う。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeStrategy {
-    /// UNIQUE(account, folder, uid) で重複を無視して挿入する
-    InsertOrIgnore,
+    /// uid 未確定の行に同じ message_id があれば uid を付け直し、無ければ挿入する
+    InsertOrRebind,
     /// message_id で既存行があれば uid を更新、無ければ挿入する（Sent 同期）
     UpsertByMessageId,
 }
@@ -37,7 +37,7 @@ impl MergeStrategy {
         if logical_folder == "Sent" {
             Self::UpsertByMessageId
         } else {
-            Self::InsertOrIgnore
+            Self::InsertOrRebind
         }
     }
 
@@ -45,7 +45,7 @@ impl MergeStrategy {
     /// 新規取り込みなら true（既存行の無視・uid 確定更新のみなら false）。
     pub fn apply(&self, repo: &dyn MailRepository, mail: &Mail) -> Result<bool, AppError> {
         match self {
-            Self::InsertOrIgnore => repo.insert_mail(mail),
+            Self::InsertOrRebind => repo.insert_or_rebind_mail(mail),
             Self::UpsertByMessageId => repo.upsert_sent_mail(mail),
         }
     }
@@ -90,19 +90,6 @@ async fn check_uid_validity(
         );
     }
     Ok(())
-}
-
-/// 取り込み方式。uid が未確定の行があれば（Sent の送信行、UIDVALIDITY が変わった
-/// フォルダ）message_id で既存行に uid を付け直す。挿入だけだと同じメールの行が増える。
-fn merge_strategy_for(
-    conn: &rusqlite::Connection,
-    account_id: &str,
-    logical_folder: &str,
-) -> Result<MergeStrategy, AppError> {
-    if crate::db::mails::has_unconfirmed_uid(conn, account_id, logical_folder)? {
-        return Ok(MergeStrategy::UpsertByMessageId);
-    }
-    Ok(MergeStrategy::for_logical_folder(logical_folder))
 }
 
 /// Sent のサーバー実フォルダ名を決める。
@@ -198,16 +185,12 @@ async fn sync_folder_into(
     initial_limit: u32,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<u32, AppError> {
-    // watermark と取り込み方式は UIDVALIDITY の照合（uid の未確定化）の後に決める
+    // watermark は UIDVALIDITY の照合（uid の未確定化）の後に決める
     check_uid_validity(state, session, account_id, server_folder, logical_folder).await?;
-    let (since_uid, strategy) = state.with_conn(|conn| {
-        let since_uid =
-            read_watermark(&SqliteMailRepository::new(conn), account_id, logical_folder)?;
-        Ok((
-            since_uid,
-            merge_strategy_for(conn, account_id, logical_folder)?,
-        ))
+    let since_uid = state.with_conn(|conn| {
+        read_watermark(&SqliteMailRepository::new(conn), account_id, logical_folder)
     })?;
+    let strategy = MergeStrategy::for_logical_folder(logical_folder);
     let mut count = 0u32;
     imap_client::fetch_mails_batched(
         session,
@@ -301,16 +284,21 @@ where
     Fut: Future<Output = Result<ImapCredentials, AppError>>,
 {
     let account_id = account.id.as_str();
-    let min_uid =
-        state.with_conn(|conn| SqliteMailRepository::new(conn).get_min_uid(account_id, "INBOX"))?;
+    let (min_uid, max_uid) = state.with_conn(|conn| {
+        let repo = SqliteMailRepository::new(conn);
+        Ok((
+            repo.get_min_uid(account_id, "INBOX")?,
+            repo.get_max_uid(account_id, "INBOX")?,
+        ))
+    })?;
 
     // min_uid=0 はローカルに uid 確定済みのメールが無い（初回同期・UIDVALIDITY 変化後の
-    // 付け直しは差分同期に任せる範囲）。
-    // バックフィルの対象がそもそも存在しないため、接続せずに終える
+    // 付け直しは差分同期に任せる範囲）。起点が無いため接続せずに終える。
+    // 未確定の行だけがある（max_uid > 0）ときは、付け直しの後に遡れるので尽きたとは言わない
     if min_uid == 0 {
         return Ok(imap_client::BackfillResult {
             fetched: 0,
-            exhausted: true,
+            exhausted: max_uid == 0,
         });
     }
 
@@ -367,7 +355,7 @@ async fn backfill_folder_into(
     limit: u32,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<imap_client::BackfillResult, AppError> {
-    let strategy = state.with_conn(|conn| merge_strategy_for(conn, account_id, "INBOX"))?;
+    let strategy = MergeStrategy::for_logical_folder("INBOX");
     let mut fetched = 0u32;
     let result = imap_client::fetch_mails_backfill_batched(
         session,
@@ -422,6 +410,11 @@ mod tests {
     impl MailRepository for MockMailRepository {
         fn insert_mail(&self, mail: &Mail) -> Result<bool, AppError> {
             self.record(format!("insert_mail({})", mail.id));
+            Ok(true)
+        }
+
+        fn insert_or_rebind_mail(&self, mail: &Mail) -> Result<bool, AppError> {
+            self.record(format!("insert_or_rebind_mail({})", mail.id));
             Ok(true)
         }
 
@@ -486,13 +479,13 @@ mod tests {
         let repo = MockMailRepository::default();
         let mail = make_mail("m1", "<m1@ex.com>", "A", "2026-07-13T10:00:00");
 
-        assert!(MergeStrategy::InsertOrIgnore.apply(&repo, &mail).unwrap());
+        assert!(MergeStrategy::InsertOrRebind.apply(&repo, &mail).unwrap());
         assert!(!MergeStrategy::UpsertByMessageId
             .apply(&repo, &mail)
             .unwrap());
         assert_eq!(
             *repo.calls.borrow(),
-            vec!["insert_mail(m1)", "upsert_sent_mail(m1)"]
+            vec!["insert_or_rebind_mail(m1)", "upsert_sent_mail(m1)"]
         );
     }
 
@@ -505,19 +498,19 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_strategy_inbox_uses_insert_or_ignore() {
+    fn test_merge_strategy_inbox_rebinds_only_unconfirmed_rows() {
         assert_eq!(
             MergeStrategy::for_logical_folder("INBOX"),
-            MergeStrategy::InsertOrIgnore
+            MergeStrategy::InsertOrRebind
         );
     }
 
     #[test]
-    fn test_merge_strategy_other_folders_use_insert_or_ignore() {
+    fn test_merge_strategy_other_folders_do_not_upsert_by_message_id() {
         // Sent 以外に message_id マージは不要（送信時ローカル行が無いため）
         assert_eq!(
             MergeStrategy::for_logical_folder("Archive"),
-            MergeStrategy::InsertOrIgnore
+            MergeStrategy::InsertOrRebind
         );
     }
 

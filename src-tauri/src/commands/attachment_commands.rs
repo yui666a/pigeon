@@ -207,7 +207,7 @@ pub async fn list_attachments(
     mail_id: String,
 ) -> Result<Vec<Attachment>, AppError> {
     // 1. メール情報の取得とキャッシュ確認（DBロック内・awaitなし）
-    let (mail, account) = {
+    let (location, account) = {
         let conn = state.0.lock().map_err(AppError::lock_err)?;
         let mail = mails::get_mail_by_id(&conn, &mail_id)?;
         if !mail.has_attachments {
@@ -216,9 +216,13 @@ pub async fn list_attachments(
         if let Some(cached) = load_cached_attachments(&conn, &mail_id)? {
             return Ok(cached);
         }
-        crate::commands::mail_policy::ensure_raw_fetchable(&mail.folder, mail.uid_confirmed)?;
+        let location = mails::get_server_location(&conn, &mail_id)?;
+        crate::commands::mail_policy::ensure_raw_fetchable(
+            &location.folder,
+            location.uid_confirmed,
+        )?;
         let account = accounts::get_account(&conn, &mail.account_id)?;
-        (mail, account)
+        (location, account)
     };
 
     // 2. IMAP から元メールを取得（DBロックは保持しない）
@@ -233,7 +237,7 @@ pub async fn list_attachments(
         &credential,
     )
     .await?;
-    let raw = imap_client::fetch_mail_raw(&mut session, &mail.folder, mail.uid).await;
+    let raw = imap_client::fetch_mail_raw(&mut session, &location).await;
     if let Err(e) = session.logout().await {
         eprintln!("[warn] IMAP logout failed: {}", e);
     }

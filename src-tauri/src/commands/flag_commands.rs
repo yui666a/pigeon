@@ -44,13 +44,9 @@ pub(crate) async fn set_flagged_service(
     mail_id: &str,
     flagged: bool,
 ) -> Result<(), AppError> {
-    let mails::ServerLocation {
-        folder,
-        uid,
-        uid_confirmed,
-    } = state.with_conn(|conn| mails::set_flagged(conn, mail_id, flagged))?;
+    let location = state.with_conn(|conn| mails::set_flagged(conn, mail_id, flagged))?;
 
-    if is_local_only(&folder, uid_confirmed) {
+    if is_local_only(&location.folder, location.uid_confirmed) {
         return Ok(());
     }
 
@@ -65,20 +61,12 @@ pub(crate) async fn set_flagged_service(
         RemoteFlagOp::RemoveFlagged
     };
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = push_flag_remote(
-            &account,
-            &auth_type,
-            &username,
-            &credential,
-            &folder,
-            uid,
-            op,
-        )
-        .await
+        if let Err(e) =
+            push_flag_remote(&account, &auth_type, &username, &credential, &location, op).await
         {
             eprintln!(
                 "[warn] set_flagged: failed to set \\Flagged on server (mail {}, uid {}): {}",
-                mail_id, uid, e
+                mail_id, location.uid, e
             );
         }
     });
@@ -117,13 +105,9 @@ pub(crate) async fn mark_unread_service(
     account_id: &str,
     mail_id: &str,
 ) -> Result<(), AppError> {
-    let mails::ServerLocation {
-        folder,
-        uid,
-        uid_confirmed,
-    } = state.with_conn(|conn| mails::mark_unread(conn, mail_id))?;
+    let location = state.with_conn(|conn| mails::mark_unread(conn, mail_id))?;
 
-    if is_local_only(&folder, uid_confirmed) {
+    if is_local_only(&location.folder, location.uid_confirmed) {
         return Ok(());
     }
 
@@ -138,15 +122,14 @@ pub(crate) async fn mark_unread_service(
             &auth_type,
             &username,
             &credential,
-            &folder,
-            uid,
+            &location,
             RemoteFlagOp::RemoveSeen,
         )
         .await
         {
             eprintln!(
                 "[warn] mark_unread: failed to remove \\Seen on server (mail {}, uid {}): {}",
-                mail_id, uid, e
+                mail_id, location.uid, e
             );
         }
     });

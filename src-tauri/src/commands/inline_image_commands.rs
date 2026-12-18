@@ -63,7 +63,7 @@ pub async fn get_inline_images(
     secure_store: State<'_, SecureStoreState>,
     mail_id: String,
 ) -> Result<Vec<InlineImage>, AppError> {
-    let (mail, account) = {
+    let (location, account) = {
         let conn = state.0.lock().map_err(AppError::lock_err)?;
         let mail = mails::get_mail_by_id(&conn, &mail_id)?;
         if !mail.has_attachments {
@@ -72,9 +72,13 @@ pub async fn get_inline_images(
         if let Some(cached) = load_cached_attachments(&conn, &mail_id)? {
             return Ok(to_inline_images(&cached));
         }
-        crate::commands::mail_policy::ensure_raw_fetchable(&mail.folder, mail.uid_confirmed)?;
+        let location = mails::get_server_location(&conn, &mail_id)?;
+        crate::commands::mail_policy::ensure_raw_fetchable(
+            &location.folder,
+            location.uid_confirmed,
+        )?;
         let account = accounts::get_account(&conn, &mail.account_id)?;
-        (mail, account)
+        (location, account)
     };
 
     let (auth_type, username, credential) =
@@ -88,7 +92,7 @@ pub async fn get_inline_images(
         &credential,
     )
     .await?;
-    let raw = imap_client::fetch_mail_raw(&mut session, &mail.folder, mail.uid).await;
+    let raw = imap_client::fetch_mail_raw(&mut session, &location).await;
     if let Err(e) = session.logout().await {
         eprintln!("[warn] IMAP logout failed: {}", e);
     }
