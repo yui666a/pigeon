@@ -39,8 +39,8 @@ export function ProjectEditDialog({ projectId, onClose }: ProjectEditDialogProps
       <h3 className="text-sm font-semibold">「{project.name}」の説明と色</h3>
       <label className="mt-3 block text-xs font-medium text-gray-600">
         説明
-        <input
-          type="text"
+        <textarea
+          rows={3}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           className="mt-1 w-full rounded border border-gray-300 px-2 py-1 text-sm focus:border-blue-400 focus:outline-none"

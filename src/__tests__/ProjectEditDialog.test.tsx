@@ -41,6 +41,12 @@ describe("ProjectEditDialog", () => {
     expect(updateProject).toHaveBeenCalledWith("p1", { description: "新しい説明" });
   });
 
+  it("改行を含む説明は、改行を保ったまま編集できる", () => {
+    useProjectStore.setState({ projects: [{ ...project, description: "1行目\n2行目" }] });
+    open();
+    expect(screen.getByLabelText("説明")).toHaveValue("1行目\n2行目");
+  });
+
   it("何も変えなければ送らずに閉じる", async () => {
     open();
     save();

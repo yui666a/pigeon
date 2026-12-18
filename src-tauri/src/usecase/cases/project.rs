@@ -50,10 +50,19 @@ pub struct UpdateProjectInput {
     /// 省略または null で変更しない
     pub name: Option<String>,
     /// 省略で変更しない。null で説明を消す
-    #[serde(default, deserialize_with = "present")]
+    // skip_serializing_if は、schemars がスキーマに `default: null` を出すのを止める
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<Option<String>>,
     /// 省略で変更しない。null で色の指定を消す
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub color: Option<Option<String>>,
 }
 
@@ -409,6 +418,8 @@ mod tests {
             let property = &schema["properties"][field];
             assert_eq!(property["type"], json!(["string", "null"]), "{field}");
             assert!(property["description"].as_str().unwrap().contains("null"));
+            // null は「消す」なので、既定値として宣言するとクライアントが埋めて送ってしまう
+            assert!(property.get("default").is_none(), "{field}");
         }
     }
 }
