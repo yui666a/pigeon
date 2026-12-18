@@ -66,8 +66,6 @@ const PENDING: &[&str] = &[
     "link_project_directory",
     "unlink_project_directory",
     "rescan_project_directory",
-    "save_draft",
-    "delete_draft",
     "create_saved_search",
     "rename_saved_search",
     "delete_saved_search",

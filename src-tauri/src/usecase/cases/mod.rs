@@ -1,6 +1,7 @@
 pub mod account;
 pub mod assign;
 pub mod classify;
+pub mod draft;
 pub mod flag;
 pub mod mailbox;
 pub mod project;
@@ -21,6 +22,7 @@ pub fn register_all(registry: &mut Registry) {
     send::register_send_cases(registry);
     project::register_project_cases(registry);
     project_note::register_project_note_cases(registry);
+    draft::register_draft_cases(registry);
     sync::register_sync_cases(registry);
     classify::register_classify_cases(registry);
 }
