@@ -130,4 +130,22 @@ describe("BulkActionBar (階層案件)", () => {
       .map((o) => o.textContent);
     expect(labels).toEqual(["ツアー", "ツアー > 埼玉", "別件"]);
   });
+
+  it("busy のあいだは操作ボタンを無効にして処理中を示す", () => {
+    render(
+      <BulkActionBar
+        selectedCount={2}
+        projects={[]}
+        onDelete={() => {}}
+        onArchive={() => {}}
+        onMove={() => {}}
+        onClear={() => {}}
+        onCreateProject={() => {}}
+        busy
+      />,
+    );
+    expect(screen.getByRole("button", { name: "アーカイブ" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "削除" })).toBeDisabled();
+    expect(screen.getByText(/処理中/)).toBeInTheDocument();
+  });
 });

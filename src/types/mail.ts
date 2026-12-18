@@ -25,6 +25,8 @@ export interface Mail {
   confidence?: number | null;
   /** メール自身の割り当て先案件。階層案件の集約表示では選択ノードと異なりうる */
   assigned_project_id?: string | null;
+  /** サイズ上限を超えてヘッダだけを保存した行か（本文を取得していない） */
+  body_omitted?: boolean;
 }
 
 export interface UnreadCounts {

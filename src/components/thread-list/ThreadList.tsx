@@ -66,7 +66,7 @@ export function ThreadList({ viewMode }: ThreadListProps) {
     }
   };
 
-  const { handleBulkDelete, handleBulkArchive, handleBulkMove, selectedCount } =
+  const { handleBulkDelete, handleBulkArchive, handleBulkMove, selectedCount, busy } =
     useBulkActions({
       accountId: selectedAccountId,
       threads,
@@ -126,6 +126,7 @@ export function ThreadList({ viewMode }: ThreadListProps) {
         onMove={(projectId) => void handleBulkMove(projectId)}
         onClear={clearSelection}
         onCreateProject={createFromSelection.open}
+        busy={busy}
       />
       {createFromSelection.creating && (
         <NewProjectFromSelectionForm

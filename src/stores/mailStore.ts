@@ -217,6 +217,39 @@ function toPage(page: ThreadPage | undefined | null): ThreadPage {
   };
 }
 
+/**
+ * 処理中のメール ID。連打・二度押しで同じメールの COPY→\Deleted→EXPUNGE が別接続で
+ * 並行すると、一般 IMAP では後続の COPY が黙って成功して Archive に重複する。
+ * 同じメールへの操作は完了するまで捨てる。
+ */
+const inFlightMailIds = new Set<string>();
+
+/** ids のうち処理中でないものを確保して返す。呼び出し側は必ず release する */
+function acquireMailIds(ids: string[]): string[] {
+  const free = ids.filter((id) => !inFlightMailIds.has(id));
+  for (const id of free) inFlightMailIds.add(id);
+  return free;
+}
+
+/** 処理中のメールを除外したことを利用者に知らせる */
+function reportSkipped(count: number): void {
+  if (count > 0) {
+    useErrorStore.getState().addError(`${count} 件は処理中のためスキップしました`);
+  }
+}
+
+function releaseMailIds(ids: string[]): void {
+  for (const id of ids) inFlightMailIds.delete(id);
+}
+
+/**
+ * 一覧の取得世代。取り直しのたびに進め、取得前後で照合して古い応答を捨てる。
+ * 件数の一致だけで判定すると、別アカウントの先頭ページが同じ件数で置き換わった
+ * ときに古い続きページが追記される。
+ */
+let threadsSeq = 0;
+let unclassifiedSeq = 0;
+
 export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
@@ -235,8 +268,10 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   // 一覧の先頭ページを取得する（再取得のたびに先頭へ戻す）
   fetchThreads: async (accountId, folder) => {
+    const seq = ++threadsSeq;
     try {
       const page = toPage(await mailApi.fetchThreads(accountId, folder, THREAD_PAGE_SIZE, 0));
+      if (seq !== threadsSeq) return;
       set({ threads: page.threads, hasMoreThreads: page.has_more });
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
@@ -246,13 +281,15 @@ export const useMailStore = create<MailState>((set, get) => ({
   // 案件ビューのスレッド一覧を取得する。取得中に別案件へ切り替わった場合は
   // 反映しない（sync-progress リスナーの「表示中のみ反映」方針と同じ）
   fetchThreadsByProject: async (projectId) => {
+    const seq = ++threadsSeq;
     try {
       const page = toPage(await mailApi.fetchThreadsByProject(projectId, THREAD_PAGE_SIZE, 0));
+      if (seq !== threadsSeq) return;
       if (useProjectStore.getState().selectedProjectId !== projectId) return;
       set({ threads: page.threads, hasMoreThreads: page.has_more });
     } catch (e) {
       // 失敗時に前のビューの一覧を残すと紛らわしいためクリアする
-      if (useProjectStore.getState().selectedProjectId === projectId) {
+      if (seq === threadsSeq && useProjectStore.getState().selectedProjectId === projectId) {
         set({ threads: [], hasMoreThreads: false });
       }
       useErrorStore.getState().addError(errorMessage(e));
@@ -265,6 +302,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     const { threads, hasMoreThreads } = get();
     if (!hasMoreThreads) return;
     const offset = threads.length;
+    const seq = threadsSeq;
     const projectId = getViewingProjectId();
     const accountId = useAccountStore.getState().selectedAccountId;
     try {
@@ -275,8 +313,8 @@ export const useMailStore = create<MailState>((set, get) => ({
           : null;
       if (!raw) return;
       const page = toPage(raw);
-      // 取得中に一覧が差し替わっていたら追記しない（先頭ページの取り直しと競合させない）
-      if (get().threads.length !== offset) return;
+      // 取得中に一覧が取り直されていたら追記しない（別アカウント・別ビューのページを混ぜない）
+      if (seq !== threadsSeq || get().threads.length !== offset) return;
       set((state) => ({
         threads: [...state.threads, ...page.threads],
         hasMoreThreads: page.has_more,
@@ -290,11 +328,12 @@ export const useMailStore = create<MailState>((set, get) => ({
     const { unclassifiedThreads, hasMoreUnclassified } = get();
     if (!hasMoreUnclassified) return;
     const offset = unclassifiedThreads.length;
+    const seq = unclassifiedSeq;
     try {
       const page = toPage(
         await mailApi.fetchUnclassifiedThreads(accountId, THREAD_PAGE_SIZE, offset),
       );
-      if (get().unclassifiedThreads.length !== offset) return;
+      if (seq !== unclassifiedSeq || get().unclassifiedThreads.length !== offset) return;
       set((state) => ({
         unclassifiedThreads: [...state.unclassifiedThreads, ...page.threads],
         unclassifiedMails: [...state.unclassifiedMails, ...page.threads.flatMap((t) => t.mails)],
@@ -450,6 +489,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   // 削除は破壊的操作のため楽観更新しない: サーバー反映（invoke）が成功した
   // 場合のみローカル状態から除去する。失敗時はエラー表示のみで状態は変えない
   deleteMail: async (mail) => {
+    if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.deleteMail(mail.account_id, mail.id);
       set((state) => removeMailFromState(state, mail.id));
@@ -457,10 +497,13 @@ export const useMailStore = create<MailState>((set, get) => ({
       useErrorStore.getState().addSuccess("削除しました");
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      releaseMailIds([mail.id]);
     }
   },
 
   archiveMail: async (mail) => {
+    if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.archiveMail(mail.account_id, mail.id);
       set((state) => removeMailFromState(state, mail.id));
@@ -468,6 +511,8 @@ export const useMailStore = create<MailState>((set, get) => ({
       useErrorStore.getState().addSuccess("アーカイブしました");
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      releaseMailIds([mail.id]);
     }
   },
 
@@ -475,18 +520,23 @@ export const useMailStore = create<MailState>((set, get) => ({
   // エンドが行わない: UID を追跡できないため。設計書「アーカイブ解除」参照）。
   // 成功時のみ folder を 'INBOX' へ更新する（除去はしない）
   unarchiveMail: async (mail) => {
+    if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.unarchiveMail(mail.account_id, mail.id);
       set((state) => setFolderInState(state, mail.id, INBOX_FOLDER));
       void get().fetchUnreadCounts(mail.account_id);
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      releaseMailIds([mail.id]);
     }
   },
 
   fetchUnreadCounts: async (accountId) => {
     try {
       const counts = await mailApi.fetchUnreadCounts(accountId);
+      // バッジは表示中アカウントのもの。別アカウントの同期完了で置き換えない
+      if (useAccountStore.getState().selectedAccountId !== accountId) return;
       set({
         unreadCounts: {
           by_project: counts?.by_project ?? {},
@@ -500,11 +550,13 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   fetchUnclassified: async (accountId) => {
+    const seq = ++unclassifiedSeq;
     try {
       // スレッド単位で取得し、メール一覧はフラット化して両方の状態を一致させる
       const page = toPage(
         await mailApi.fetchUnclassifiedThreads(accountId, THREAD_PAGE_SIZE, 0),
       );
+      if (seq !== unclassifiedSeq) return;
       set({
         unclassifiedThreads: page.threads,
         unclassifiedMails: page.threads.flatMap((t) => t.mails),
@@ -605,7 +657,10 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   // 一括操作。呼び出し元（ThreadList / UnclassifiedList）が結果を見て
   // 一覧再読み込みと選択解除を行う（設計書 2026-07-13-bulk-actions-design.md）
-  bulkDeleteMails: async (accountId, mailIds) => {
+  bulkDeleteMails: async (accountId, requestedIds) => {
+    const mailIds = acquireMailIds(requestedIds);
+    reportSkipped(requestedIds.length - mailIds.length);
+    if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkDeleteMails(accountId, mailIds);
       reportBulkResult(result, "削除");
@@ -614,10 +669,15 @@ export const useMailStore = create<MailState>((set, get) => ({
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
       return null;
+    } finally {
+      releaseMailIds(mailIds);
     }
   },
 
-  bulkArchiveMails: async (accountId, mailIds) => {
+  bulkArchiveMails: async (accountId, requestedIds) => {
+    const mailIds = acquireMailIds(requestedIds);
+    reportSkipped(requestedIds.length - mailIds.length);
+    if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkArchiveMails(accountId, mailIds);
       reportBulkResult(result, "アーカイブ");
@@ -626,6 +686,8 @@ export const useMailStore = create<MailState>((set, get) => ({
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
       return null;
+    } finally {
+      releaseMailIds(mailIds);
     }
   },
 
@@ -668,3 +730,19 @@ function reportBulkResult(result: BulkResult, actionLabel: string): void {
     useErrorStore.getState().addError(`${actionLabel}に失敗しました（${failed.length}件）`);
   }
 }
+
+// アカウントを切り替えたら前アカウントの一覧を即座に空にする。応答待ちの間や取得失敗時に
+// 前アカウントのメールが残ると、そのまま一括操作が「新アカウント × 前アカウントのメール」で
+// 実行されてしまう。進行中の取得も世代を進めて捨てる。
+useAccountStore.subscribe((state, prev) => {
+  if (state.selectedAccountId === prev.selectedAccountId) return;
+  threadsSeq++;
+  unclassifiedSeq++;
+  useMailStore.setState({
+    threads: [],
+    unclassifiedThreads: [],
+    unclassifiedMails: [],
+    hasMoreThreads: false,
+    hasMoreUnclassified: false,
+  });
+});

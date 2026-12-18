@@ -49,6 +49,9 @@ pub struct Mail {
     /// 「正しい」の確定先はこれを使う
     #[serde(default)]
     pub assigned_project_id: Option<String>,
+    /// サイズ上限を超えてヘッダだけを保存した行か（本文を取得していない。v26）
+    #[serde(default)]
+    pub body_omitted: bool,
 }
 
 /// アカウント内の未読件数の集計（folder='INBOX' のみ対象）

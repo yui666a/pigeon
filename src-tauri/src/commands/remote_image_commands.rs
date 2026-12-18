@@ -76,18 +76,33 @@ fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || (a == 100 && (64..128).contains(&b)))
 }
 
-/// IPv6 が公開アドレスか。IPv4 射影（::ffff:a.b.c.d）は IPv4 として判定し、
-/// loopback/unspecified/multicast、ULA（fc00::/7）、リンクローカル（fe80::/10）を除外する。
+/// IPv6 が公開アドレスか。IPv4 を埋め込む形（射影 ::ffff:a.b.c.d・互換 ::a.b.c.d・
+/// NAT64 64:ff9b::/96）は埋め込まれた IPv4 で判定し、loopback/unspecified/multicast、
+/// ULA（fc00::/7）、リンクローカル（fe80::/10）、6to4（2002::/16）を除外する。
 fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
     if let std::net::IpAddr::V4(v4) = ip.to_canonical() {
         return is_public_ipv4(v4);
     }
-    let first = ip.segments()[0];
+    let seg = ip.segments();
+    let embedded_v4 = || {
+        let [.., a, b, c, d] = ip.octets();
+        std::net::Ipv4Addr::new(a, b, c, d)
+    };
+    // IPv4 互換 ::a.b.c.d（::/96）と NAT64 64:ff9b::/96 は下位 32bit の IPv4 で判定する。
+    // :: と ::1 は下の unspecified / loopback で弾く
+    let ipv4_compatible = seg[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback();
+    let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if ipv4_compatible || nat64 {
+        return is_public_ipv4(embedded_v4());
+    }
+    let first = seg[0];
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80)
+        || (first & 0xffc0) == 0xfe80
+        // 6to4（廃止済み）は IPv4 を埋め込んで中継させる。画像取得で正当に使う場面が無い
+        || first == 0x2002)
 }
 
 /// Content-Type が data URI に安全に埋め込める画像型か検証する。
@@ -257,6 +272,21 @@ mod tests {
             "http://100.64.0.1/a.png",     // CGNAT 共有アドレス
             "http://0.1.2.3/a.png",        // 0.0.0.0/8
             "http://224.0.0.1/a.png",      // マルチキャスト
+        ] {
+            assert!(validate_image_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_rejects_ipv6_forms_that_embed_an_ipv4_address() {
+        // IPv4 互換 ::a.b.c.d・NAT64 64:ff9b::/96・6to4 2002::/16 は IPv4 を埋め込む。
+        // NAT64 環境ではゲートウェイ経由で内部の IPv4 に届く
+        for url in [
+            "http://[::127.0.0.1]/a.png",
+            "http://[::10.0.0.1]/a.png",
+            "http://[64:ff9b::7f00:1]/a.png",
+            "http://[64:ff9b::a00:1]/a.png",
+            "http://[2002:7f00:1::]/a.png",
         ] {
             assert!(validate_image_url(url).is_err(), "{url} should be rejected");
         }

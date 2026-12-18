@@ -176,15 +176,9 @@ async fn sync_folder_into(
             state.with_conn(|conn| {
                 let repo = SqliteMailRepository::new(conn);
                 for fetched in batch {
-                    if let Some(mail) = mime_parser::parse_mime(
-                        &fetched.body,
-                        account_id,
-                        logical_folder,
-                        fetched.uid,
-                        fetched.is_read,
-                        fetched.is_flagged,
-                        fetched.flags,
-                    ) {
+                    if let Some(mail) =
+                        mime_parser::parse_fetched(&fetched, account_id, logical_folder)
+                    {
                         // 既存行の無視・uid 更新のみは新規取り込みに数えない
                         if strategy.apply(&repo, &mail)? {
                             count += 1;
@@ -337,15 +331,7 @@ async fn backfill_folder_into(
             state.with_conn(|conn| {
                 let repo = SqliteMailRepository::new(conn);
                 for m in batch {
-                    if let Some(mail) = mime_parser::parse_mime(
-                        &m.body,
-                        account_id,
-                        "INBOX",
-                        m.uid,
-                        m.is_read,
-                        m.is_flagged,
-                        m.flags,
-                    ) {
+                    if let Some(mail) = mime_parser::parse_fetched(&m, account_id, "INBOX") {
                         if repo.insert_mail(&mail)? {
                             fetched += 1;
                         }

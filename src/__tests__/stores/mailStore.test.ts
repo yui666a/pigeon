@@ -363,6 +363,106 @@ describe("mailStore", () => {
     });
   });
 
+  describe("アカウント・ビューの世代照合（#412）", () => {
+    type Page = { threads: Thread[]; has_more: boolean };
+    const deferred = () => {
+      let resolve!: (p: Page) => void;
+      const promise = new Promise<Page>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it("表示中でないアカウントの未読数では表示中のバッジを置き換えない", async () => {
+      useAccountStore.setState({ selectedAccountId: "acc1" });
+      useMailStore.setState({ unreadCounts: { by_project: { p1: 3 }, unclassified: 2 } });
+      mockInvoke.mockResolvedValue({ by_project: {}, unclassified: 0 });
+
+      await useMailStore.getState().fetchUnreadCounts("accB");
+
+      expect(useMailStore.getState().unreadCounts).toEqual({ by_project: { p1: 3 }, unclassified: 2 });
+    });
+
+    it("アカウントを切り替えた時点で前アカウントの一覧を空にする（応答待ち・取得失敗でも残さない）", () => {
+      useMailStore.setState({
+        threads: [makeThread([makeMail("a0")])],
+        unclassifiedThreads: [makeThread([makeMail("u0")])],
+        unclassifiedMails: [makeMail("u0")],
+        hasMoreThreads: true,
+        hasMoreUnclassified: true,
+      });
+
+      useAccountStore.setState({ selectedAccountId: "accB" });
+
+      const st = useMailStore.getState();
+      expect(st.threads).toEqual([]);
+      expect(st.unclassifiedThreads).toEqual([]);
+      expect(st.unclassifiedMails).toEqual([]);
+      expect(st.hasMoreThreads).toBe(false);
+      expect(st.hasMoreUnclassified).toBe(false);
+    });
+
+    it("切替前に出した取得の応答は、切替後に返っても一覧へ入れない", async () => {
+      const slow = deferred();
+      mockInvoke.mockReturnValueOnce(slow.promise);
+      const pending = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      useAccountStore.setState({ selectedAccountId: "accB" });
+      slow.resolve({ threads: [makeThread([makeMail("a-late")])], has_more: false });
+      await pending;
+      expect(useMailStore.getState().threads).toEqual([]);
+    });
+
+    it("古い fetchThreads の応答は新しい取得の結果を上書きしない", async () => {
+      const first = deferred();
+      const second = deferred();
+      mockInvoke.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+      const a = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      const b = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      second.resolve({ threads: [makeThread([makeMail("new")])], has_more: false });
+      await b;
+      first.resolve({ threads: [makeThread([makeMail("old")])], has_more: true });
+      await a;
+
+      const ids = useMailStore.getState().threads.flatMap((t) => t.mails.map((m) => m.id));
+      expect(ids).toEqual(["new"]);
+    });
+
+    it("続きの読み込み中に一覧が取り直されたら、件数が同じでも追記しない", async () => {
+      const full = Array.from({ length: 2 }, (_, i) => makeThread([makeMail(`a${i}`)]));
+      useMailStore.setState({ threads: full, hasMoreThreads: true });
+      const more = deferred();
+      mockInvoke.mockReturnValueOnce(more.promise);
+      const pending = useMailStore.getState().fetchMoreThreads();
+      // 別アカウントへ切替わり、同じ件数の先頭ページで置き換わる
+      mockInvoke.mockResolvedValueOnce({
+        threads: [makeThread([makeMail("b0")]), makeThread([makeMail("b1")])],
+        has_more: true,
+      });
+      await useMailStore.getState().fetchThreads("accB", "INBOX");
+      more.resolve({ threads: [makeThread([makeMail("a-more")])], has_more: false });
+      await pending;
+
+      const ids = useMailStore.getState().threads.flatMap((t) => t.mails.map((m) => m.id));
+      expect(ids).toEqual(["b0", "b1"]);
+    });
+
+    it("続きの未分類の応答は、取り直し後なら追記しない", async () => {
+      useMailStore.setState({
+        unclassifiedThreads: [makeThread([makeMail("u0")])],
+        hasMoreUnclassified: true,
+      });
+      const more = deferred();
+      mockInvoke.mockReturnValueOnce(more.promise);
+      const pending = useMailStore.getState().fetchMoreUnclassified("acc1");
+      mockInvoke.mockResolvedValueOnce({ threads: [makeThread([makeMail("v0")])], has_more: true });
+      await useMailStore.getState().fetchUnclassified("accB");
+      more.resolve({ threads: [makeThread([makeMail("u-more")])], has_more: false });
+      await pending;
+
+      const ids = useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails.map((m) => m.id));
+      expect(ids).toEqual(["v0"]);
+    });
+  });
+
   describe("fetchUnreadCounts", () => {
     it("stores unread counts on success", async () => {
       const counts = { by_project: { p1: 3 }, unclassified: 2 };
@@ -579,6 +679,58 @@ describe("mailStore", () => {
       const toasts = useErrorStore.getState().toasts;
       expect(toasts).toHaveLength(1);
       expect(toasts[0].kind).toBe("error");
+    });
+  });
+
+  describe("同じメールへの操作の二重実行ガード（#413）", () => {
+    it("アーカイブの連打は 1 回しかバックエンドを呼ばない", async () => {
+      const m1 = makeMail("m1");
+      let release: () => void = () => {};
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "archive_mail" ? new Promise<void>((r) => (release = r)) : Promise.resolve(undefined),
+      );
+
+      const a = useMailStore.getState().archiveMail(m1);
+      const b = useMailStore.getState().archiveMail(m1);
+      release();
+      await Promise.all([a, b]);
+
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(1);
+    });
+
+    it("完了後は同じメールを再び操作できる（ガードを解放する）", async () => {
+      const m1 = makeMail("m1");
+      mockInvoke.mockResolvedValue(undefined);
+      await useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().archiveMail(m1);
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(2);
+    });
+
+    it("失敗してもガードを解放する", async () => {
+      const m1 = makeMail("m1");
+      mockInvoke.mockRejectedValueOnce("boom").mockResolvedValue(undefined);
+      await useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().archiveMail(m1);
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(2);
+    });
+
+    it("一括アーカイブは処理中のメールを除いて送る", async () => {
+      const m1 = makeMail("m1");
+      let release: () => void = () => {};
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "archive_mail"
+          ? new Promise<void>((r) => (release = r))
+          : Promise.resolve({ succeeded: ["m2"], failed: [] }),
+      );
+
+      const single = useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().bulkArchiveMails("acc1", ["m1", "m2"]);
+      release();
+      await single;
+
+      const bulk = mockInvoke.mock.calls.find((c) => c[0] === "bulk_archive_mails");
+      expect(bulk?.[1]).toMatchObject({ mailIds: ["m2"] });
+      expect(useErrorStore.getState().toasts.some((t) => t.message.includes("1 件は処理中"))).toBe(true);
     });
   });
 
