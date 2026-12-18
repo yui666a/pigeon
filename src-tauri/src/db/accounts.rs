@@ -88,7 +88,10 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>, AppError> {
     Ok(accounts)
 }
 
-pub fn delete_account(conn: &Connection, id: &str) -> Result<(), AppError> {
+/// アカウントと関連する行を削除し、消したメールの ID を返す。添付キャッシュは
+/// メール ID ごとのディレクトリにあり、行を消すと辿れなくなるので、呼び出し側が
+/// この ID で消す（DB 層はファイルに触らない）。
+pub fn delete_account(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
     // 複数テーブルの削除を原子的に行う（途中失敗でメールだけ消えた
     // 中途半端な状態を残さない）。
     // V1のmailsテーブルにはON DELETE CASCADEがないため、先に手動で削除する。
@@ -97,6 +100,10 @@ pub fn delete_account(conn: &Connection, id: &str) -> Result<(), AppError> {
     //   accounts → projects / drafts、projects → project_directories → project_files 等
     //   fts_mails は db::fts::remove_account_mails で先に削除する（v17 でトリガー廃止）
     let tx = conn.unchecked_transaction()?;
+    let mail_ids = tx
+        .prepare("SELECT id FROM mails WHERE account_id = ?1")?
+        .query_map(params![id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
     crate::db::fts::remove_account_mails(&tx, id)?;
     crate::db::chunks::remove_account_vectors(&tx, id)?;
     tx.execute("DELETE FROM mails WHERE account_id = ?1", params![id])?;
@@ -106,7 +113,7 @@ pub fn delete_account(conn: &Connection, id: &str) -> Result<(), AppError> {
         return Err(AppError::AccountNotFound(id.to_string()));
     }
     tx.commit()?;
-    Ok(())
+    Ok(mail_ids)
 }
 
 pub fn account_exists_by_email(
@@ -248,8 +255,9 @@ mod tests {
         let conn = crate::test_helpers::setup_db();
         seed_account_data(&conn);
 
-        delete_account(&conn, "acc1").unwrap();
+        let deleted_mail_ids = delete_account(&conn, "acc1").unwrap();
 
+        assert_eq!(deleted_mail_ids, ["m1"]);
         assert_eq!(count_rows(&conn, "accounts"), 0);
         assert_eq!(count_rows(&conn, "mails"), 0);
         assert_eq!(count_rows(&conn, "projects"), 0);
