@@ -3,7 +3,9 @@ use rusqlite::Connection;
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::error::AppError;
 use crate::secure_store::SecureStore;
-use crate::state::{ApprovedAttachments, DbState, SecureStoreState, SyncLocks};
+use crate::state::{
+    ApprovedAttachments, ApprovedDirectories, DbState, SecureStoreState, SyncLocks,
+};
 use crate::usecase::{
     AuditSink, Confirmer, DenyConfirmer, Driver, NoOpProgressSink, ProgressSink, SqliteAuditSink,
 };
@@ -18,6 +20,7 @@ pub struct Ctx<'a> {
     /// 初期化済みの実体を直接注入する経路（CLI / MCP、およびテスト）。
     secure_store: Option<&'a SecureStore>,
     approved_attachments: Option<&'a ApprovedAttachments>,
+    approved_directories: Option<&'a ApprovedDirectories>,
     pending: &'a PendingClassifications,
     batches: &'a ClassifyBatches,
     sync_locks: &'a SyncLocks,
@@ -43,6 +46,7 @@ impl<'a> Ctx<'a> {
             secure_store_state: Some(secure_store),
             secure_store: None,
             approved_attachments: None,
+            approved_directories: None,
             pending,
             batches,
             sync_locks,
@@ -69,6 +73,7 @@ impl<'a> Ctx<'a> {
             secure_store_state: None,
             secure_store: Some(secure_store),
             approved_attachments: None,
+            approved_directories: None,
             pending,
             batches,
             sync_locks,
@@ -82,6 +87,12 @@ impl<'a> Ctx<'a> {
     /// 添付の送信許可リストを持たせる（send_mail use case 用のビルダー）。
     pub fn with_approved_attachments(mut self, approved: &'a ApprovedAttachments) -> Self {
         self.approved_attachments = Some(approved);
+        self
+    }
+
+    /// 案件フォルダの許可リストを持たせる（link_project_directory 用のビルダー）。
+    pub fn with_approved_directories(mut self, approved: &'a ApprovedDirectories) -> Self {
+        self.approved_directories = Some(approved);
         self
     }
 
@@ -105,6 +116,7 @@ impl<'a> Ctx<'a> {
             secure_store_state: None,
             secure_store: None,
             approved_attachments: None,
+            approved_directories: None,
             pending,
             batches,
             sync_locks,
@@ -179,6 +191,13 @@ impl<'a> Ctx<'a> {
         static NONE_APPROVED: std::sync::LazyLock<ApprovedAttachments> =
             std::sync::LazyLock::new(ApprovedAttachments::new);
         self.approved_attachments.unwrap_or(&NONE_APPROVED)
+    }
+
+    /// 案件への紐付けを許可したフォルダ。渡されていなければ空で、紐付けは常に拒否される。
+    pub fn approved_directories(&self) -> &ApprovedDirectories {
+        static NONE_APPROVED: std::sync::LazyLock<ApprovedDirectories> =
+            std::sync::LazyLock::new(ApprovedDirectories::default);
+        self.approved_directories.unwrap_or(&NONE_APPROVED)
     }
 
     pub fn pending(&self) -> &PendingClassifications {
