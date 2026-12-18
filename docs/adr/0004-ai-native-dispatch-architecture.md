@@ -293,7 +293,7 @@ Phase 4-2 の段階で SQLite の監査テーブル（migration）と承認キ�
 ### 新 UseCase を追加する手順
 
 1. 型安全な `UseCase`（`Input` / `Output` / `name` / `risk` / `run`）を実装する。破壊的操作は `run` を Ctx 非依存な service 関数に委譲する（4-3 の Sensitive 抽出と同じ形）。
-2. `risk()` で Risk を宣言する。プラン依存なら input から実効プランを引く。
+2. `risk()` で Risk を宣言する。プラン依存なら input から実効プランを引く。利用者が書いた文章を入力に持つなら、そのキーを `audit.rs` の `CONTENT_KEYS` に足す。
 3. レジストリに `register` する。
 4. MCP / CLI に公開してよいかを D13 の条件で決める。公開しないなら `ui_only` を true にする。公開するなら `mcp/egress.rs` のテストに出力の扱いを足す。
 5. これだけで dispatch を通り、ゲート・監査が自動で効き、公開するものは MCP tool としても自動導出される（Phase 5-1）。driver ごとの追加実装は不要。

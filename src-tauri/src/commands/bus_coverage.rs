@@ -1,5 +1,8 @@
 //! 登録済みの command が、dispatch バスに載っているか、載せない理由があるかのどちらかで
 //! あることを確かめる（基準は ADR 0004 D13）。
+//!
+//! 判定は、command の本体に dispatch の呼び出しがあるかだけで行う。dispatch のほかに
+//! 直接の書き込みや送信が残っていても検出できない。
 
 use std::collections::BTreeSet;
 use std::path::Path;
