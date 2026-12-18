@@ -1,9 +1,9 @@
 use tauri::{AppHandle, Manager, State};
 
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
-use crate::commands::auth_commands::{delete_account_secrets, save_password};
 use crate::commands::blocking::run_blocking;
 use crate::context::Ctx;
+use crate::credentials::{delete_account_secrets, save_password};
 use crate::db::accounts;
 use crate::error::AppError;
 use crate::mail_sync::idle;
@@ -112,7 +112,7 @@ fn delete_account_with_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::auth_commands::{load_password, save_oauth_token};
+    use crate::credentials::{load_password, save_oauth_token};
     use crate::models::account::{AccountProvider, OAuthTokenData};
     use crate::test_helpers::setup_db;
 

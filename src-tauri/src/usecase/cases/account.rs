@@ -273,7 +273,7 @@ mod tests {
             expires_at: 9999999999,
             email: "test@gmail.com".to_string(),
         };
-        crate::commands::auth_commands::save_oauth_token(&store, "acc-google", &token_data)
+        crate::credentials::save_oauth_token(&store, "acc-google", &token_data)
             .expect("save token");
 
         let mut accounts = vec![make_account("acc-google", AccountProvider::Google)];

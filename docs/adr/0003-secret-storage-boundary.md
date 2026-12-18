@@ -122,7 +122,7 @@ OAuth クライアント ID/シークレットの供給（2026-07-16 追記）: 
 
 - `src-tauri/src/secure_store.rs` — `SecureStore`（Stronghold ラッパ、insert/get/delete）
 - `src-tauri/src/db/settings.rs` — settings テーブルの get/set
-- `src-tauri/src/commands/auth_commands.rs` — OAuth トークン / パスワードの保存（`oauth_{id}` / `password_{id}`）
+- `src-tauri/src/credentials.rs` — OAuth トークン / パスワードの保存（`oauth_{id}` / `password_{id}`）
 - `src-tauri/src/commands/settings_commands.rs` — LLM 設定の get/set（秘密は本体を返さない）
 - `src-tauri/src/classifier/factory.rs` — SecureStore からの API キー / SA JSON 取得
 

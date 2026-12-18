@@ -170,7 +170,7 @@ pub(crate) async fn resolve_imap_credentials(
     match account.provider {
         AccountProvider::Google => {
             let mut token_data =
-                match crate::commands::auth_commands::load_oauth_token(secure_store, &account.id) {
+                match crate::credentials::load_oauth_token(secure_store, &account.id) {
                     Ok(data) => data,
                     Err(e) => {
                         eprintln!(
@@ -190,7 +190,7 @@ pub(crate) async fn resolve_imap_credentials(
                             &token_data.email,
                             Some(&token_data.refresh_token),
                         )?;
-                        crate::commands::auth_commands::save_oauth_token(
+                        crate::credentials::save_oauth_token(
                             secure_store,
                             &account.id,
                             &token_data,
@@ -203,8 +203,7 @@ pub(crate) async fn resolve_imap_credentials(
             Ok((AuthType::Oauth2, token_data.email, token_data.access_token))
         }
         AccountProvider::Other => {
-            let password =
-                crate::commands::auth_commands::load_password(secure_store, &account.id)?;
+            let password = crate::credentials::load_password(secure_store, &account.id)?;
             Ok((AuthType::Plain, account.email.clone(), password))
         }
     }
