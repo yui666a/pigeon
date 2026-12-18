@@ -187,6 +187,22 @@ pub fn ancestor_path(conn: &Connection, id: &str) -> Result<Vec<Project>, AppErr
     Ok(projects)
 }
 
+/// 案件がアーカイブ済みか。アーカイブは配下に及ぶので、祖先のどれかがアーカイブ済みなら
+/// true（`archive_project` は配下にも印を付けるが、その後に加わった子には付いていない）。
+/// 存在しない id は false。
+pub fn is_archived(conn: &Connection, id: &str) -> Result<bool, AppError> {
+    Ok(conn.query_row(
+        "WITH RECURSIVE anc(parent_id, is_archived) AS (
+             SELECT parent_id, is_archived FROM projects WHERE id = ?1
+             UNION ALL
+             SELECT p.parent_id, p.is_archived FROM projects p JOIN anc a ON p.id = a.parent_id
+         )
+         SELECT EXISTS(SELECT 1 FROM anc WHERE is_archived)",
+        params![id],
+        |row| row.get(0),
+    )?)
+}
+
 /// 「ツアー > 会場 > 音響」形式のパス文字列（パンくず・LLM・訂正ログスナップショット用）。
 pub fn project_path_string(conn: &Connection, id: &str) -> Result<String, AppError> {
     let path = ancestor_path(conn, id)?;
