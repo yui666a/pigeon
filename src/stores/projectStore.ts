@@ -89,6 +89,8 @@ interface ProjectState {
   selectProject: (id: string | null) => void;
   toggleExpanded: (id: string) => void;
   fetchDirectory: (projectId: string) => Promise<void>;
+  /** 案件フォルダを選ばせる。キャンセル・失敗（トーストで通知済み）は null */
+  pickDirectory: () => Promise<string | null>;
   linkDirectory: (projectId: string, path: string) => Promise<void>;
   unlinkDirectory: (projectId: string) => Promise<void>;
   rescanProject: (projectId: string) => Promise<void>;
@@ -244,6 +246,15 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       set({ directories: { ...get().directories, [projectId]: dir } });
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
+    }
+  },
+
+  pickDirectory: async () => {
+    try {
+      return await directoryApi.pickDirectory();
+    } catch (e) {
+      useErrorStore.getState().addError(errorMessage(e));
+      return null;
     }
   },
 

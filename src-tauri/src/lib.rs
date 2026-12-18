@@ -131,6 +131,7 @@ pub fn run() {
         .manage(secure_store_state)
         .manage(OAuthStateStore::new())
         .manage(state::ApprovedAttachments::new())
+        .manage(state::ApprovedDirectories::default())
         .manage(SyncLocks::new())
         .manage(IdleWatchers::new())
         .manage(classifier::service::PendingClassifications::new())
@@ -209,6 +210,7 @@ pub fn run() {
             commands::draft_commands::save_draft,
             commands::draft_commands::get_drafts,
             commands::draft_commands::delete_draft,
+            commands::directory_commands::pick_project_directory,
             commands::directory_commands::link_project_directory,
             commands::directory_commands::unlink_project_directory,
             commands::directory_commands::get_project_directory,

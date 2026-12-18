@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { useProjectStore } from "../../stores/projectStore";
 
 interface ProjectFormProps {
   onSubmit: (
@@ -15,6 +15,7 @@ export function ProjectForm({ onSubmit, onCancel }: ProjectFormProps) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [color, setColor] = useState("#6b7280");
+  const pickDirectory = useProjectStore((s) => s.pickDirectory);
   const [directoryPath, setDirectoryPath] = useState<string | null>(null);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -69,12 +70,8 @@ export function ProjectForm({ onSubmit, onCancel }: ProjectFormProps) {
         <button
           type="button"
           onClick={async () => {
-            const selected = await open({
-              directory: true,
-              multiple: false,
-              title: "案件フォルダを選択",
-            });
-            if (typeof selected === "string") setDirectoryPath(selected);
+            const selected = await pickDirectory();
+            if (selected) setDirectoryPath(selected);
           }}
           className="rounded border border-gray-300 px-2 py-1 text-sm text-gray-600 hover:bg-gray-100"
         >
