@@ -13,7 +13,6 @@ export function SearchModeToggle() {
   const runSearch = useSearchStore((s) => s.runSearch);
 
   const handleSelect = (next: SearchMode) => {
-    if (next === mode) return;
     setMode(next);
     // アクティブな検索があれば新モードで即再実行（結果とモードの不整合を残さない）
     if (query) runSearch(query);

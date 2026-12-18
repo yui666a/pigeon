@@ -2,7 +2,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { SmartViewList } from "../components/sidebar/SmartViewList";
 import { useSavedSearchStore } from "../stores/savedSearchStore";
-import { useSearchStore } from "../stores/searchStore";
+import { useSearchStore, SEARCH_MODE_KEY } from "../stores/searchStore";
 import { useAccountStore } from "../stores/accountStore";
 import { useProjectStore } from "../stores/projectStore";
 import type { SavedSearch } from "../types/savedSearch";
@@ -24,6 +24,7 @@ const saved: SavedSearch = {
 describe("SmartViewList", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
     mockInvoke.mockResolvedValue([]);
     useSavedSearchStore.setState({ savedSearches: [saved], loading: false });
     useSearchStore.setState({
@@ -55,6 +56,7 @@ describe("SmartViewList", () => {
     fireEvent.click(screen.getByText("照明"));
     await waitFor(() => {
       expect(useSearchStore.getState().mode).toBe("semantic");
+      expect(localStorage.getItem(SEARCH_MODE_KEY)).toBeNull();
       expect(mockInvoke).toHaveBeenCalledWith("semantic_search", {
         accountId: "acc1",
         query: "灯体",

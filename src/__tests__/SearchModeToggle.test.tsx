@@ -1,7 +1,7 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { SearchModeToggle } from "../components/sidebar/SearchModeToggle";
-import { useSearchStore } from "../stores/searchStore";
+import { useSearchStore, SEARCH_MODE_KEY } from "../stores/searchStore";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue([]) }));
 
@@ -29,5 +29,12 @@ describe("SearchModeToggle", () => {
     render(<SearchModeToggle />);
     fireEvent.click(screen.getByRole("button", { name: "ベクトル" }));
     expect(runSearch).toHaveBeenCalledWith("照明");
+  });
+
+  it("一時適用で点灯しているモードを押すと既定として保存する", () => {
+    useSearchStore.setState({ mode: "semantic" });
+    render(<SearchModeToggle />);
+    fireEvent.click(screen.getByRole("button", { name: "ベクトル" }));
+    expect(localStorage.getItem(SEARCH_MODE_KEY)).toBe("semantic");
   });
 });
