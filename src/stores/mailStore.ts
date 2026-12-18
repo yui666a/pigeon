@@ -610,13 +610,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   onMailsMoved: (mailIds, projectId) => {
     if (mailIds.length === 0) return;
     const viewing = getViewingProjectId();
-    const staysInView = viewing !== null && isInProjectSubtree(viewing, projectId);
-    if (staysInView) {
-      // 移動先が表示中の案件（配下を含む）なら一覧に残す。除くと再取得までの間ちらつき、
-      // 右ペインで開いているメールも閉じてしまう。未分類側からだけ除いて取り直す
-      for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
-      void get().fetchThreadsByProject(viewing);
-    } else {
+    if (viewing !== null && !isInProjectSubtree(viewing, projectId)) {
       set((state) => {
         let next: MailState = state;
         for (const mailId of mailIds) {
@@ -624,6 +618,18 @@ export const useMailStore = create<MailState>((set, get) => ({
         }
         return next;
       });
+    } else {
+      // INBOX・検索は割り当てに関係なくメールを出し続け、移動先の案件ビューにも残るので、
+      // threads と開いているメールには触らない（未分類ビューの選択だけは外す）
+      for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
+      if (viewing !== null) {
+        void get().fetchThreadsByProject(viewing);
+      } else if (useUiStore.getState().viewMode === "unclassified") {
+        const { selectedMail } = get();
+        if (selectedMail && mailIds.includes(selectedMail.id)) {
+          set({ selectedMail: null, selectedThread: null });
+        }
+      }
     }
     const accountId = useAccountStore.getState().selectedAccountId;
     if (accountId) void get().fetchUnreadCounts(accountId);

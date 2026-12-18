@@ -202,12 +202,31 @@ describe("mailStore", () => {
       expect(unreadCalls()).toHaveLength(1);
     });
 
-    it("マップからの割り当て（mail-assigned）は表示中の一覧から移動元のメールを除き、未読を取り直す", () => {
-      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
-      useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p2" });
-      expect(useMailStore.getState().threads).toHaveLength(0);
-      expect(unreadCalls()).toHaveLength(1);
-    });
+    it.each(["threads", "search", "unclassified", "project"] as const)(
+      "%s ビューでの割り当ては、表示に残るべきメールを除かない",
+      (viewMode) => {
+        const m1 = makeMail("m1");
+        useProjectStore.setState({ selectedProjectId: "p1" });
+        useUiStore.setState({ viewMode });
+        useMailStore.setState({
+          threads: [makeThread([m1])],
+          selectedThread: makeThread([m1]),
+          selectedMail: m1,
+          unclassifiedMails: [m1],
+          unclassifiedThreads: [makeThread([m1])],
+        });
+        useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p2" });
+        const s = useMailStore.getState();
+        // 未分類側はどのビューでも除く。INBOX と検索は案件に関係なくメールを出し続ける
+        expect(s.unclassifiedMails).toHaveLength(0);
+        expect(s.unclassifiedThreads).toHaveLength(0);
+        const keepsOpen = viewMode === "threads" || viewMode === "search";
+        expect(s.selectedMail?.id ?? null).toBe(keepsOpen ? "m1" : null);
+        expect(s.selectedThread === null).toBe(!keepsOpen);
+        expect(s.threads).toHaveLength(viewMode === "project" ? 0 : 1);
+        expect(unreadCalls()).toHaveLength(1);
+      },
+    );
 
     it("移動先が表示中の案件なら一覧から消さず、右ペインのメールも保つ（再取得で最新化）", () => {
       const m1 = makeMail("m1");
@@ -594,6 +613,11 @@ describe("mailStore", () => {
   });
 
   describe("bulkMoveMails", () => {
+    beforeEach(() => {
+      useProjectStore.setState({ selectedProjectId: "src" });
+      useUiStore.setState({ viewMode: "project" });
+    });
+
     it("removes succeeded mails from threads (案件ビューから移動元メールを消す)", async () => {
       const m1 = makeMail("m1");
       const m2 = makeMail("m2");
