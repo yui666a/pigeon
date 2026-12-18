@@ -44,7 +44,6 @@
 | `commands` | Tauri commandsとしてReactに公開するAPI群（mail/account/auth/project/classify） | ✅ Phase 2 実装済 |
 | `secure_store` | Stronghold によるトークン/パスワードの暗号化保存 | ✅ OAuth で追加済 |
 | `classifier` | LLM抽象レイヤー（Ollama / Claude API）・プロジェクト分類・確信度スコア | ✅ Phase 2 実装済 |
-| `search` | SQLite FTS5を使った全文検索・案件横断検索 | Phase 4 予定 |
 
 ## Tauri Commands API
 
@@ -109,7 +108,7 @@ classify_unassigned コマンド呼び出し (account_id)
   → Ollama ヘルスチェック
   → 各メールに対してループ:
     → プロジェクト一覧を再取得（新規作成を反映）
-    → MailSummary 生成（件名・送信者・本文冒頭300文字）
+    → MailSummary 生成（件名・送信者・本文冒頭1000文字）
     → LLM 分類実行 → ClassifyResult 取得
     → 結果に応じて分岐:
         Assign（確信度 >= 閾値）: mail_project_assignments に保存
@@ -120,7 +119,7 @@ classify_unassigned コマンド呼び出し (account_id)
   → フロントエンドで自動リフレッシュ（プロジェクト一覧・未分類一覧）
 ```
 
-### 手動修正 → フィードバック（Phase 3 予定）
+### 手動修正 → フィードバック
 
 ```
 ユーザーがD&Dで案件を変更
@@ -146,7 +145,7 @@ classify_unassigned コマンド呼び出し (account_id)
 | セキュアストレージ | `iota-stronghold` | 使用中（トークン/パスワード暗号化保存） |
 | Deep Link | `tauri-plugin-deep-link` | 使用中（OAuth コールバック受信） |
 | PKCE/暗号 | `sha2` + `rand` + `base64` | 使用中（OAuth PKCE フロー） |
-| SMTP | `lettre` | Phase 4 で追加予定 |
+| SMTP | `lettre` | 使用中（メール送信） |
 
 ## 主要フロントエンドライブラリ
 
@@ -156,8 +155,8 @@ classify_unassigned コマンド呼び出し (account_id)
 | 状態管理 | Zustand 5 | 使用中 |
 | スタイル | Tailwind CSS v4 | 使用中 |
 | テスト | Vitest 4 + React Testing Library | 使用中 |
-| D&D | React DnD | Phase 3 で追加予定 |
-| リッチテキスト | TipTap | Phase 4 で追加予定 |
+| D&D | マウスイベントによる自前実装 | 使用中 |
+| リッチテキスト | TipTap | 使用中（作成画面） |
 
 ## フロントエンドストア
 
