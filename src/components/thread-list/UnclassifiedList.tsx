@@ -5,7 +5,7 @@ import { useMailStore } from "../../stores/mailStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useSelectionStore } from "../../stores/selectionStore";
 import { ClassifyButton } from "./ClassifyButton";
-import { ThreadDragItem } from "./ThreadDragItem";
+import { ThreadItem } from "./ThreadItem";
 import { BulkActionBar } from "./BulkActionBar";
 import { NewProjectFromSelectionForm } from "./NewProjectFromSelectionForm";
 import { NewProjectProposal } from "../common/NewProjectProposal";
@@ -145,7 +145,8 @@ export function UnclassifiedList() {
       {unclassifiedThreads.length > 0 && (
         <div className="flex-1 overflow-y-auto">
           {unclassifiedThreads.map((thread) => (
-            <ThreadDragItem
+            <ThreadItem
+              compact
               key={thread.thread_id}
               thread={thread}
               onClick={selectThread}

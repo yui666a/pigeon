@@ -9,14 +9,17 @@ import { needsConfirmation } from "../../utils/classifyConfidence";
 
 interface ThreadItemProps {
   thread: Thread;
-  selected: boolean;
+  selected?: boolean;
+  /** 未分類一覧の詰めた行（罫線は上側） */
+  compact?: boolean;
   /** memo が効くよう、行ごとのクロージャではなく安定した関数を渡す */
   onClick: (thread: Thread) => void;
 }
 
 export const ThreadItem = memo(function ThreadItem({
   thread,
-  selected,
+  selected = false,
+  compact = false,
   onClick,
 }: ThreadItemProps) {
   const open = () => onClick(thread);
@@ -38,7 +41,9 @@ export const ThreadItem = memo(function ThreadItem({
       tabIndex={0}
       onKeyDown={activateOnKey(open)}
       onMouseDown={onMouseDown}
-      className={`flex w-full cursor-pointer items-start gap-2 border-b px-4 py-3 text-left hover:bg-gray-50 ${bgClass}`}
+      className={`flex w-full cursor-pointer items-start gap-2 px-4 text-left hover:bg-gray-50 ${
+        compact ? "border-t py-2" : "border-b py-3"
+      } ${bgClass}`}
     >
       <input
         type="checkbox"
