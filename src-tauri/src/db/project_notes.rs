@@ -148,9 +148,8 @@ pub fn restore_ai_from_history(
             params![history_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
-        .map_err(AppError::Database)?
-        .ok_or_else(|| AppError::Validation(format!("history not found: {}", history_id)))?;
+        .optional()?
+        .ok_or_else(|| AppError::NoteHistoryNotFound(history_id.to_string()))?;
 
     replace_ai_md_with_history(conn, &project_id, &ai_md)?;
     Ok(project_id)
@@ -272,5 +271,14 @@ mod tests {
         let mut conn = setup_db();
         create_project(&conn);
         assert!(restore_ai_from_history(&mut conn, "nonexistent").is_err());
+    }
+
+    #[test]
+    fn test_restore_from_missing_history_is_not_found() {
+        let mut conn = setup_db();
+        assert!(matches!(
+            restore_ai_from_history(&mut conn, "missing"),
+            Err(AppError::NoteHistoryNotFound(_))
+        ));
     }
 }

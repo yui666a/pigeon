@@ -1,10 +1,8 @@
 import { create } from "zustand";
-import { listen } from "@tauri-apps/api/event";
+import { listenTo } from "../api/events";
 import type { BulkResult, Mail, Thread, ThreadPage, UnreadCounts } from "../types/mail";
 import type {
   MailAssignedEvent,
-  NewMailEvent,
-  NewMailImportedEvent,
   SyncProgress,
 } from "../types/events";
 import { mailApi } from "../api/mailApi";
@@ -27,8 +25,7 @@ interface MailState {
   syncingAccounts: Record<string, number>;
   /** account_id -> 再認証が必要か */
   reauthAccounts: Record<string, boolean>;
-  unclassifiedMails: Mail[];
-  /** 未分類メールのスレッド表示用（unclassifiedMails と同一内容のスレッド版） */
+  /** 未分類メール（スレッド単位）。メール単位の件数は selectUnclassifiedCount で導出する */
   unclassifiedThreads: Thread[];
   syncProgress: SyncProgress | null;
   unreadCounts: UnreadCounts;
@@ -139,7 +136,6 @@ function setFlaggedInState(
       state.selectedMail?.id === mailId
         ? { ...state.selectedMail, is_flagged: flagged }
         : state.selectedMail,
-    unclassifiedMails: setFlaggedInMails(state.unclassifiedMails, mailId, flagged),
     unclassifiedThreads: state.unclassifiedThreads.map((t) =>
       setFlaggedInThread(t, mailId, flagged),
     ),
@@ -181,7 +177,9 @@ function setFolderInState(
       state.selectedMail?.id === mailId
         ? { ...state.selectedMail, folder }
         : state.selectedMail,
-    unclassifiedMails: setFolderInMails(state.unclassifiedMails, mailId, folder),
+    unclassifiedThreads: state.unclassifiedThreads.map((t) =>
+      setFolderInThread(t, mailId, folder),
+    ),
   };
 }
 
@@ -210,7 +208,6 @@ function setAssignedByInState(
       state.selectedMail?.id === mailId
         ? { ...state.selectedMail, assigned_by: assignedBy }
         : state.selectedMail,
-    unclassifiedMails: setAssignedByInMails(state.unclassifiedMails, mailId, assignedBy),
     unclassifiedThreads: state.unclassifiedThreads.map((t) =>
       setAssignedByInThread(t, mailId, assignedBy),
     ),
@@ -226,7 +223,6 @@ function removeMailFromState(state: MailState, mailId: string): Partial<MailStat
       ? removeMailFromThread(state.selectedThread, mailId)
       : null,
     selectedMail: state.selectedMail?.id === mailId ? null : state.selectedMail,
-    unclassifiedMails: state.unclassifiedMails.filter((m) => m.id !== mailId),
     unclassifiedThreads: state.unclassifiedThreads
       .map((t) => removeMailFromThread(t, mailId))
       .filter((t): t is Thread => t !== null),
@@ -281,13 +277,16 @@ let unclassifiedSeq = 0;
 const UNREAD_REFRESH_DELAY_MS = 300;
 let unreadRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 
+/** 読み込み済みの未分類メールの件数 */
+export const selectUnclassifiedCount = (s: MailState): number =>
+  s.unclassifiedThreads.reduce((n, t) => n + t.mails.length, 0);
+
 export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
   selectedMail: null,
   syncingAccounts: {},
   reauthAccounts: {},
-  unclassifiedMails: [],
   unclassifiedThreads: [],
   syncProgress: null,
   unreadCounts: { by_project: {}, unclassified: 0 },
@@ -367,7 +366,6 @@ export const useMailStore = create<MailState>((set, get) => ({
       if (seq !== unclassifiedSeq || get().unclassifiedThreads.length !== offset) return;
       set((state) => ({
         unclassifiedThreads: [...state.unclassifiedThreads, ...page.threads],
-        unclassifiedMails: [...state.unclassifiedMails, ...page.threads.flatMap((t) => t.mails)],
         hasMoreUnclassified: page.has_more,
       }));
     } catch (e) {
@@ -467,7 +465,6 @@ export const useMailStore = create<MailState>((set, get) => ({
         state.selectedMail?.id === mail.id
           ? { ...state.selectedMail, is_read: true }
           : state.selectedMail,
-      unclassifiedMails: markReadInMails(state.unclassifiedMails, mail.id),
       unclassifiedThreads: state.unclassifiedThreads.map((t) =>
         markReadInThread(t, mail.id),
       ),
@@ -509,7 +506,6 @@ export const useMailStore = create<MailState>((set, get) => ({
       selectedThread: state.selectedThread
         ? markUnreadInThread(state.selectedThread, mail.id)
         : state.selectedThread,
-      unclassifiedMails: markUnreadInMails(state.unclassifiedMails, mail.id),
       unclassifiedThreads: state.unclassifiedThreads.map((t) =>
         markUnreadInThread(t, mail.id),
       ),
@@ -525,7 +521,6 @@ export const useMailStore = create<MailState>((set, get) => ({
         selectedThread: state.selectedThread
           ? markReadInThread(state.selectedThread, mail.id)
           : state.selectedThread,
-        unclassifiedMails: markReadInMails(state.unclassifiedMails, mail.id),
         unclassifiedThreads: state.unclassifiedThreads.map((t) =>
           markReadInThread(t, mail.id),
         ),
@@ -600,14 +595,12 @@ export const useMailStore = create<MailState>((set, get) => ({
   fetchUnclassified: async (accountId) => {
     const seq = ++unclassifiedSeq;
     try {
-      // スレッド単位で取得し、メール一覧はフラット化して両方の状態を一致させる
       const page = toPage(
         await mailApi.fetchUnclassifiedThreads(accountId, THREAD_PAGE_SIZE, 0),
       );
       if (seq !== unclassifiedSeq) return;
       set({
         unclassifiedThreads: page.threads,
-        unclassifiedMails: page.threads.flatMap((t) => t.mails),
         hasMoreUnclassified: page.has_more,
       });
     } catch (e) {
@@ -617,7 +610,6 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   removeUnclassifiedMail: (mailId) => {
     set((state) => ({
-      unclassifiedMails: state.unclassifiedMails.filter((m) => m.id !== mailId),
       unclassifiedThreads: state.unclassifiedThreads
         .map((t) => removeMailFromThread(t, mailId))
         .filter((t): t is Thread => t !== null),
@@ -645,7 +637,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   initSyncListener: async () => {
-    const unlisten = await listen<SyncProgress>("sync-progress", (event) => {
+    const unlisten = await listenTo("sync-progress", (event) => {
       const p = event.payload;
       set({ syncProgress: p });
       // 一覧への順次反映は500件ごと（=5バッチに1回）と完了時のみ。
@@ -665,7 +657,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   initBackfillListener: async () => {
-    const unlisten = await listen<SyncProgress>("backfill-progress", (event) => {
+    const unlisten = await listenTo("backfill-progress", (event) => {
       set({ backfillProgress: event.payload });
     });
     return unlisten;
@@ -675,12 +667,12 @@ export const useMailStore = create<MailState>((set, get) => ({
     // バックエンドの IMAP IDLE 監視が新着を検知したら、既存の同期経路で取り込む。
     // 表示中アカウントと無関係に同期してよい（一覧への反映可否は sync-progress
     // リスナーが判断する）。同じアカウントの同期はバックエンドの SyncLocks が直列にする
-    const unlistenDetected = await listen<NewMailEvent>("new-mail-detected", (event) => {
+    const unlistenDetected = await listenTo("new-mail-detected", (event) => {
       void get().syncAccount(event.payload.account_id, true);
     });
     // 通知は同期の戻り値ではなく、実際に取り込んだ件数をバックエンドから受けて出す。
     // 同期中に届いた新着は進行中の同期のもう 1 周で取り込まれ、呼び出し側には 0 が返るため
-    const unlistenImported = await listen<NewMailImportedEvent>("new-mail-imported", (event) => {
+    const unlistenImported = await listenTo("new-mail-imported", (event) => {
       void notifyNewMail(event.payload.count, event.payload.account_id);
     });
     return () => {
@@ -725,7 +717,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   initMailAssignedListener: async () => {
     // 埋め込みマップウィンドウが割り当て成功時に emit する（設計書
     // 2026-07-22-embedding-map-window-design.md §4.4）
-    const unlisten = await listen<MailAssignedEvent>("mail-assigned", (event) => {
+    const unlisten = await listenTo("mail-assigned", (event) => {
       get().handleMailAssigned(event.payload);
     });
     return unlisten;
@@ -828,7 +820,6 @@ useAccountStore.subscribe((state, prev) => {
   useMailStore.setState({
     threads: [],
     unclassifiedThreads: [],
-    unclassifiedMails: [],
     hasMoreThreads: false,
     hasMoreUnclassified: false,
   });

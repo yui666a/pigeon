@@ -1,6 +1,6 @@
 /**
  * バックエンドが emit する Tauri イベントのペイロード型。
- * イベント名と対で使う（listen<SyncProgress>("sync-progress", ...) 等）。
+ * イベント名と対で使う（対応表は api/events.ts の AppEvents）。
  */
 
 /** "sync-progress" / "backfill-progress" イベントのペイロード */

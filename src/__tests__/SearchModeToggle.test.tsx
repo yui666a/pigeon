@@ -1,7 +1,7 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { SearchModeToggle } from "../components/sidebar/SearchModeToggle";
-import { useSearchStore } from "../stores/searchStore";
+import { useSearchStore, SEARCH_MODE_KEY } from "../stores/searchStore";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue([]) }));
 
@@ -24,18 +24,17 @@ describe("SearchModeToggle", () => {
   });
 
   it("検索中のクエリがあればモード切替で再検索する", () => {
-    const searchSpy = vi.fn();
-    useSearchStore.setState({ query: "照明", search: searchSpy });
-    render(<SearchModeToggle accountId="acc1" />);
+    const runSearch = vi.fn();
+    useSearchStore.setState({ query: "照明", runSearch });
+    render(<SearchModeToggle />);
     fireEvent.click(screen.getByRole("button", { name: "ベクトル" }));
-    expect(searchSpy).toHaveBeenCalledWith("acc1", "照明", null);
+    expect(runSearch).toHaveBeenCalledWith("照明");
   });
 
-  it("案件内検索スコープが有効なときはモード切替の再検索にも選択案件を渡す", () => {
-    const searchSpy = vi.fn();
-    useSearchStore.setState({ query: "照明", search: searchSpy });
-    render(<SearchModeToggle accountId="acc1" selectedProjectId="p1" />);
+  it("一時適用で点灯しているモードを押すと既定として保存する", () => {
+    useSearchStore.setState({ mode: "semantic" });
+    render(<SearchModeToggle />);
     fireEvent.click(screen.getByRole("button", { name: "ベクトル" }));
-    expect(searchSpy).toHaveBeenCalledWith("acc1", "照明", "p1");
+    expect(localStorage.getItem(SEARCH_MODE_KEY)).toBe("semantic");
   });
 });
