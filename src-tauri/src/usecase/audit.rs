@@ -28,7 +28,7 @@ impl AuditEntry {
 }
 
 /// 利用者が書いた本文のキー。切り詰めでは短い本文が全文残るため、文字数だけにする。
-const CONTENT_KEYS: &[&str] = &["body_text"];
+const CONTENT_KEYS: &[&str] = &["body_text", "body_html"];
 
 /// 監査ログ用の入力要約。対象の特定（mail_id 等）には十分で、
 /// 長い値は切り詰め、本文は残さない（DB への重複保存を避ける）。
@@ -153,7 +153,11 @@ mod tests {
     #[test]
     fn test_summarize_keeps_only_the_length_of_short_bodies() {
         let summary = summarize_input(&json!({
-            "draft": { "subject": "ご連絡", "body_text": "暗証番号は1234です" },
+            "draft": {
+                "subject": "ご連絡",
+                "body_text": "暗証番号は1234です",
+                "body_html": "<p>暗証番号は1234です</p>"
+            },
             "reply": { "body_text": null }
         }));
         assert!(!summary.contains("1234"), "{summary}");
