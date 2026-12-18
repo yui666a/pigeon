@@ -316,6 +316,17 @@ mod tests {
     }
 
     #[test]
+    fn test_get_account_of_mail() {
+        let conn = crate::test_helpers::setup_db();
+        seed_account_data(&conn);
+        assert_eq!(get_account_of_mail(&conn, "m1").unwrap().id, "acc1");
+        assert!(matches!(
+            get_account_of_mail(&conn, "ghost"),
+            Err(AppError::MailNotFound(_))
+        ));
+    }
+
+    #[test]
     fn test_get_nonexistent_account() {
         let conn = setup_db();
         let result = get_account(&conn, "nonexistent");

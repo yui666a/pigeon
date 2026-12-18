@@ -218,7 +218,7 @@ fn load_target(
 /// メールごとにトークンの更新をやり直して待たせないため。
 struct CredentialCache<'a> {
     secure_store: &'a SecureStore,
-    resolved: HashMap<String, Result<ImapCredentials, String>>,
+    resolved: HashMap<String, Result<ImapCredentials, AppError>>,
     /// 資格情報が得られずに失敗した操作の数
     denied: usize,
 }
@@ -235,9 +235,9 @@ impl<'a> CredentialCache<'a> {
     async fn get(&mut self, account: &Account) -> Result<ImapCredentials, AppError> {
         match self.resolved.get(&account.id) {
             Some(Ok(credentials)) => return Ok(credentials.clone()),
-            Some(Err(message)) => {
+            Some(Err(e)) => {
                 self.denied += 1;
-                return Err(AppError::Imap(message.clone()));
+                return Err(Self::repeat(e));
             }
             None => {}
         }
@@ -246,11 +246,21 @@ impl<'a> CredentialCache<'a> {
             Ok(credentials) => Ok(credentials.clone()),
             Err(e) => {
                 self.denied += 1;
-                Err(e.to_string())
+                Err(Self::repeat(e))
             }
         };
         self.resolved.insert(account.id.clone(), remembered);
         result
+    }
+
+    /// 覚えた失敗をもう一度返すための複製。AppError は Clone できない。再認証の要求だけは
+    /// 呼び出し側が種別で見分けるので保つ。
+    fn repeat(error: &AppError) -> AppError {
+        match error {
+            AppError::ReauthRequired(id) => AppError::ReauthRequired(id.clone()),
+            AppError::Imap(message) => AppError::Imap(message.clone()),
+            other => AppError::Imap(other.to_string()),
+        }
     }
 
     /// 一括操作の結果を返す。1 つのアカウントの認証に失敗して何もできなかったときは
@@ -260,7 +270,7 @@ impl<'a> CredentialCache<'a> {
             && result.succeeded.is_empty()
             && self.denied == result.failed.len();
         match self.resolved.into_values().next() {
-            Some(Err(message)) if nothing_attempted => Err(AppError::Imap(message)),
+            Some(Err(e)) if nothing_attempted => Err(e),
             _ => Ok(result),
         }
     }
@@ -1075,13 +1085,34 @@ mod tests {
         .unwrap();
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
 
-        let input = BulkArchiveMailsInput {
-            mail_ids: vec!["m1".into()],
+        let run = |ids: &[&str]| {
+            let input = BulkArchiveMailsInput {
+                mail_ids: ids.iter().map(|id| id.to_string()).collect(),
+            };
+            BulkArchiveMailsUseCase.run(input, &ctx)
         };
-        let error = BulkArchiveMailsUseCase.run(input, &ctx).await.unwrap_err();
 
-        // フロントは "Reauth required" を含む文言で再認証の要求を見分ける
-        assert!(error.to_string().contains("Reauth required"), "{error}");
+        let error = run(&["m1", "m1"]).await.unwrap_err();
+        assert!(matches!(error, AppError::ReauthRequired(_)), "{error}");
+
+        // 認証以外の失敗が混ざるなら、どのメールがなぜ失敗したかを返す
+        let result = run(&["m1", "m1", "ghost"]).await.unwrap();
+        assert_eq!(result.failed.len(), 3);
+        assert_eq!(result.failed[0].1, result.failed[1].1);
+    }
+
+    #[tokio::test]
+    async fn test_credentials_are_resolved_once_per_account() {
+        let (db, store, _servers) = two_accounts();
+        let account = db
+            .with_conn(|conn| accounts::get_account(conn, "acc1"))
+            .unwrap();
+        let mut creds = CredentialCache::new(&store);
+        creds.get(&account).await.unwrap();
+
+        // もう一度解決すると失敗する状態にしても、覚えたものを返す
+        crate::credentials::delete_account_secrets(&store, "acc1").unwrap();
+        assert!(creds.get(&account).await.is_ok());
     }
 
     #[test]
