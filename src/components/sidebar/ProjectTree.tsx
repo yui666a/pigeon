@@ -270,10 +270,7 @@ function ProjectListInner({
                 selectProject(node.project.id);
                 onSelectProject();
               }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setContextMenu({ x: e.clientX, y: e.clientY, projectId: node.project.id });
-              }}
+              onOpenMenu={(x, y) => setContextMenu({ x, y, projectId: node.project.id })}
               onDrop={handleDropOnProject}
               directory={directories[node.project.id] ?? null}
               scanning={!!scanningProjects[node.project.id]}

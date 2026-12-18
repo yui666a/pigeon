@@ -29,7 +29,7 @@ function renderItem(
           project={project}
           selected={false}
           onSelect={vi.fn()}
-          onContextMenu={vi.fn()}
+          onOpenMenu={vi.fn()}
           onDrop={vi.fn()}
           directory={directory}
           scanning={scanning}

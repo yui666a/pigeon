@@ -107,4 +107,11 @@ describe("SmartViewList", () => {
     expect(screen.queryByDisplayValue("照明")).not.toBeInTheDocument();
     expect(screen.getByText("照明")).toBeInTheDocument();
   });
+
+  it("メニューボタンから右クリックと同じ操作を開ける", () => {
+    render(<SmartViewList accountId="acc1" />);
+    fireEvent.click(screen.getByRole("button", { name: "照明のメニュー" }));
+    expect(screen.getByRole("menuitem", { name: "名前変更" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "削除" })).toBeInTheDocument();
+  });
 });

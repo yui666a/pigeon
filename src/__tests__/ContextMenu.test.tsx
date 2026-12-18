@@ -77,4 +77,30 @@ describe("ContextMenu", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("開くと先頭の項目にフォーカスし、矢印キーで折り返しながら移動する", () => {
+    render(<ContextMenu x={0} y={0} items={defaultItems} onClose={vi.fn()} />);
+    const items = screen.getAllByRole("menuitem");
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: "ArrowDown" });
+    expect(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: "ArrowUp" });
+    fireEvent.keyDown(items[0], { key: "ArrowUp" });
+    expect(items[2]).toHaveFocus();
+  });
+
+  it("閉じると開いた元へフォーカスを戻し、Tab でも閉じる", () => {
+    const opener = document.body.appendChild(document.createElement("button"));
+    opener.focus();
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <ContextMenu x={0} y={0} items={defaultItems} onClose={onClose} />,
+    );
+    fireEvent.keyDown(screen.getAllByRole("menuitem")[0], { key: "Tab" });
+    expect(onClose).toHaveBeenCalled();
+    unmount();
+    expect(opener).toHaveFocus();
+    opener.remove();
+  });
 });
