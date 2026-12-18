@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
+use crate::db::sent_sync::MergeOutcome;
 use crate::db::{mails, sent_sync, uid_rebind};
 use crate::error::AppError;
 use crate::models::mail::Mail;
@@ -37,8 +38,8 @@ pub trait MailRepository {
     fn insert_or_rebind_mail(&self, mail: &Mail) -> Result<bool, AppError>;
 
     /// Sent 同期用: message_id で既存行があれば uid を確定更新、
-    /// 無ければ挿入する。新規挿入時のみ true。
-    fn upsert_sent_mail(&self, mail: &Mail) -> Result<bool, AppError>;
+    /// 無ければ挿入する。重複を統合して消した行があれば、その ID も返す。
+    fn upsert_sent_mail(&self, mail: &Mail) -> Result<MergeOutcome, AppError>;
 
     /// folder 内の最大 uid（行が無ければ 0）。差分同期の watermark 用。
     fn get_max_uid(&self, account_id: &str, folder: &str) -> Result<u32, AppError>;
@@ -80,7 +81,7 @@ impl MailRepository for SqliteMailRepository<'_> {
         uid_rebind::insert_or_rebind_mail(self.conn, mail)
     }
 
-    fn upsert_sent_mail(&self, mail: &Mail) -> Result<bool, AppError> {
+    fn upsert_sent_mail(&self, mail: &Mail) -> Result<MergeOutcome, AppError> {
         sent_sync::upsert_sent_mail(self.conn, mail)
     }
 
@@ -159,13 +160,16 @@ mod tests {
         let mut sent = make_mail("m1", "<m1@ex.com>", "Sent mail", "2026-07-13T10:00:00");
         sent.folder = "Sent".into();
         sent.uid = 3;
-        assert!(repo.upsert_sent_mail(&sent).unwrap(), "新規は挿入される");
+        assert!(
+            repo.upsert_sent_mail(&sent).unwrap().inserted,
+            "新規は挿入される"
+        );
 
         // 同じ message_id はサーバー行として uid 確定更新のみ（新規扱いしない）
         let mut server_copy = make_mail("m2", "<m1@ex.com>", "Sent mail", "2026-07-13T10:00:00");
         server_copy.folder = "Sent".into();
         server_copy.uid = 9;
-        assert!(!repo.upsert_sent_mail(&server_copy).unwrap());
+        assert!(!repo.upsert_sent_mail(&server_copy).unwrap().inserted);
     }
 
     #[test]

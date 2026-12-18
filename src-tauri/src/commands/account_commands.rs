@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use tauri::{AppHandle, Manager, State};
 
+use crate::attachment_cache::{attachments_cache_root, remove_attachment_cache};
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::commands::blocking::run_blocking;
 use crate::context::Ctx;
@@ -54,9 +57,10 @@ pub async fn remove_account(app: AppHandle, id: String) -> Result<(), AppError> 
     idle::stop_watching(&app, &id);
     let account_id = id.clone();
     let result = run_blocking(app.clone(), move |app| {
-        delete_account_with_secrets(
+        delete_account_and_local_data(
             &app.state::<DbState>(),
             app.state::<SecureStoreState>().get()?,
+            &attachments_cache_root(),
             &account_id,
         )
     })
@@ -99,14 +103,20 @@ fn insert_account_with_password(
 
 /// 秘密を消してからアカウントの行を消す。逆順だと、秘密の削除に失敗したときに
 /// 行が無くなっていて、残った秘密を消し直す手段が無い。
-fn delete_account_with_secrets(
+/// 添付キャッシュは行を消した後に消す（失敗しても削除は成功とし、警告だけ残す）。
+fn delete_account_and_local_data(
     db: &DbState,
     secure_store: &SecureStore,
+    cache_root: &Path,
     account_id: &str,
 ) -> Result<(), AppError> {
     delete_account_secrets(secure_store, account_id)?;
     // 数千件の CASCADE・FTS・ベクトルの削除が走る
-    db.with_conn(|conn| accounts::delete_account(conn, account_id))
+    let mail_ids = db.with_conn(|conn| accounts::delete_account(conn, account_id))?;
+    for mail_id in &mail_ids {
+        remove_attachment_cache(cache_root, mail_id);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -182,6 +192,55 @@ mod tests {
         assert_eq!(stored_keys(state.get().unwrap()), 0);
     }
 
+    /// acc1 のメール m1 と、別アカウントのメール（other）に添付キャッシュを作る。
+    fn cached_attachments(db: &DbState) -> tempfile::TempDir {
+        crate::test_helpers::insert_test_mail(&db.0.lock().unwrap(), "m1", "S");
+        let cache = tempfile::tempdir().unwrap();
+        for mail_id in ["m1", "other"] {
+            std::fs::create_dir_all(cache.path().join(mail_id)).unwrap();
+            std::fs::write(cache.path().join(mail_id).join("a.pdf"), b"x").unwrap();
+        }
+        cache
+    }
+
+    #[test]
+    fn test_deleting_an_account_removes_its_attachment_cache() {
+        let db = db();
+        let cache = cached_attachments(&db);
+
+        delete_account_and_local_data(&db, &SecureStore::in_memory(), cache.path(), "acc1")
+            .unwrap();
+
+        assert!(!cache.path().join("m1").exists());
+        assert!(
+            cache.path().join("other/a.pdf").exists(),
+            "ほかのアカウントの添付は残す"
+        );
+    }
+
+    #[test]
+    fn test_attachment_cache_is_kept_when_the_account_cannot_be_deleted() {
+        let db = db();
+        let cache = cached_attachments(&db);
+        db.with_conn(|conn| {
+            Ok(conn.execute_batch(
+                "CREATE TRIGGER fail_delete BEFORE DELETE ON accounts
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )?)
+        })
+        .unwrap();
+
+        assert!(delete_account_and_local_data(
+            &db,
+            &SecureStore::in_memory(),
+            cache.path(),
+            "acc1"
+        )
+        .is_err());
+
+        assert!(cache.path().join("m1/a.pdf").exists());
+    }
+
     #[test]
     fn test_deleting_an_account_removes_only_its_own_secrets() {
         let db = db();
@@ -196,7 +255,9 @@ mod tests {
         save_oauth_token(&store, "acc1", &token).unwrap();
         save_password(&store, "acc2", "other").unwrap();
 
-        delete_account_with_secrets(&db, &store, "acc1").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+
+        delete_account_and_local_data(&db, &store, cache.path(), "acc1").unwrap();
 
         assert_eq!(stored_keys(&store), 1);
         assert_eq!(load_password(&store, "acc2").unwrap(), "other");

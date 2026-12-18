@@ -7,10 +7,13 @@
 //! 進捗イベントの emit は commands/mail_commands.rs 側の責務。
 
 use std::future::Future;
+use std::path::Path;
 
 use async_imap::Session;
 
+use crate::attachment_cache::{attachments_cache_root, remove_attachment_cache};
 use crate::db::repository::{MailRepository, SqliteMailRepository};
+use crate::db::sent_sync::MergeOutcome;
 use crate::db::settings;
 use crate::error::AppError;
 use crate::mail_sync::imap_client::{ImapCredentials, ImapStream};
@@ -42,10 +45,9 @@ impl MergeStrategy {
     }
 
     /// 取得済みメール1件を戦略に従ってリポジトリへ反映する。
-    /// 新規取り込みなら true（既存行の無視・uid 確定更新のみなら false）。
-    pub fn apply(&self, repo: &dyn MailRepository, mail: &Mail) -> Result<bool, AppError> {
+    pub fn apply(&self, repo: &dyn MailRepository, mail: &Mail) -> Result<MergeOutcome, AppError> {
         match self {
-            Self::InsertOrRebind => repo.insert_or_rebind_mail(mail),
+            Self::InsertOrRebind => repo.insert_or_rebind_mail(mail).map(MergeOutcome::inserted),
             Self::UpsertByMessageId => repo.upsert_sent_mail(mail),
         }
     }
@@ -204,27 +206,42 @@ async fn sync_folder_into(
         since_uid,
         initial_limit,
         |batch, progress| {
-            // バッチ単位でロックを取り、挿入してから進捗を通知する
-            state.with_conn(|conn| {
-                let repo = SqliteMailRepository::new(conn);
-                for fetched in batch {
-                    if let Some(mail) =
-                        mime_parser::parse_fetched(&fetched, account_id, logical_folder)
-                    {
-                        // 既存行の無視・uid 更新のみは新規取り込みに数えない
-                        if strategy.apply(&repo, &mail)? {
-                            count += 1;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+            let mails = batch
+                .into_iter()
+                .filter_map(|m| mime_parser::parse_fetched(&m, account_id, logical_folder));
+            count += store_batch(state, strategy, mails, &attachments_cache_root())?;
             on_progress(progress.done, progress.total);
             Ok(())
         },
     )
     .await?;
     Ok(count)
+}
+
+/// 取得した 1 バッチを 1 回のロックで反映し、新規に取り込んだ件数を返す（既存行の無視・
+/// uid 更新のみは数えない）。重複の統合で消えた行の添付キャッシュも消す。途中で失敗しても、
+/// それまでの統合は確定しているので、その分は消す。
+fn store_batch(
+    state: &DbState,
+    strategy: MergeStrategy,
+    mails: impl Iterator<Item = Mail>,
+    cache_root: &Path,
+) -> Result<u32, AppError> {
+    let mut count = 0;
+    let mut removed = Vec::new();
+    let result = state.with_conn(|conn| {
+        let repo = SqliteMailRepository::new(conn);
+        for mail in mails {
+            let outcome = strategy.apply(&repo, &mail)?;
+            count += u32::from(outcome.inserted);
+            removed.extend(outcome.removed_mail_id);
+        }
+        Ok(())
+    });
+    for mail_id in &removed {
+        remove_attachment_cache(cache_root, mail_id);
+    }
+    result.map(|()| count)
 }
 
 /// Sent フォルダをベストエフォートで同期する。
@@ -354,7 +371,7 @@ async fn backfill_folder_into(
                 let repo = SqliteMailRepository::new(conn);
                 for m in batch {
                     if let Some(mail) = mime_parser::parse_fetched(&m, account_id, "INBOX") {
-                        if strategy.apply(&repo, &mail)? {
+                        if strategy.apply(&repo, &mail)?.inserted {
                             fetched += 1;
                         }
                     }
@@ -405,9 +422,9 @@ mod tests {
             Ok(true)
         }
 
-        fn upsert_sent_mail(&self, mail: &Mail) -> Result<bool, AppError> {
+        fn upsert_sent_mail(&self, mail: &Mail) -> Result<MergeOutcome, AppError> {
             self.record(format!("upsert_sent_mail({})", mail.id));
-            Ok(false)
+            Ok(MergeOutcome::default())
         }
 
         fn get_max_uid(&self, _account_id: &str, folder: &str) -> Result<u32, AppError> {
@@ -466,14 +483,75 @@ mod tests {
         let repo = MockMailRepository::default();
         let mail = make_mail("m1", "<m1@ex.com>", "A", "2026-07-13T10:00:00");
 
-        assert!(MergeStrategy::InsertOrRebind.apply(&repo, &mail).unwrap());
-        assert!(!MergeStrategy::UpsertByMessageId
-            .apply(&repo, &mail)
-            .unwrap());
+        assert!(
+            MergeStrategy::InsertOrRebind
+                .apply(&repo, &mail)
+                .unwrap()
+                .inserted
+        );
+        assert!(
+            !MergeStrategy::UpsertByMessageId
+                .apply(&repo, &mail)
+                .unwrap()
+                .inserted
+        );
         assert_eq!(
             *repo.calls.borrow(),
             vec!["insert_or_rebind_mail(m1)", "upsert_sent_mail(m1)"]
         );
+    }
+
+    #[test]
+    fn test_store_batch_removes_attachment_cache_of_merged_duplicate() {
+        let sent = |id: &str, uid: u32, confirmed: bool| {
+            let mut mail = make_mail(id, "<mid@ex.com>", "A", "2026-07-13T10:00:00");
+            mail.folder = "Sent".into();
+            mail.uid = uid;
+            mail.uid_confirmed = confirmed;
+            mail
+        };
+        // 途中で失敗しても、それまでに確定した統合の分は消す
+        for fail_later in [false, true] {
+            let conn = setup_db();
+            crate::db::mails::insert_mail(&conn, &sent("local", 1, false)).unwrap();
+            crate::db::mails::insert_mail(&conn, &sent("dup", 5000, true)).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_insert BEFORE INSERT ON mails WHEN NEW.id = 'bad'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+            let state = DbState(std::sync::Mutex::new(conn));
+            let cache = tempfile::tempdir().unwrap();
+            for id in ["local", "dup"] {
+                std::fs::create_dir_all(cache.path().join(id)).unwrap();
+            }
+            let mut batch = vec![sent("server", 5000, true)];
+            if fail_later {
+                let mut bad = sent("bad", 5001, true);
+                bad.message_id = "<bad@ex.com>".into();
+                batch.push(bad);
+            }
+
+            let result = store_batch(
+                &state,
+                MergeStrategy::UpsertByMessageId,
+                batch.into_iter(),
+                cache.path(),
+            );
+
+            assert_eq!(result.is_err(), fail_later);
+            for id in ["local", "dup"] {
+                let row_exists = state
+                    .with_conn(|conn| crate::db::mails::get_mail_by_id(conn, id))
+                    .is_ok();
+                assert_eq!(cache.path().join(id).exists(), row_exists, "{id}");
+            }
+            assert_eq!(
+                std::fs::read_dir(cache.path()).unwrap().count(),
+                1,
+                "統合で 1 行だけ残る"
+            );
+        }
     }
 
     #[test]
