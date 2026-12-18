@@ -3,6 +3,7 @@ import type {
   DeleteImpact,
   EffectiveContextEntry,
   Project,
+  ProjectChanges,
   ProjectWithDirectory,
 } from "../types/project";
 
@@ -30,13 +31,8 @@ export const projectApi = {
       parentId: parentId ?? null,
     }),
 
-  updateProject: (id: string, name?: string, description?: string, color?: string) =>
-    invokeCommand<void>("update_project", {
-      id,
-      name: name ?? null,
-      description: description ?? null,
-      color: color ?? null,
-    }),
+  updateProject: (id: string, changes: ProjectChanges) =>
+    invokeCommand<void>("update_project", { input: { id, ...changes } }),
 
   /** 親案件を変更する。parentId が null ならルートに移動する */
   setProjectParent: (projectId: string, parentId: string | null) =>

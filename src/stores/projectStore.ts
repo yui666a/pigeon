@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Project } from "../types/project";
+import type { Project, ProjectChanges } from "../types/project";
 import type { ProjectContext, ProjectDirectory } from "../types/directory";
 import { projectApi } from "../api/projectApi";
 import { directoryApi } from "../api/directoryApi";
@@ -75,12 +75,8 @@ interface ProjectState {
     color?: string,
     parentId?: string | null,
   ) => Promise<Project>;
-  updateProject: (
-    id: string,
-    name?: string,
-    description?: string,
-    color?: string,
-  ) => Promise<void>;
+  /** 成否を返す（失敗はトーストで通知済み） */
+  updateProject: (id: string, changes: ProjectChanges) => Promise<boolean>;
   setProjectParent: (projectId: string, parentId: string | null) => Promise<void>;
   archiveProject: (id: string) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
@@ -162,24 +158,17 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  updateProject: async (id, name, description, color) => {
+  updateProject: async (id, changes) => {
     set({ loading: true });
     try {
-      await projectApi.updateProject(id, name, description, color);
-      const projects = get().projects.map((p) =>
-        p.id === id
-          ? {
-              ...p,
-              ...(name !== undefined && { name }),
-              ...(description !== undefined && { description }),
-              ...(color !== undefined && { color }),
-            }
-          : p,
-      );
+      await projectApi.updateProject(id, changes);
+      const projects = get().projects.map((p) => (p.id === id ? { ...p, ...changes } : p));
       set({ projects, loading: false });
+      return true;
     } catch (e) {
       set({ loading: false });
       useErrorStore.getState().addError(errorMessage(e));
+      return false;
     }
   },
 

@@ -47,9 +47,22 @@ impl UseCase for CreateProjectUseCase {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct UpdateProjectInput {
     pub id: String,
+    /// 省略または null で変更しない
     pub name: Option<String>,
-    pub description: Option<String>,
-    pub color: Option<String>,
+    /// 省略で変更しない。null で説明を消す
+    #[serde(default, deserialize_with = "present")]
+    pub description: Option<Option<String>>,
+    /// 省略で変更しない。null で色の指定を消す
+    #[serde(default, deserialize_with = "present")]
+    pub color: Option<Option<String>>,
+}
+
+/// 渡されたフィールドは null でも `Some` にする（欠落の `None` と区別する）
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 pub struct UpdateProjectUseCase;
@@ -213,7 +226,8 @@ mod tests {
     use crate::db::projects;
     use crate::state::{DbState, SyncLocks};
     use crate::test_helpers::setup_db;
-    use crate::usecase::{Risk, UseCase};
+    use crate::usecase::{dispatch, Registry, Risk, UseCase};
+    use serde_json::json;
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
@@ -349,5 +363,52 @@ mod tests {
                 .unwrap(),
             Risk::Sensitive
         );
+    }
+
+    // JSON の欠落は「変えない」、null は「消す」。MCP / CLI / 画面はすべてこの入力を通る
+    #[tokio::test]
+    async fn update_project_distinguishes_missing_from_null() {
+        let (db, pending, batches, locks) = build_states();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+        let mut registry = Registry::new();
+        register_project_cases(&mut registry);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, account_id, name, description, color)
+                 VALUES ('p1', 'acc1', '案件', '説明', '#ff0000')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let out = dispatch(&registry, "update_project", json!({"id": "p1"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out["description"], "説明");
+        assert_eq!(out["color"], "#ff0000");
+
+        let out = dispatch(
+            &registry,
+            "update_project",
+            json!({"id": "p1", "name": null, "description": null, "color": null}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["name"], "案件");
+        assert_eq!(out["description"], json!(null));
+        assert_eq!(out["color"], json!(null));
+    }
+
+    #[test]
+    fn update_project_schema_says_null_clears() {
+        let schema = serde_json::to_value(schemars::schema_for!(UpdateProjectInput)).unwrap();
+        assert_eq!(schema["required"], json!(["id"]));
+        for field in ["description", "color"] {
+            let property = &schema["properties"][field];
+            assert_eq!(property["type"], json!(["string", "null"]), "{field}");
+            assert!(property["description"].as_str().unwrap().contains("null"));
+        }
     }
 }

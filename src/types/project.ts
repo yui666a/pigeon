@@ -1,5 +1,12 @@
 import type { ProjectDirectory } from "./directory";
 
+/** 渡さないフィールドは変えない。null は消す */
+export interface ProjectChanges {
+  name?: string;
+  description?: string | null;
+  color?: string | null;
+}
+
 export interface Project {
   id: string;
   account_id: string;

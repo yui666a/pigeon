@@ -41,16 +41,14 @@ describe("projectApi", () => {
     });
   });
 
-  it("updateProject は省略項目を null に変換して渡す", async () => {
+  it("updateProject は渡したフィールドだけを送り、null は消す指示として残す", async () => {
     mockInvoke.mockResolvedValue(undefined);
 
-    await projectApi.updateProject("p1", "新名称");
+    await projectApi.updateProject("p1", { description: null, color: undefined });
 
+    // undefined は IPC の JSON 化で落ちる（= 変更しない）
     expect(mockInvoke).toHaveBeenCalledWith("update_project", {
-      id: "p1",
-      name: "新名称",
-      description: null,
-      color: null,
+      input: { id: "p1", description: null },
     });
   });
 

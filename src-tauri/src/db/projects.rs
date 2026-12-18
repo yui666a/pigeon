@@ -238,8 +238,8 @@ pub fn update_project(
     let current = get_project(conn, id)?;
 
     let new_name = req.name.as_deref().unwrap_or(&current.name);
-    let new_description = req.description.as_ref().or(current.description.as_ref());
-    let new_color = req.color.as_ref().or(current.color.as_ref());
+    let new_description = req.description.as_ref().unwrap_or(&current.description);
+    let new_color = req.color.as_ref().unwrap_or(&current.color);
 
     conn.execute(
         "UPDATE projects
@@ -567,7 +567,7 @@ mod tests {
         let update_req = UpdateProjectRequest {
             name: Some("Updated Name".into()),
             description: None,
-            color: Some("#00FF00".into()),
+            color: Some(Some("#00FF00".into())),
         };
         let updated = update_project(&conn, &project.id, &update_req).unwrap();
 
