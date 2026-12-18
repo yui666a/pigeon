@@ -3,7 +3,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::cli::runtime::CliRuntime;
 use crate::error::AppError;
+use crate::mcp::egress;
 use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse, INTERNAL_ERROR, METHOD_NOT_FOUND};
+use crate::models::classifier::BODY_PREVIEW_CHARS;
 use crate::usecase::{cases, dispatch, Driver, Registry, UseCaseInfo};
 
 /// UseCase 情報を MCP の tool 定義に変換する。
@@ -15,17 +17,31 @@ pub fn to_tool_definition(info: &UseCaseInfo) -> Value {
     })
 }
 
+/// 出力に無いものを「メールに無い」と誤解させないための、クライアントへの説明。
+fn instructions() -> String {
+    format!(
+        "Mail content is limited for privacy. body_text holds at most the first \
+         {BODY_PREVIEW_CHARS} characters, and body_text_truncated is true when it was cut. \
+         HTML bodies, recipients (To/Cc/Bcc), search snippets and classification reasons \
+         are never returned. Open the mail in Pigeon to see them."
+    )
+}
+
 /// tools/call の結果を MCP の CallToolResult に変換する。
 /// UseCase のエラーは JSON-RPC のエラーではなく `isError: true` の
 /// 成功レスポンスで返す（プロトコルエラーと UseCase エラーは別物）。
-pub fn to_call_tool_result(outcome: Result<Value, String>) -> Value {
+///
+/// 出力を ADR 0002 の境界に収めるのもここで行う。use case の結果をクライアントへ
+/// 返す経路はこの関数だけなので、use case が増えても素通しにならない。
+pub fn to_call_tool_result(outcome: Result<Value, AppError>) -> Value {
     match outcome {
         Ok(out) => {
+            let out = egress::restrict(out);
             let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string());
             serde_json::json!({ "content": [{ "type": "text", "text": text }] })
         }
-        Err(message) => serde_json::json!({
-            "content": [{ "type": "text", "text": message }],
+        Err(e) => serde_json::json!({
+            "content": [{ "type": "text", "text": egress::error_message(&e) }],
             "isError": true
         }),
     }
@@ -119,7 +135,8 @@ async fn handle_request(
             serde_json::json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "pigeon", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "pigeon", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": instructions()
             }),
         ),
         "tools/list" => {
@@ -154,9 +171,7 @@ async fn handle_request(
             };
             // progress は設定しない = NoOpProgressSink。stdout を汚さない。
             let ctx = runtime.ctx();
-            let outcome = dispatch(runtime.registry(), &name, args, &ctx)
-                .await
-                .map_err(|e| e.to_string());
+            let outcome = dispatch(runtime.registry(), &name, args, &ctx).await;
             JsonRpcResponse::success(id, to_call_tool_result(outcome))
         }
         other => JsonRpcResponse::failure(
@@ -188,20 +203,122 @@ mod tests {
 
     #[test]
     fn test_call_tool_result_success_has_no_is_error() {
-        let result = to_call_tool_result(Ok(serde_json::json!({"count": 3})));
+        let result = to_call_tool_result(Ok(serde_json::json!({"mail_count": 3})));
         assert_eq!(result["content"][0]["type"], "text");
         assert!(result["content"][0]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("count")));
+            .is_some_and(|t| t.contains("mail_count")));
         assert!(result.get("isError").is_none());
     }
 
     #[test]
     fn test_call_tool_result_error_is_success_with_is_error_flag() {
         // UseCase のエラーは JSON-RPC エラーではなく isError で返す
-        let result = to_call_tool_result(Err("approval required".to_string()));
+        let result = to_call_tool_result(Err(AppError::Validation("approval required".into())));
         assert_eq!(result["isError"], true);
-        assert_eq!(result["content"][0]["text"], "approval required");
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("approval required")));
+    }
+
+    /// メールを返す tool は、どれも本文の続き・HTML・宛先を返さない（ADR 0002）。
+    #[tokio::test]
+    async fn test_mail_tools_return_only_what_adr_0002_allows() {
+        use std::sync::Mutex;
+
+        use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+        use crate::context::Ctx;
+        use crate::db::{assignments, mails, projects};
+        use crate::state::{DbState, SyncLocks};
+        use crate::test_helpers::{make_mail, setup_db};
+
+        let conn = setup_db();
+        projects::insert_project_with_id(&conn, "p1", "acc1", "案件", None, None, None)
+            .expect("project");
+        for id in ["assigned", "unassigned"] {
+            let subject = format!("見積 {id}");
+            let mut mail = make_mail(id, &format!("<{id}@x>"), &subject, "2026-04-13T10:00:00");
+            mail.body_text = Some(format!("{}TAILSECRET", "あ".repeat(BODY_PREVIEW_CHARS)));
+            mail.body_html = Some("<p>HTMLSECRET</p>".into());
+            mail.to_addr = "to-secret@example.com".into();
+            mail.cc_addr = Some("cc-secret@example.com".into());
+            mails::insert_mail(&conn, &mail).expect("mail");
+        }
+        assignments::assign_mail(&conn, "assigned", "p1", "user", None).expect("assign");
+
+        let db = DbState(Mutex::new(conn));
+        let (pending, batches, locks) = (
+            PendingClassifications::new(),
+            ClassifyBatches::new(),
+            SyncLocks::new(),
+        );
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_driver(Driver::Mcp);
+        let state = ServerState::new();
+
+        for (name, args) in [
+            (
+                "get_threads",
+                serde_json::json!({ "account_id": "acc1", "folder": "INBOX" }),
+            ),
+            (
+                "get_threads_by_project",
+                serde_json::json!({ "project_id": "p1" }),
+            ),
+            (
+                "get_unclassified_threads",
+                serde_json::json!({ "account_id": "acc1" }),
+            ),
+            (
+                // 抜粋は一致した位置の前後なので、冒頭より後ろの本文を含みうる
+                "search_mails",
+                serde_json::json!({ "account_id": "acc1", "query": "TAILSECRET" }),
+            ),
+        ] {
+            let result = to_call_tool_result(dispatch(&state.registry, name, args, &ctx).await);
+            let text = result["content"][0]["text"].as_str().expect("text");
+            assert!(result.get("isError").is_none(), "{name}: {text}");
+            assert!(text.contains("見積"), "{name} はメールを返す: {text}");
+            assert!(text.contains("sender@example.com"), "{name}: {text}");
+            assert!(text.contains("\"body_text_truncated\": true"), "{name}");
+            for secret in ["SECRET", "secret@"] {
+                assert!(
+                    !text.contains(secret),
+                    "{name} が {secret} を返した: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_account_and_project_tools_lose_no_fields() {
+        use std::sync::Mutex;
+
+        use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+        use crate::context::Ctx;
+        use crate::state::{DbState, SyncLocks};
+        use crate::test_helpers::setup_db;
+
+        let conn = setup_db();
+        crate::db::projects::insert_project_with_id(&conn, "p1", "acc1", "案件", None, None, None)
+            .expect("project");
+        let db = DbState(Mutex::new(conn));
+        let (pending, batches, locks) = (
+            PendingClassifications::new(),
+            ClassifyBatches::new(),
+            SyncLocks::new(),
+        );
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_driver(Driver::Mcp);
+        let state = ServerState::new();
+
+        for (name, args) in [
+            ("get_accounts", serde_json::json!({})),
+            ("get_projects", serde_json::json!({ "account_id": "acc1" })),
+        ] {
+            let out = dispatch(&state.registry, name, args, &ctx)
+                .await
+                .expect(name);
+            assert_eq!(egress::restrict(out.clone()), out, "{name}");
+        }
     }
 
     /// tool 一覧はランタイム（DB / SecureStore）に触らず導出できる。

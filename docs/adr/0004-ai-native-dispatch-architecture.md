@@ -199,7 +199,11 @@ Pigeon には Risk ゲート導入前から 2 つの純関数ポリシーモジ�
 | `cloud_policy` | `src-tauri/src/project_context/cloud_policy.rs` | 送ってよいか（`is_cloud_allowed`。ファイル由来データのクラウド LLM 送信可否のフェイルクローズ判定） | データ送信可否 |
 | Risk ゲート（新設） | `usecase/gate.rs` | 実行してよいか・誰が（driver × Risk の認可） | 認可 |
 
-`mail_policy` は「どう実行するか」、`cloud_policy` は「（データを）送ってよいか」を決める。Risk ゲートは「（操作を）実行してよいか、誰が」を決める。3 者は関心が直交しており、補完関係にある。特に archive は、mail_policy の `plan_archive` が返す実効プラン（`CopyThenDelete` か否か）を Risk ゲートが読んで Sensitive / Reversible を決めるという形で接続する。認可（Risk）とデータ送信可否（cloud_policy）と実行方法（mail_policy）を混ぜないことで、それぞれを独立に変更・テストできる。したがって Risk ゲート導入時に既存 2 ポリシーは一切変更しない。
+`mail_policy` は「どう実行するか」、`cloud_policy` は「（データを）送ってよいか」を決める。Risk ゲートは「（操作を）実行してよいか、誰が」を決める。3 者は関心が直交しており、補完関係にある。特に archive は、mail_policy の `plan_archive` が返す実効プラン（`CopyThenDelete` か否か）を Risk ゲートが読んで Sensitive / Reversible を決めるという形で接続する。認可（Risk）とデータ送信可否（cloud_policy）と実行方法（mail_policy）を混ぜないことで、それぞれを独立に変更・テストできる。
+
+MCP の出力も同じ理由で Risk ゲートの対象にしない。`Risk::Read` は「実行してよい」ことだけを意味し、「外部 LLM へ送ってよい」ことは意味しない。何を返すかは [ADR 0002](0002-cloud-llm-data-boundary.md) §6 に従い、dispatch の後、MCP driver が応答を作るところで制限する。
+
+したがって Risk ゲート導入時に既存 2 ポリシーは一切変更しない。
 
 ## 却下した代替案
 
