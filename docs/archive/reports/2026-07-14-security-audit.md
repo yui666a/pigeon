@@ -1,6 +1,6 @@
 # Pigeon セキュリティ監査レポート
 
-- **対象**: `/Users/h.aiso/Projects/pigeon`（Tauri 2 + Rust + React 19/TypeScript のデスクトップメールクライアント）
+- **対象**: `<リポジトリのルート>`（Tauri 2 + Rust + React 19/TypeScript のデスクトップメールクライアント）
 - **実施日**: 2026-07-14
 - **手法**: 静的コード解析（読み取り専用）。4領域を並列監査（Rust機密情報/DB、Tauri commands入力検証/LLM送信境界、フロントエンドXSS、Tauri設定/依存関係）
 - **前提**: 本アプリは外部から届く**悪意あるHTMLメールの表示**が前提であり、メール本文は最も敵対的な入力である
@@ -37,7 +37,7 @@
 **ファイル**: `.env:2-3`
 
 ```
-PIGEON_GOOGLE_CLIENT_ID_DESKTOP=1071668072405-...apps.googleusercontent.com
+PIGEON_GOOGLE_CLIENT_ID_DESKTOP=<client id>.apps.googleusercontent.com
 PIGEON_GOOGLE_CLIENT_SECRET_DESKTOP=GOCSPX-...
 ```
 
