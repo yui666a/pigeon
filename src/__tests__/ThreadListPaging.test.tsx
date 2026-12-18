@@ -36,8 +36,8 @@ describe("ThreadList paging", () => {
     useMailStore.setState({
       threads: Array.from({ length: 200 }, (_, i) => thread(i)),
       hasMoreThreads: true,
-      syncing: false,
-      needsReauth: false,
+      syncingAccounts: {},
+      reauthAccounts: {},
       selectedThread: null,
       syncProgress: null,
     });
