@@ -255,8 +255,9 @@ mod tests {
         let conn = crate::test_helpers::setup_db();
         seed_account_data(&conn);
 
-        delete_account(&conn, "acc1").unwrap();
+        let deleted_mail_ids = delete_account(&conn, "acc1").unwrap();
 
+        assert_eq!(deleted_mail_ids, ["m1"]);
         assert_eq!(count_rows(&conn, "accounts"), 0);
         assert_eq!(count_rows(&conn, "mails"), 0);
         assert_eq!(count_rows(&conn, "projects"), 0);

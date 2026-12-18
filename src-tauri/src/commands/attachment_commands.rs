@@ -548,6 +548,23 @@ mod tests {
     }
 
     #[test]
+    fn test_failed_record_leaves_no_partial_cache() {
+        let conn = setup_db();
+        insert_test_mail(&conn, "m1", "With attachments");
+        let tmp = tempfile::tempdir().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON attachments WHEN NEW.filename = 'b.pdf'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+
+        assert!(cache_attachments(&conn, tmp.path(), "m1", TWO_ATTACHMENTS_EMAIL).is_err());
+
+        assert!(attachments::get_by_mail_id(&conn, "m1").unwrap().is_empty());
+        assert!(!tmp.path().join("m1").exists());
+    }
+
+    #[test]
     fn test_mail_deleted_while_fetching_leaves_no_files() {
         let conn = setup_db();
         let tmp = tempfile::tempdir().unwrap();
