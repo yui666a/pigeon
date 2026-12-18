@@ -2,7 +2,7 @@
 
 ## ステータス
 
-進行中（2026-07-14 起草）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）と 5-1（MCP server driver）は実装済み。4-5 は async UseCase 対応と、`classify_batch` / `sync_account` の bus 載せ替えまで実装済み。残りは rescan などの載せ替え、5-2（承認キューの UI）、5-3（常駐エージェント）。
+進行中（2026-07-14 起草）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）と 5-1（MCP server driver）は実装済み。4-5 は async UseCase 対応と、`classify_batch` / `sync_account` の bus 載せ替えまで実装済み。残りは D13 の基準に当たる command の載せ替え（#275）、5-2（承認キューの UI）、5-3（常駐エージェント）。
 
 `Driver` は `Ui` / `CliInteractive` / `CliAutomated` / `Mcp` / `Agent` の 5 バリアントを持つ。CLI（`pigeon-cli`）は stdin が端末かどうかで `CliInteractive` / `CliAutomated` を選ぶ。Sensitive は `Ui` では実行し、`CliInteractive` では端末で人の確認を取ってから実行し、`CliAutomated` / `Mcp` / `Agent` では承認キューに積む。
 
@@ -179,6 +179,55 @@ Phase 5（driver 追加）。
 
 将来 UI・MCP のいずれかが「単件専用の軽い戻り値」を必要とする場合も、新しい use case を足すのではなく一括版の戻り値設計を見直す。
 
+### D13. バスに載せる基準と、MCP / CLI への公開範囲
+
+#### 基準
+
+DB やサーバーへの書き込み、外部への送信、LLM への送信のどれかを伴う command は、必ずバスに載せる。読み取りだけの UI 用 command と、ダイアログ・OAuth の画面の流れは載せなくてよい。
+
+登録済みのすべての command が、バスに載っているか、次の表に理由があるかのどちらかであることをテスト（`src-tauri/src/commands/bus_coverage.rs`）で確かめる。テストはこの節の表とも照合する。
+
+| バスに載せない command | 理由 |
+|---|---|
+| `get_recent_unread_subjects` `get_projects_with_directories` `get_effective_context` `get_project_delete_impact` `list_saved_searches` `get_drafts` `get_project_directory` `list_project_files` `get_cloud_rules` `get_project_context` `get_project_note` `list_project_note_ai_history` `get_llm_settings` `embedding_map_points` `mail_preview` `embedding_map_projects` | 読み取りだけ |
+| `pick_attachment_files` `pick_project_directory` `save_attachment` | ダイアログで人が選ぶ流れ |
+| `start_oauth` `handle_oauth_callback` | OAuth の画面の流れ。コールバック URL は認可コードを含む |
+| `test_llm_connection` | 保存前の API キーを試すことが目的で、入力から秘密を分けられない |
+| `cancel_classification` | 実行中の処理を止める合図で、プロセス内のメモリしか変えない |
+
+#### 秘密と本文を残さない
+
+dispatch は入力の要約を監査ログへ、保留した入力を承認キューへ平文で書く。そのため、API キーやパスワードは use case の入力に入れない。秘密は command が SecureStore へ保存し、バスには残りだけを渡す。メールや下書きの本文のように利用者が書いた文章は、監査ログには長さだけを残す。承認キューは承認後の実行に入力の全体が要るので、本文も残る。
+
+#### 公開範囲
+
+use case を登録すると、MCP の tool と CLI の `call` にそのまま現れる。MCP / CLI に公開するのは、次をすべて満たすものに限る。満たさないものは `UseCase::ui_only` を true にする。ゲートと監査は同じように通り、UI 以外の driver からは未登録の use case と区別が付かない。
+
+- 対象を、公開済みの tool の出力にある ID で指定できる
+- 画面やプロセス内のメモリに頼らない
+- クラウドへ送れる範囲を変えない。範囲は、何が送られるかを画面で見られる人だけが変える
+
+Risk は UI 専用の use case にも付ける。監査に残り、後で公開したときにゲートが効く。
+
+| UI 専用の command | Risk | UI 専用にする理由 |
+|---|---|---|
+| `approve_classification` `reject_classification` | Reversible | 「人が確かめた」という記録なので、LLM に付けさせない |
+| `approve_new_project` | Reversible | 提案がプロセス内のメモリにある。MCP では `create_project` と `bulk_move_mails` で足りる |
+| `suggest_project_from_mails` | Reversible | 人がまだ見ていない LLM の出力を返す（ADR 0002 §6） |
+| `set_cloud_rule` | 拒否の設定は Reversible、許可の設定とルールの削除は Sensitive | クラウドへ送れる範囲を変える。拒否のルールを消すと、上位のフォルダの許可が効いて範囲が広がりうる |
+| `set_allow_cloud_context` | 許可は Sensitive、不許可は Reversible | クラウドへ送れる範囲を変える |
+| `link_project_directory` | Sensitive | クラウドへ送れる範囲を変える。選んだフォルダの許可リストもプロセス内にある |
+| `unlink_project_directory` `rescan_project_directory` | Reversible | 紐付けの状態を公開していない |
+| `save_project_note_user` `save_project_note_ai` `generate_project_note_ai` `restore_project_note_ai` | Reversible | 案件ノートの中身を MCP へ返さないので、対象も結果も確かめられない |
+| `save_draft` | Reversible | 下書きの一覧を公開していない |
+| `delete_draft` | Sensitive | 同上。消した下書きは戻せない |
+| `create_saved_search` `rename_saved_search` `delete_saved_search` | Reversible | サイドバーの構成で、画面の外では使わない |
+| `list_attachments` `get_inline_images` | キャッシュがあれば Read、サーバーから取得するなら Reversible | 端末内のファイルの場所や画像データを返す |
+| `fetch_external_images` | Sensitive | 取得すると、開封したことが送信者に伝わる |
+| `create_account` | Reversible | パスワードの入力が画面にしかない |
+| `remove_account` | Sensitive | 追加し直せるのが画面だけ |
+| `set_llm_settings` | Sensitive | メールの送信先になる LLM を変える |
+
 ### なぜ dispatch バス中心か（D1 の根拠）
 
 安全性を use case ごとに 1 回だけ定義するためである。Risk と入力スキーマを UseCase 自身が宣言し、dispatch が一元的にゲートをかければ、送信・削除のガードが driver ごとに散らばらない。さらに MCP の tool 一覧・JSON Schema・「この tool は承認が要る」の注記は、各 UseCase が持つ name / 入力スキーマ / risk からレジストリ経由で自動導出できる。UI・MCP・エージェントが同じ能力セットを絶対にズレなく共有する。
@@ -246,7 +295,8 @@ Phase 4-2 の段階で SQLite の監査テーブル（migration）と承認キ�
 1. 型安全な `UseCase`（`Input` / `Output` / `name` / `risk` / `run`）を実装する。破壊的操作は `run` を Ctx 非依存な service 関数に委譲する（4-3 の Sensitive 抽出と同じ形）。
 2. `risk()` で Risk を宣言する。プラン依存なら input から実効プランを引く。
 3. レジストリに `register` する。
-4. これだけで dispatch を通り、ゲート・監査が自動で効き、MCP tool としても自動導出される（Phase 5-1）。driver ごとの追加実装は不要。
+4. MCP / CLI に公開してよいかを D13 の条件で決める。公開しないなら `ui_only` を true にする。公開するなら `mcp/egress.rs` のテストに出力の扱いを足す。
+5. これだけで dispatch を通り、ゲート・監査が自動で効き、公開するものは MCP tool としても自動導出される（Phase 5-1）。driver ごとの追加実装は不要。
 
 ### 拡張点（破壊的変更を起こさない固定点）
 

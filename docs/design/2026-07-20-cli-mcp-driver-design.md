@@ -199,7 +199,7 @@ MCP クライアントの設定に次を追加する。
 
     { "command": "pigeon-cli", "args": ["mcp"] }
 
-`initialize` / `tools/list` / `tools/call` の 3 メソッドに対応する。tools は Registry から自動導出されるため、UseCase をバスに載せれば設定を変えずに露出する。
+`initialize` / `tools/list` / `tools/call` の 3 メソッドに対応する。tools は Registry から自動導出されるため、UseCase をバスに載せれば設定を変えずに露出する。露出させない UseCase は UI 専用にする（条件は [ADR 0004](../adr/0004-ai-native-dispatch-architecture.md) D13）。CLI の `call` と `call --list` も同じ扱いになる。
 
 driver は TTY 判定ではなく `Driver::Mcp` を固定で使う。MCP 経由であることを監査ログに残すためで、`pigeon-cli mcp` が CLI プロセスであっても `CliAutomated` にはしない。
 
