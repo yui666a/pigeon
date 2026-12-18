@@ -1,19 +1,19 @@
 //! 削除・アーカイブ系の use case（Phase 4-3 Sensitive 抽出）。
 //! Risk はプラン依存: mail_policy の実効プラン（サーバー反映の有無）を
-//! DB から引いて決める（ADR 0004 D3）。本体は commands 側の
-//! delete_mail_inner / archive_mail_inner に委譲する。
+//! DB から引いて決める（ADR 0004 D3）。
 
 use serde::Deserialize;
 
-use crate::commands::bulk_commands::BulkResult;
-use crate::commands::mail_commands::{archive_mail_inner, delete_mail_inner, unarchive_mail_inner};
 use crate::context::Ctx;
 use crate::credentials::resolve_imap_credentials;
 use crate::db::{accounts, mails, settings};
 use crate::error::AppError;
-use crate::mail_sync::mail_policy::{plan_archive, ArchivePlan};
-use crate::models::mail::{ThreadPage, UnreadCounts};
-use crate::usecase::{Registry, Risk, UseCase};
+use crate::mail_sync::imap_client::{self, ImapCredentials};
+use crate::mail_sync::mail_policy::{plan_archive, plan_delete, ArchivePlan, DeletePlan};
+use crate::models::account::Account;
+use crate::models::mail::{Mail, ThreadPage, UnreadCounts};
+use crate::state::DbState;
+use crate::usecase::{BulkResult, Registry, Risk, UseCase};
 
 /// 対象メールのアーカイブプランから実効 Risk を求める。
 /// サーバー反映（DeleteOnly / CopyThenDelete）を伴えば Sensitive。
@@ -251,6 +251,99 @@ impl UseCase for BulkArchiveMailsUseCase {
     }
 }
 
+/// 削除・アーカイブ対象のアカウントとメールを読み込む。
+/// アカウント不在は AccountNotFound、メール不在は MailNotFound。
+fn load_mail_context(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    mail_id: &str,
+) -> Result<(Account, Mail), AppError> {
+    let account = accounts::get_account(conn, account_id)?;
+    let mail = mails::get_mail_by_id(conn, mail_id)?;
+    Ok((account, mail))
+}
+
+/// delete_mail の本体。単体（delete_mail）と一括（bulk_delete_mails）の
+/// 両方から呼ばれる。サーバー処理（\Deleted + EXPUNGE）を同期的に実行し、
+/// 成功した場合のみローカル DB から行を削除する（既読と違い楽観更新しない。
+/// 案件割り当て等は CASCADE で消える）。
+///
+/// `creds` を OnceCell で受けるのは「必要になった時点で一度だけ解決」を表すため
+/// （単体は遅延解決、bulk は解決済みを事前投入して全メールで使い回す）。
+async fn delete_mail_inner(
+    state: &DbState,
+    secure_store: &crate::secure_store::SecureStore,
+    account: &Account,
+    creds: &tokio::sync::OnceCell<ImapCredentials>,
+    mail_id: &str,
+) -> Result<(), AppError> {
+    // サーバー処理中は DB ロックを保持しない
+    let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
+
+    if plan_delete(&location.folder, location.uid_confirmed) == DeletePlan::Server {
+        let credentials = creds
+            .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
+            .await?;
+        imap_client::delete_message_remote(account, credentials, &location).await?;
+    }
+
+    // サーバー成功後にのみローカルへ反映する（設計書「エラー・順序の原則」）
+    state.with_conn(|conn| mails::delete_mail(conn, mail_id))?;
+    // DB削除成功後、添付キャッシュをベストエフォートで掃除する
+    // （失敗しても削除自体は成功扱い。孤児化したディスクリークの防止）
+    crate::attachment_cache::remove_attachment_cache_for_mail(mail_id);
+    Ok(())
+}
+
+/// archive_mail の本体。単体（archive_mail）と一括（bulk_archive_mails）の
+/// 両方から呼ばれる。サーバー処理を同期的に実行し、成功した場合のみ
+/// ローカルの folder を 'Archive' に更新する。行は残るため案件割り当て・
+/// スレッド・検索は維持される。
+async fn archive_mail_inner(
+    state: &DbState,
+    secure_store: &crate::secure_store::SecureStore,
+    account: &Account,
+    archive_folder: &str,
+    creds: &tokio::sync::OnceCell<ImapCredentials>,
+    mail_id: &str,
+) -> Result<(), AppError> {
+    let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
+
+    let plan = plan_archive(
+        &account.provider,
+        &location.folder,
+        location.uid_confirmed,
+        archive_folder,
+    );
+    if plan != ArchivePlan::LocalOnly {
+        let copy_dest = match &plan {
+            ArchivePlan::CopyThenDelete(dest) => Some(dest.as_str()),
+            _ => None,
+        };
+        let credentials = creds
+            .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
+            .await?;
+        imap_client::archive_message_remote(account, credentials, &location, copy_dest).await?;
+    }
+
+    state.with_conn(|conn| mails::update_folder(conn, mail_id, "Archive"))
+}
+
+fn unarchive_mail_inner(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    mail_id: &str,
+) -> Result<(), AppError> {
+    let (_account, mail) = load_mail_context(conn, account_id, mail_id)?;
+    if mail.folder != "Archive" {
+        return Err(AppError::Validation(format!(
+            "アーカイブ済みでないメールは解除できません (folder: {})",
+            mail.folder
+        )));
+    }
+    mails::update_folder(conn, mail_id, "INBOX")
+}
+
 /// 一覧取得の既定ページサイズ（スレッド単位）。
 /// 呼び出し側が `limit` を省略したときに適用される。
 /// フロントの `src/constants/paging.ts` の `THREAD_PAGE_SIZE` と揃える。
@@ -397,7 +490,7 @@ mod tests {
 
     use super::*;
     use crate::classifier::service::{ClassifyBatches, PendingClassifications};
-    use crate::state::{DbState, SyncLocks};
+    use crate::state::SyncLocks;
     use crate::test_helpers::{make_mail, setup_db};
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
@@ -846,5 +939,84 @@ mod tests {
         let required = schema["required"].as_array().cloned().unwrap_or_default();
         assert!(!required.iter().any(|v| v == "limit"));
         assert!(!required.iter().any(|v| v == "offset"));
+    }
+
+    #[test]
+    fn test_load_mail_context_returns_account_and_mail() {
+        let conn = setup_db();
+        let mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
+        mails::insert_mail(&conn, &mail).unwrap();
+
+        let (account, loaded) = load_mail_context(&conn, "acc1", "m1").unwrap();
+        assert_eq!(account.id, "acc1");
+        assert_eq!(loaded.id, "m1");
+        assert_eq!(loaded.folder, "INBOX");
+    }
+
+    #[test]
+    fn test_load_mail_context_missing_account() {
+        let conn = setup_db();
+        let mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
+        mails::insert_mail(&conn, &mail).unwrap();
+
+        let result = load_mail_context(&conn, "missing", "m1");
+        assert!(matches!(result, Err(AppError::AccountNotFound(_))));
+    }
+
+    #[test]
+    fn test_load_mail_context_missing_mail() {
+        let conn = setup_db();
+        let result = load_mail_context(&conn, "acc1", "missing");
+        assert!(matches!(result, Err(AppError::MailNotFound(_))));
+    }
+
+    #[test]
+    fn test_unarchive_moves_archived_mail_back_to_inbox() {
+        let conn = setup_db();
+        let mut mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
+        mail.folder = "Archive".into();
+        mails::insert_mail(&conn, &mail).unwrap();
+
+        unarchive_mail_inner(&conn, "acc1", "m1").unwrap();
+
+        let updated = mails::get_mail_by_id(&conn, "m1").unwrap();
+        assert_eq!(updated.folder, "INBOX");
+        assert!(
+            !updated.uid_confirmed,
+            "INBOX での uid は分からないので、サーバー操作に使わせない"
+        );
+    }
+
+    #[test]
+    fn test_unarchive_rejects_non_archived_mail() {
+        // INBOX のメールに対する解除は誤操作なので Validation エラー
+        let conn = setup_db();
+        let mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
+        mails::insert_mail(&conn, &mail).unwrap();
+
+        let result = unarchive_mail_inner(&conn, "acc1", "m1");
+        assert!(matches!(result, Err(AppError::Validation(_))));
+
+        // ローカル状態は変更されない
+        let unchanged = mails::get_mail_by_id(&conn, "m1").unwrap();
+        assert_eq!(unchanged.folder, "INBOX");
+    }
+
+    #[test]
+    fn test_unarchive_missing_account() {
+        let conn = setup_db();
+        let mut mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
+        mail.folder = "Archive".into();
+        mails::insert_mail(&conn, &mail).unwrap();
+
+        let result = unarchive_mail_inner(&conn, "missing", "m1");
+        assert!(matches!(result, Err(AppError::AccountNotFound(_))));
+    }
+
+    #[test]
+    fn test_unarchive_missing_mail() {
+        let conn = setup_db();
+        let result = unarchive_mail_inner(&conn, "acc1", "missing");
+        assert!(matches!(result, Err(AppError::MailNotFound(_))));
     }
 }
