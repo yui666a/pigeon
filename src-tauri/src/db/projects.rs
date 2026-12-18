@@ -562,6 +562,8 @@ mod tests {
     #[test]
     fn test_search_scope_is_evaluated_once_per_query() {
         // 相関サブクエリになると、サブツリーの展開がメールの行ごとに走る
+        // 計画の文言は SQLite の版で変わりうる。SQLite は rusqlite に同梱されているので、
+        // 落ちるとすれば依存を上げたとき。文言だけの違いなら期待値を直す
         let conn = setup_db();
         let plan: Vec<String> = conn
             .prepare(&format!(
