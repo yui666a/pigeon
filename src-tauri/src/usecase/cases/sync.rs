@@ -133,7 +133,17 @@ pub struct BackfillAccountInput {
     pub account_id: String,
     /// 取得する最大件数。5000 を超える値は 5000 として扱う。続きは、exhausted が true に
     /// なるまで繰り返し呼んで取得する。
+    ///
+    /// fetched が 0 で exhausted が false なら、起点になるメールが無いか、同期中である。
+    /// 繰り返しても進まないので、先に sync_account を呼ぶ。一度も同期していない
+    /// アカウントでは、サーバーにメールがあっても exhausted が true になる。
+    #[serde(deserialize_with = "capped_backfill_limit")]
     pub limit: u32,
+}
+
+/// 入力を読むときに切り詰めるのは、上限の適用を実行側で忘れないようにするため。
+fn capped_backfill_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.min(MAX_BACKFILL))
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -185,7 +195,7 @@ async fn backfill_locked(
         ctx.db(),
         &account,
         || resolve_imap_credentials(&account, secure_store),
-        input.limit.min(MAX_BACKFILL),
+        input.limit,
         |done, total| {
             // sync-progress と分けるのは、同じアカウントの同期の進捗と区別するため
             ctx.progress().emit(
@@ -256,6 +266,17 @@ mod tests {
             .expect("run");
         assert_eq!(out, 0);
         assert_eq!(running.take_rerun(), Some(true));
+    }
+
+    #[test]
+    fn test_backfill_limit_is_capped() {
+        for (requested, expected) in [(100, 100), (5000, 5000), (5001, 5000), (u32::MAX, 5000)] {
+            let input: BackfillAccountInput = serde_json::from_value(
+                serde_json::json!({ "account_id": "a", "limit": requested }),
+            )
+            .expect("deserialize");
+            assert_eq!(input.limit, expected, "{requested}");
+        }
     }
 
     #[tokio::test]
