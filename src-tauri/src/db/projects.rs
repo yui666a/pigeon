@@ -560,45 +560,6 @@ mod tests {
     }
 
     #[test]
-    fn test_search_scope_is_evaluated_once_per_query() {
-        // 相関サブクエリになると、サブツリーの展開がメールの行ごとに走る
-        // 計画の文言は SQLite の版で変わりうる。SQLite は rusqlite に同梱されているので、
-        // 落ちるとすれば依存を上げたとき。文言だけの違いなら期待値を直す
-        let conn = setup_db();
-        let plan: Vec<String> = conn
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN
-                 SELECT m.id FROM fts_mails fts
-                 JOIN mails m ON fts.mail_id = m.id
-                 LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
-                 WHERE fts_mails MATCH 'abc' AND {}",
-                scope_predicate(1)
-            ))
-            .unwrap()
-            .query_map(params!["root"], |row| row.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-
-        assert!(
-            plan.iter().any(|step| step.starts_with("LIST SUBQUERY")),
-            "{plan:#?}"
-        );
-        assert!(
-            !plan.iter().any(|step| step.contains("CORRELATED")),
-            "{plan:#?}"
-        );
-        assert!(
-            plan.iter().any(|step| step.contains("idx_projects_parent")),
-            "{plan:#?}"
-        );
-        assert!(
-            !plan.iter().any(|step| step.contains("AUTOMATIC")),
-            "{plan:#?}"
-        );
-    }
-
-    #[test]
     fn test_insert_and_get_project() {
         let conn = setup_db();
 
@@ -1112,6 +1073,45 @@ mod tests {
             rows[0].directory.as_ref().unwrap().path,
             "/tmp/primary",
             "主ディレクトリだけを返す"
+        );
+    }
+
+    #[test]
+    fn test_search_scope_is_evaluated_once_per_query() {
+        // 相関サブクエリになると、サブツリーの展開がメールの行ごとに走る
+        // 計画の文言は SQLite の版で変わりうる。SQLite は rusqlite に同梱されているので、
+        // 落ちるとすれば依存を上げたとき。文言だけの違いなら期待値を直す
+        let conn = setup_db();
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN
+                 SELECT m.id FROM fts_mails fts
+                 JOIN mails m ON fts.mail_id = m.id
+                 LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
+                 WHERE fts_mails MATCH 'abc' AND {}",
+                scope_predicate(1)
+            ))
+            .unwrap()
+            .query_map(params!["root"], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        assert!(
+            plan.iter().any(|step| step.starts_with("LIST SUBQUERY")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("CORRELATED")),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.contains("idx_projects_parent")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("AUTOMATIC")),
+            "{plan:#?}"
         );
     }
 
