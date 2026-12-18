@@ -41,7 +41,7 @@ pub fn insert_project_with_id(
                 "親案件は同じアカウントに属している必要があります".into(),
             ));
         }
-        if parent.is_archived {
+        if is_archived(conn, &parent.id)? {
             return Err(AppError::Validation(
                 "アーカイブ済みの案件の下には作成できません".into(),
             ));
@@ -227,7 +227,7 @@ pub fn set_parent(conn: &Connection, id: &str, new_parent: Option<&str>) -> Resu
                 "親案件は同じアカウントに属している必要があります".into(),
             ));
         }
-        if parent.is_archived {
+        if is_archived(conn, &parent.id)? {
             return Err(AppError::Validation(
                 "アーカイブ済みの案件の下には移動できません".into(),
             ));
@@ -376,7 +376,9 @@ pub fn merge_projects(
             "異なるアカウントの案件はマージできません".into(),
         ));
     }
-    if source.is_archived || target.is_archived {
+    // 統合元は自分の印だけを見る。アーカイブ済み案件の下に残った印の無い子を、
+    // マージで救い出せるようにするため
+    if source.is_archived || is_archived(conn, target_id)? {
         return Err(AppError::Validation(
             "アーカイブ済みの案件はマージできません".into(),
         ));
@@ -525,6 +527,36 @@ mod tests {
 
     fn insert_child(conn: &Connection, id: &str, name: &str, parent: Option<&str>) -> Project {
         insert_project_with_id(conn, id, "acc1", name, None, None, parent).unwrap()
+    }
+
+    #[test]
+    fn test_structure_changes_reject_targets_under_an_archived_ancestor() {
+        // child は印が無くても、親がアーカイブ済みなので一覧の外にある
+        let conn = setup_db();
+        insert_child(&conn, "arch", "旧公演", None);
+        insert_child(&conn, "child", "音響", Some("arch"));
+        insert_child(&conn, "active", "新公演", None);
+        conn.execute(
+            "UPDATE projects SET is_archived = TRUE WHERE id = 'arch'",
+            [],
+        )
+        .unwrap();
+
+        let create =
+            insert_project_with_id(&conn, "new", "acc1", "新規", None, None, Some("child"));
+        assert!(matches!(create, Err(AppError::Validation(_))));
+        assert!(matches!(
+            set_parent(&conn, "active", Some("child")),
+            Err(AppError::Validation(_))
+        ));
+        // メールの有無によらず拒否する
+        assert!(matches!(
+            merge_projects(&conn, "active", "child"),
+            Err(AppError::Validation(_))
+        ));
+        assert!(get_project(&conn, "active").is_ok());
+        // 一覧の外に残った案件を、有効な案件へ統合して救い出すことはできる
+        merge_projects(&conn, "child", "active").unwrap();
     }
 
     #[test]

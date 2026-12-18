@@ -328,15 +328,27 @@ mod tests {
 
     #[test]
     fn test_auto_follow_leaves_reply_to_archived_project_unclassified() {
-        // アーカイブ済み案件に入れると、案件ツリーにも未分類にも出なくなる
-        let conn = confirmed_thread_with(&[("m2", "client@example.com", "me@example.com")]);
-        crate::db::projects::archive_project(&conn, "proj1").unwrap();
+        // アーカイブ済み案件に入れると、案件ツリーにも未分類にも出なくなる。
+        // 祖先だけがアーカイブ済みの場合も同じ
+        for archived in ["proj1", "parent"] {
+            let conn = confirmed_thread_with(&[("m2", "client@example.com", "me@example.com")]);
+            create_project(&conn, "parent", "acc1", "Parent");
+            crate::db::projects::set_parent(&conn, "proj1", Some("parent")).unwrap();
+            conn.execute(
+                "UPDATE projects SET is_archived = TRUE WHERE id = ?1",
+                [archived],
+            )
+            .unwrap();
 
-        assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
-        assert_eq!(
-            crate::db::assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap(),
-            ["m2"]
-        );
+            assert!(
+                auto_follow_threads(&conn, "acc1").unwrap().is_empty(),
+                "{archived}"
+            );
+            assert_eq!(
+                crate::db::assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap(),
+                ["m2"]
+            );
+        }
     }
 
     #[test]

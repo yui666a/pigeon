@@ -196,13 +196,29 @@ mod tests {
         insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
         insert_mail(&conn, &make_mail("m2", "acc1", "S", "2026-04-13T10:00:00"));
         assign_mail(&conn, "m1", "active", "ai", Some(0.5)).unwrap();
-        projects::archive_project(&conn, "archived").unwrap();
+        projects::insert_project_with_id(
+            &conn,
+            "child",
+            "acc1",
+            "Child",
+            None,
+            None,
+            Some("archived"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET is_archived = TRUE WHERE id = 'archived'",
+            [],
+        )
+        .unwrap();
 
         // 割り当て済み（付け替え）・未分類（新規）・承認時の修正
         for result in [
             move_mail_to_project(&conn, "m1", "archived"),
             move_mail_to_project(&conn, "m2", "archived"),
             approve_classification(&conn, "m1", "archived"),
+            // 祖先だけがアーカイブ済み
+            move_mail_to_project(&conn, "m1", "child"),
         ] {
             assert!(matches!(result, Err(AppError::Validation(_))), "{result:?}");
         }
