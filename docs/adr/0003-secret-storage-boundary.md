@@ -119,14 +119,14 @@ OAuth クライアント ID/シークレットの供給（2026-07-16 追記）: 
   - 起きる（パスワード・トークン・API キー・SA JSON・クレデンシャル全般）→ **SecureStore（Stronghold）**。アカウント単位なら `{種別}_{account_id}`、アプリ単位なら固定キー。
   - 起きない（モデル名・エンドポイント・プロバイダ名・リージョン・プロジェクト ID 等）→ **settings テーブル（平文）**。
 - UI へ返すときは、秘密は本体を返さず登録有無の bool のみを返す。
-- 秘密を SecureStore に保存した後に DB 保存が失敗した場合は、SecureStore 側のエントリを削除する補償処理を行い、孤立した秘密を残さない。アカウントの作成は「秘密 → DB」、削除も「秘密 → DB」の順に行う。どちらも途中で失敗したときに、秘密の無いアカウントや、消す手段の無い秘密が残らない。
+- 秘密を SecureStore に保存した後に DB 保存が失敗した場合は、保存前の値に戻す（無かった秘密は消し、上書きした秘密は元の値にする）。`SecureStore::insert_then` が行う。アカウントの作成は「秘密 → DB」、削除も「秘密 → DB」の順に行う。どちらも途中で失敗したときに、秘密の無いアカウントや、消す手段の無い秘密が残らない。
 
 ### 関連ファイル
 
 - `src-tauri/src/secure_store.rs` — `SecureStore`（Stronghold ラッパ、insert/get/delete）
 - `src-tauri/src/db/settings.rs` — settings テーブルの get/set
 - `src-tauri/src/credentials.rs` — OAuth トークン / パスワードの保存（`oauth_{id}` / `password_{id}`）
-- `src-tauri/src/commands/settings_commands.rs` — LLM 設定の get/set（秘密は本体を返さない）
+- `src-tauri/src/commands/settings_commands.rs` — LLM 設定の get/set（秘密は本体を返さない。秘密以外の保存は use case `set_llm_settings`）
 - `src-tauri/src/classifier/factory.rs` — SecureStore からの API キー / SA JSON 取得
 
 ## 参照
