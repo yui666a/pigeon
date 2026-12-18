@@ -18,6 +18,7 @@ pub mod project_notes_sync;
 pub mod search_normalize;
 pub mod search_snippet;
 pub mod secure_store;
+pub mod startup;
 pub mod state;
 pub mod threading;
 pub mod usecase;
@@ -155,127 +156,7 @@ pub fn run() {
                 });
             }
 
-            // 起動時: SecureStore をバックグラウンドで温めておく（ADR 0006 決定 1）。
-            //
-            // 遅延初期化は起動ブロックを解消するが、コスト自体は初回の秘密情報
-            // アクセス時へ移動するだけである。ウィンドウ表示後にここで先回りして
-            // 初期化しておくことで、最初の sync_account でも待たされにくくする。
-            //
-            // 初期化は SecureStoreState 内で直列化されるため、warming 中に
-            // ユーザー操作が来ても二重初期化にはならない（後続は同じ実体を共有する）。
-            // 失敗してもアプリは動き続ける: 失敗は記憶されないので、次に秘密情報が
-            // 必要になった時点で再試行され、そこで明示的なエラーとして表面化する。
-            //
-            // ProcessLock: この spawn は GUI プロセス内で走り、run() の
-            // `_process_lock` が生きている間しか実行されない（Builder::run() が
-            // イベントループ終了まで戻らないため）。よって warming が
-            // Stronghold を開く時点で必ず排他ロックを保持している。
-            {
-                use tauri::Manager;
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    // ブロッキングな scrypt を非同期ランタイムのワーカー上で走らせない
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        if let Err(e) = app_handle.state::<SecureStoreState>().get() {
-                            eprintln!("[warn] secure store: 事前初期化に失敗しました（次回アクセス時に再試行します）: {e}");
-                        }
-                    })
-                    .await;
-                });
-            }
-
-            // 起動時: 全アカウントの IMAP IDLE 監視を開始
-            // （スペック 2026-07-12-imap-idle-design.md）
-            {
-                use tauri::Manager;
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let account_ids: Vec<String> = {
-                        let db = app_handle.state::<DbState>();
-                        let conn = match db.0.lock() {
-                            Ok(c) => c,
-                            Err(_) => return,
-                        };
-                        match db::accounts::list_accounts(&conn) {
-                            Ok(accounts) => accounts.into_iter().map(|a| a.id).collect(),
-                            Err(e) => {
-                                eprintln!("[warn] idle: failed to list accounts: {}", e);
-                                return;
-                            }
-                        }
-                    };
-                    for account_id in account_ids {
-                        mail_sync::idle::start_watching(&app_handle, &account_id);
-                    }
-                });
-            }
-
-            // 起動時バックグラウンドスキャン（スペック§4）
-            {
-                use tauri::Manager;
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let db = app_handle.state::<DbState>();
-                    let targets: Vec<String> = {
-                        let conn = match db.0.lock() {
-                            Ok(c) => c,
-                            Err(_) => return,
-                        };
-                        let mut stmt =
-                            match conn.prepare("SELECT project_id FROM project_directories") {
-                                Ok(s) => s,
-                                Err(_) => return,
-                            };
-                        // バックグラウンドスキャンはベストエフォートだが、行の読み落としを
-                        // 黙って空扱いにせず、失敗は警告ログを残してスキップする（B-10）
-                        let rows = stmt
-                            .query_map([], |row| row.get(0))
-                            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>());
-                        match rows {
-                            Ok(t) => t,
-                            Err(e) => {
-                                eprintln!(
-                                    "[warn] startup scan: failed to read project_directories: {}",
-                                    e
-                                );
-                                return;
-                            }
-                        }
-                    };
-                    if targets.is_empty() {
-                        return;
-                    }
-                    let secure_store_state = app_handle.state::<SecureStoreState>();
-                    // ここが初回アクセスなら、この時点で Stronghold が初期化される
-                    let secure_store = match secure_store_state.get() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("[warn] startup scan: secure store unavailable: {}", e);
-                            return;
-                        }
-                    };
-                    let classifier = match classifier::factory::build_classifier(&db, secure_store)
-                    {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    for project_id in targets {
-                        if let Err(e) = project_context::rescan_project(
-                            &db.0,
-                            classifier.as_ref(),
-                            &project_id,
-                        )
-                        .await
-                        {
-                            eprintln!("[warn] startup scan failed for {}: {}", project_id, e);
-                        }
-                    }
-                });
-            }
-
-            // 起動時: 埋め込みキューの消化パスを1回走らせる（v18 埋め込み基盤）。
-            // Ollama 停止中でも起動は妨げない（with_conn 内・pass 内のエラーは eprintln! のみ）。
-            embedding::worker::spawn_embedding_pass(app.handle(), |_done, _total| {});
+            startup::spawn_tasks(app.handle());
 
             Ok(())
         })
