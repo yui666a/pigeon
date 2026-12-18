@@ -17,7 +17,7 @@
 
 - `docs/design/2026-07-14-ai-native-mcp-architecture-design.md`（中核設計）
 - `docs/archive/specs/2026-07-14-phase4-2-usecase-bus-design.md`（Phase 4-2 詳細設計）
-- リファクタリング調査レポート（`Report.md`、2026-07-13）の §2.4 / §2.5
+- リファクタリング調査レポート（`docs/design/2026-07-13-refactoring-diagnosis.md`）の §2.4 / §2.5
 
 ## コンテキスト
 
@@ -32,9 +32,9 @@ Pigeon は現在、純粋なデスクトップメールクライアントとし�
 
 ### 既存のコマンド直呼び構造の限界
 
-出発点は 2026-07-13 リファクタリング（PR #102〜#123）後の状態である。Report.md の診断が示すとおり、現状の Pigeon には driver が 1 つ（React UI → Tauri commands）しかなく、以下の構造的負債を抱えている。
+出発点は 2026-07-13 リファクタリング（PR #102〜#123）後の状態である。調査レポートの診断が示すとおり、現状の Pigeon には driver が 1 つ（React UI → Tauri commands）しかなく、以下の構造的負債を抱えている。
 
-- ユースケース層が存在しない。`commands/` と Zustand ストアが業務ロジックを兼務しており（Report.md §2.1）、これが commands 層テスト 0 件の根本原因になっている。
+- ユースケース層が存在しない。`commands/` と Zustand ストアが業務ロジックを兼務しており（調査レポート §2.1）、これが commands 層テスト 0 件の根本原因になっている。
 - 破壊的操作（`delete` / `archive` / `flag` / `send`）が command-resident である。`delete_mail_inner` / `archive_mail_inner` は Tauri `State` を直接受け取り、`set_flagged` / `mark_unread` / `mark_read` は service 関数すら存在しない。これらは同時に最も強くゲートを必要とする Sensitive 操作である。
 - 認可層（`UseCase` / risk / gate 抽象）が皆無である。
 
@@ -42,7 +42,7 @@ MCP と常駐エージェントを追加すると、送信・削除のガード�
 
 ### あるべき姿は既にコードベース内にある
 
-Report.md §1・§9 が指摘するとおり、`classifier` の trait port（`LlmClassifier` / `TextGenerator`）と `project_context::rescan_project`（`&dyn TextGenerator` を注入で受けるユースケース関数）が、依存注入とテスト容易性の好例として既に存在する。本アーキテクチャは新パラダイムの導入ではなく、この既存パターンを「use case を command から水平に引き剥がす」形で展開するものである。
+調査レポート §1・§9 が指摘するとおり、`classifier` の trait port（`LlmClassifier` / `TextGenerator`）と `project_context::rescan_project`（`&dyn TextGenerator` を注入で受けるユースケース関数）が、依存注入とテスト容易性の好例として既に存在する。本アーキテクチャは新パラダイムの導入ではなく、この既存パターンを「use case を command から水平に引き剥がす」形で展開するものである。
 
 ## 決定
 
@@ -303,7 +303,7 @@ Phase 4-2 の段階で SQLite の監査テーブル（migration）と承認キ�
 - `gate::check(risk, driver) -> GateOutcome`（4-4 で確定）。ゲートは判定のみを返し、承認キュー投入は use case 名と input を持つ dispatch が行う。4-2 時点の `Result<(), AppError>` 版から変更した。
 - `Driver` enum は 3 バリアントで固定。Phase 5 で分岐の中身のみ実装する。
 - `AuditSink` trait は 4-2 で固定。4-4 で `SqliteAuditSink` を差し込む。`AuditEntry` のフィールド（4-2 は use_case / risk / driver のみ）は 4-4 の SQLite スキーマ確定時に timestamp・input 概要を足す。
-- 承認キューは 3 driver 共通の 1 つとする。UI に「保留中の Sensitive 操作」の一覧という新しい共有状態が入る（Phase 5-2）。これに合わせてフロントの mailStore 分割・上位フックへのオーケストレーション抽出を整理する（Report.md §4.5・§2.1 で指摘済みの「フロントのストアがアプリケーション層を兼務」問題の解消点）。
+- 承認キューは 3 driver 共通の 1 つとする。UI に「保留中の Sensitive 操作」の一覧という新しい共有状態が入る（Phase 5-2）。これに合わせてフロントの mailStore 分割・上位フックへのオーケストレーション抽出を整理する（調査レポート §4.5・§2.1 で指摘済みの「フロントのストアがアプリケーション層を兼務」問題の解消点）。
 
 ### スコープ外（YAGNI）
 
@@ -320,7 +320,7 @@ Phase 4-2 の段階で SQLite の監査テーブル（migration）と承認キ�
 
 - `docs/design/2026-07-14-ai-native-mcp-architecture-design.md` — AI-Native アーキテクチャ中核設計（現役 design、恒久保持）。
 - `docs/archive/specs/2026-07-14-phase4-2-usecase-bus-design.md` — Phase 4-2 UseCase バス詳細設計。
-- `Report.md`（リファクタリング調査レポート、2026-07-13）— §2.4 境界づけられたコンテキスト / §2.5 目標ディレクトリ構成 / §1 アーキテクチャの核心。本アーキテクチャの原資となった診断。
+- `docs/design/2026-07-13-refactoring-diagnosis.md`（リファクタリング調査レポート）— §2.4 境界づけられたコンテキスト / §2.5 目標ディレクトリ構成 / §1 アーキテクチャの核心。本アーキテクチャの原資となった診断。
 - `docs/design/2026-04-12-pigeon-design.md` — Pigeon 全体設計書。
 - `src-tauri/src/mail_sync/mail_policy.rs` / `src-tauri/src/project_context/cloud_policy.rs` — Risk ゲートと層の違う既存ポリシー（変更しない）。
 - `src-tauri/src/context.rs` — Phase 4-1 で導入済みの `Ctx`。4-2 で driver / audit を追加する。

@@ -21,6 +21,11 @@ export interface NewMailImportedEvent {
   count: number;
 }
 
+/** "account-selected" イベント。メインウィンドウが選択中アカウントを別ウィンドウへ知らせる */
+export interface AccountSelectedEvent {
+  account_id: string | null;
+}
+
 /** "mail-assigned" イベント（埋め込みマップでの手動割り当て）のペイロード。
  *  別ウィンドウが emit し、メインウィンドウが listen して表示へ反映する */
 export interface MailAssignedEvent {
