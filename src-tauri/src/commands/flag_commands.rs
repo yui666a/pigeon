@@ -4,7 +4,7 @@ use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::commands::mail_commands::{
     push_flag_remote, resolve_imap_credentials, run_server_push, RemoteFlagOp,
 };
-use crate::commands::mail_policy::is_local_only_folder;
+use crate::commands::mail_policy::is_local_only;
 use crate::context::Ctx;
 use crate::db::{accounts, mails};
 use crate::error::AppError;
@@ -47,9 +47,9 @@ pub(crate) async fn set_flagged_service(
     flagged: bool,
     background: bool,
 ) -> Result<(), AppError> {
-    let (folder, uid) = state.with_conn(|conn| mails::set_flagged(conn, mail_id, flagged))?;
+    let location = state.with_conn(|conn| mails::set_flagged(conn, mail_id, flagged))?;
 
-    if is_local_only_folder(&folder) {
+    if is_local_only(&location.folder, location.uid_confirmed) {
         return Ok(());
     }
 
@@ -62,18 +62,9 @@ pub(crate) async fn set_flagged_service(
     } else {
         RemoteFlagOp::RemoveFlagged
     };
-    let label = format!("set_flagged (mail {mail_id}, uid {uid})");
+    let label = format!("set_flagged (mail {mail_id}, uid {})", location.uid);
     run_server_push(background, label, async move {
-        push_flag_remote(
-            &account,
-            &auth_type,
-            &username,
-            &credential,
-            &folder,
-            uid,
-            op,
-        )
-        .await
+        push_flag_remote(&account, &auth_type, &username, &credential, &location, op).await
     })
     .await
 }
@@ -111,9 +102,9 @@ pub(crate) async fn mark_unread_service(
     mail_id: &str,
     background: bool,
 ) -> Result<(), AppError> {
-    let (folder, uid) = state.with_conn(|conn| mails::mark_unread(conn, mail_id))?;
+    let location = state.with_conn(|conn| mails::mark_unread(conn, mail_id))?;
 
-    if is_local_only_folder(&folder) {
+    if is_local_only(&location.folder, location.uid_confirmed) {
         return Ok(());
     }
 
@@ -121,15 +112,14 @@ pub(crate) async fn mark_unread_service(
     let (auth_type, username, credential) =
         resolve_imap_credentials(&account, secure_store).await?;
 
-    let label = format!("mark_unread (mail {mail_id}, uid {uid})");
+    let label = format!("mark_unread (mail {mail_id}, uid {})", location.uid);
     run_server_push(background, label, async move {
         push_flag_remote(
             &account,
             &auth_type,
             &username,
             &credential,
-            &folder,
-            uid,
+            &location,
             RemoteFlagOp::RemoveSeen,
         )
         .await

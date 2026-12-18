@@ -1,4 +1,4 @@
-import { render, act } from "@testing-library/react";
+import { render, act, screen } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ThreadList } from "../components/thread-list/ThreadList";
 import { useAccountStore } from "../stores/accountStore";
@@ -33,8 +33,8 @@ describe("ThreadList fetch triggers", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-      syncing: false,
-      needsReauth: false,
+      syncingAccounts: {},
+      reauthAccounts: {},
       syncProgress: null,
     });
     useSelectionStore.getState().clear();
@@ -81,9 +81,19 @@ describe("ThreadList fetch triggers", () => {
     render(<ThreadList viewMode="threads" />);
     await act(async () => {});
 
-    expect(useMailStore.getState().needsReauth).toBe(true);
+    expect(useMailStore.getState().reauthAccounts.acc1).toBe(true);
     // 先行のキャッシュ取得のみ。再認証が必要なら同期後の再取得はしない
     expect(callsOf("get_threads")).toHaveLength(1);
+  });
+
+  it("does not show the reauth prompt for another account's reauth error", async () => {
+    // 別アカウント（acc2）の再認証エラーで、表示中の acc1 に再ログインを出さない
+    useMailStore.setState({ reauthAccounts: { acc2: true } });
+
+    render(<ThreadList viewMode="threads" />);
+    await act(async () => {});
+
+    expect(screen.queryByText("再ログイン")).not.toBeInTheDocument();
   });
 
   it("does not fetch stale threads after switching accounts mid-sync", async () => {

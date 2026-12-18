@@ -1,7 +1,12 @@
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import type { BulkResult, Mail, Thread, ThreadPage, UnreadCounts } from "../types/mail";
-import type { MailAssignedEvent, NewMailEvent, SyncProgress } from "../types/events";
+import type {
+  MailAssignedEvent,
+  NewMailEvent,
+  NewMailImportedEvent,
+  SyncProgress,
+} from "../types/events";
 import { mailApi } from "../api/mailApi";
 import { errorMessage, isReauthError } from "../api/errors";
 import { useErrorStore } from "./errorStore";
@@ -18,8 +23,10 @@ interface MailState {
   threads: Thread[];
   selectedThread: Thread | null;
   selectedMail: Mail | null;
-  syncing: boolean;
-  needsReauth: boolean;
+  /** account_id -> 進行中の同期の数（同じアカウントの同期はバックエンドで直列に実行される） */
+  syncingAccounts: Record<string, number>;
+  /** account_id -> 再認証が必要か */
+  reauthAccounts: Record<string, boolean>;
   unclassifiedMails: Mail[];
   /** 未分類メールのスレッド表示用（unclassifiedMails と同一内容のスレッド版） */
   unclassifiedThreads: Thread[];
@@ -39,7 +46,8 @@ interface MailState {
   fetchMoreThreads: () => Promise<void>;
   /** 未分類一覧の続きを1ページ分追加取得する */
   fetchMoreUnclassified: (accountId: string) => Promise<void>;
-  syncAccount: (accountId: string) => Promise<number>;
+  /** notifyNewMail: IDLE の新着検知からの同期（取り込んだ新着をバックエンドが通知させる） */
+  syncAccount: (accountId: string, notifyNewMail?: boolean) => Promise<number>;
   backfillAccount: (accountId: string, limit: number) => Promise<void>;
   setThreads: (threads: Thread[]) => void;
   selectThread: (thread: Thread | null) => void;
@@ -59,11 +67,30 @@ interface MailState {
   initNewMailListener: () => Promise<() => void>;
   /** 埋め込みマップでの手動割り当て（mail-assigned）を表示へ反映する */
   handleMailAssigned: (payload: MailAssignedEvent) => void;
+  /** メールが案件へ移った後の表示反映の唯一の入口（一覧からの除去・未読の取り直し・移動先の再取得） */
+  onMailsMoved: (mailIds: string[], projectId: string) => void;
   initMailAssignedListener: () => Promise<() => void>;
   initBackfillListener: () => Promise<() => void>;
   bulkDeleteMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkArchiveMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkMoveMails: (mailIds: string[], projectId: string) => Promise<BulkResult | null>;
+}
+
+/** そのアカウントの同期が進行中か */
+export function isSyncing(state: Pick<MailState, "syncingAccounts">, accountId: string): boolean {
+  return (state.syncingAccounts[accountId] ?? 0) > 0;
+}
+
+function addCount(counts: Record<string, number>, key: string, delta: number) {
+  const next = (counts[key] ?? 0) + delta;
+  if (next > 0) return { ...counts, [key]: next };
+  return omitKey(counts, key);
+}
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const { [key]: _removed, ...rest } = record;
+  return rest;
 }
 
 function markReadInMails(mails: Mail[], mailId: string): Mail[] {
@@ -250,12 +277,16 @@ function releaseMailIds(ids: string[]): void {
 let threadsSeq = 0;
 let unclassifiedSeq = 0;
 
+// j/k の連打で未読数の取り直しが DB ロックを奪い合わないよう、落ち着いてから1回にする
+const UNREAD_REFRESH_DELAY_MS = 300;
+let unreadRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
 export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
   selectedMail: null,
-  syncing: false,
-  needsReauth: false,
+  syncingAccounts: {},
+  reauthAccounts: {},
   unclassifiedMails: [],
   unclassifiedThreads: [],
   syncProgress: null,
@@ -344,20 +375,31 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
   },
 
-  syncAccount: async (accountId) => {
-    // 多重実行ガード（バックエンドにもアカウント単位ロックがあり、これは
-    // 画面遷移や開発モードの二重effectで無駄なinvokeを出さないための前段）
-    if (get().syncing) return 0;
-    set({ syncing: true, needsReauth: false });
+  syncAccount: async (accountId, notifyNewMail = false) => {
+    // 同期中でも捨てずに invoke する。バックエンドが進行中の同期への再実行要求に
+    // まとめるため、同期中に届いた新着（IDLE）も取りこぼさない
+    set((state) => ({
+      syncingAccounts: addCount(state.syncingAccounts, accountId, 1),
+    }));
     try {
-      const count = await mailApi.syncAccount(accountId);
-      set({ syncing: false, syncProgress: null });
+      const count = await mailApi.syncAccount(accountId, notifyNewMail);
+      set((state) => ({
+        syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
+        reauthAccounts: omitKey(state.reauthAccounts, accountId),
+        syncProgress: null,
+      }));
       // 同期でフラグ再同期（他クライアントの既読変更）が反映されるため取り直す
       void get().fetchUnreadCounts(accountId);
       return count;
     } catch (e) {
       const isReauth = isReauthError(e);
-      set({ syncing: false, needsReauth: isReauth, syncProgress: null });
+      set((state) => ({
+        syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
+        reauthAccounts: isReauth
+          ? { ...state.reauthAccounts, [accountId]: true }
+          : state.reauthAccounts,
+        syncProgress: null,
+      }));
       if (!isReauth) {
         useErrorStore.getState().addError(errorMessage(e));
       }
@@ -432,7 +474,13 @@ export const useMailStore = create<MailState>((set, get) => ({
     }));
     mailApi
       .markRead(mail.account_id, mail.id)
-      .then(() => get().fetchUnreadCounts(mail.account_id))
+      .then(() => {
+        clearTimeout(unreadRefreshTimer);
+        unreadRefreshTimer = setTimeout(
+          () => void get().fetchUnreadCounts(mail.account_id),
+          UNREAD_REFRESH_DELAY_MS,
+        );
+      })
       .catch((e) => {
         console.error("mark_read failed:", e);
       });
@@ -577,6 +625,9 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   applyAssignmentApproved: (mailId, projectId) => {
+    // 別案件へ修正すると案件別の未読数が変わる
+    const accountId = useAccountStore.getState().selectedAccountId;
+    if (accountId) void get().fetchUnreadCounts(accountId);
     const viewing = getViewingProjectId();
     // 確定先が今見ている案件のサブツリーの外へ出た場合だけ取り除く
     // （一括移動と同じ楽観更新の挙動に揃える）。集約表示では子案件も表示対象
@@ -623,27 +674,52 @@ export const useMailStore = create<MailState>((set, get) => ({
   initNewMailListener: async () => {
     // バックエンドの IMAP IDLE 監視が新着を検知したら、既存の同期経路で取り込む。
     // 表示中アカウントと無関係に同期してよい（一覧への反映可否は sync-progress
-    // リスナーが判断する）。多重実行は syncing フラグと SyncLocks が抑止する
-    const unlisten = await listen<NewMailEvent>("new-mail-detected", (event) => {
-      void get()
-        .syncAccount(event.payload.account_id)
-        .then((count) => {
-          // 実際に取り込まれた件数を条件にする（IDLE の誤検知や
-          // 同期中ガード・エラー時の count=0 では空通知を出さない）
-          if (count > 0) void notifyNewMail(count, event.payload.account_id);
-        });
+    // リスナーが判断する）。同じアカウントの同期はバックエンドの SyncLocks が直列にする
+    const unlistenDetected = await listen<NewMailEvent>("new-mail-detected", (event) => {
+      void get().syncAccount(event.payload.account_id, true);
     });
-    return unlisten;
+    // 通知は同期の戻り値ではなく、実際に取り込んだ件数をバックエンドから受けて出す。
+    // 同期中に届いた新着は進行中の同期のもう 1 周で取り込まれ、呼び出し側には 0 が返るため
+    const unlistenImported = await listen<NewMailImportedEvent>("new-mail-imported", (event) => {
+      void notifyNewMail(event.payload.count, event.payload.account_id);
+    });
+    return () => {
+      unlistenDetected();
+      unlistenImported();
+    };
+  },
+
+  onMailsMoved: (mailIds, projectId) => {
+    if (mailIds.length === 0) return;
+    const viewing = getViewingProjectId();
+    if (viewing !== null && !isInProjectSubtree(viewing, projectId)) {
+      set((state) => {
+        let next: MailState = state;
+        for (const mailId of mailIds) {
+          next = { ...next, ...removeMailFromState(next, mailId) };
+        }
+        return next;
+      });
+    } else {
+      // INBOX・検索は割り当てに関係なくメールを出し続け、移動先の案件ビューにも残るので、
+      // threads と開いているメールには触らない（未分類ビューの選択だけは外す）
+      for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
+      if (viewing !== null) {
+        void get().fetchThreadsByProject(viewing);
+      } else if (useUiStore.getState().viewMode === "unclassified") {
+        const { selectedMail } = get();
+        if (selectedMail && mailIds.includes(selectedMail.id)) {
+          set({ selectedMail: null, selectedThread: null });
+        }
+      }
+    }
+    const accountId = useAccountStore.getState().selectedAccountId;
+    if (accountId) void get().fetchUnreadCounts(accountId);
   },
 
   handleMailAssigned: (payload) => {
-    // 割り当て済みになったメールを未分類リストから除去する
-    get().removeUnclassifiedMail(payload.mail_id);
-    // 割り当て先の案件を表示中なら一覧を取り直して新着行を反映する
-    const viewing = getViewingProjectId();
-    if (viewing === payload.project_id) {
-      void get().fetchThreadsByProject(payload.project_id);
-    }
+    // 分類済みメールの移動も含め、全状態からの除去・未読・移動先の再取得は onMailsMoved が担う
+    get().onMailsMoved([payload.mail_id], payload.project_id);
   },
 
   initMailAssignedListener: async () => {
@@ -697,13 +773,7 @@ export const useMailStore = create<MailState>((set, get) => ({
       // 移動が確定したメールは表示中のリスト（案件ビュー・未分類ビュー）から
       // 除去し、移動したことが一目で分かるようにする。失敗分は残して再操作
       // できるようにする（削除フローと同じ removeMailFromState を再利用）
-      set((state) => {
-        let next: MailState = state;
-        for (const mailId of result.succeeded) {
-          next = { ...next, ...removeMailFromState(next, mailId) };
-        }
-        return next;
-      });
+      get().onMailsMoved(result.succeeded, projectId);
       reportBulkResult(result, "案件への移動");
       return result;
     } catch (e) {
@@ -712,6 +782,15 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
   },
 }));
+
+/** projectId が viewing 自身またはその配下か（集約表示の対象か） */
+function isInProjectSubtree(viewing: string, projectId: string): boolean {
+  if (viewing === projectId) return true;
+  return collectSubtreeIds(
+    buildProjectTree(useProjectStore.getState().projects),
+    viewing,
+  ).has(projectId);
+}
 
 /** 一括操作の結果をトーストで要約表示する。失敗が1件でも混在する場合は
  * 成功件数を含めてもエラートーストにする（一部失敗を成功扱いに見せない） */
@@ -730,6 +809,14 @@ function reportBulkResult(result: BulkResult, actionLabel: string): void {
     useErrorStore.getState().addError(`${actionLabel}に失敗しました（${failed.length}件）`);
   }
 }
+
+// 再認証が済んだアカウントを同期し直す（成功すれば再ログイン表示も下りる）。accountStore から
+// 呼ばないのは、accountStore が本ストアを import すると循環し、先に accountStore を読み込んだとき
+// 下の subscribe が未初期化の useAccountStore に触れてロードに失敗するため。
+useAccountStore.subscribe((state, prev) => {
+  if (state.oauthStatus !== "success" || prev.oauthStatus === "success") return;
+  if (prev.reauthAccountId) void useMailStore.getState().syncAccount(prev.reauthAccountId);
+});
 
 // アカウントを切り替えたら前アカウントの一覧を即座に空にする。応答待ちの間や取得失敗時に
 // 前アカウントのメールが残ると、そのまま一括操作が「新アカウント × 前アカウントのメール」で

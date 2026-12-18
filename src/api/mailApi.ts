@@ -19,9 +19,15 @@ export const mailApi = {
   fetchThreadsByProject: (projectId: string, limit: number, offset: number) =>
     invokeCommand<ThreadPage>("get_threads_by_project", { projectId, limit, offset }),
 
-  /** 取り込んだ件数を返す */
-  syncAccount: (accountId: string) =>
-    invokeCommand<number>("sync_account", { accountId }),
+  /**
+   * 取り込んだ件数を返す（同期中だった場合は 0。取り込みは進行中の同期のもう 1 周が担う）。
+   * notifyNewMail を付けると、取り込んだ新着をバックエンドが new-mail-imported で知らせる
+   */
+  syncAccount: (accountId: string, notifyNewMail = false) =>
+    invokeCommand<number>(
+      "sync_account",
+      notifyNewMail ? { accountId, notifyNewMail } : { accountId },
+    ),
 
   /** ローカル最古より古いメールを limit 件まで遡って取得する */
   backfillAccount: (accountId: string, limit: number) =>

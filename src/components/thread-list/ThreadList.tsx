@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { useAccountStore } from "../../stores/accountStore";
-import { useMailStore } from "../../stores/mailStore";
+import { isSyncing, useMailStore } from "../../stores/mailStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useSelectionStore } from "../../stores/selectionStore";
 import { projectPathString } from "../../stores/projectTree";
@@ -23,8 +23,10 @@ export function ThreadList({ viewMode }: ThreadListProps) {
   const selectedProjectId = useProjectStore((s) => s.selectedProjectId);
   const projects = useProjectStore((s) => s.projects);
   const threads = useMailStore((s) => s.threads);
-  const syncing = useMailStore((s) => s.syncing);
-  const needsReauth = useMailStore((s) => s.needsReauth);
+  const syncing = useMailStore((s) => selectedAccountId !== null && isSyncing(s, selectedAccountId));
+  const needsReauth = useMailStore(
+    (s) => selectedAccountId !== null && s.reauthAccounts[selectedAccountId] === true,
+  );
   const selectedThread = useMailStore((s) => s.selectedThread);
   const fetchThreads = useMailStore((s) => s.fetchThreads);
   const fetchThreadsByProject = useMailStore((s) => s.fetchThreadsByProject);
@@ -48,7 +50,7 @@ export function ThreadList({ viewMode }: ThreadListProps) {
         // 高速切替で古いアカウントの結果が新しい一覧を上書きしないよう、
         // クリーンアップ済みなら取得しない。再認証が必要なときも取得は
         // 無意味なためスキップする（再ログイン導線を表示する）
-        if (cancelled || useMailStore.getState().needsReauth) return;
+        if (cancelled || useMailStore.getState().reauthAccounts[selectedAccountId]) return;
         void fetchThreads(selectedAccountId, INBOX_FOLDER);
       });
     }

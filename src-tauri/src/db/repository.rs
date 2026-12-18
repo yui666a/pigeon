@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
-use crate::db::{mails, sent_sync};
+use crate::db::{mails, sent_sync, uid_rebind};
 use crate::error::AppError;
 use crate::models::mail::Mail;
 
@@ -31,6 +31,10 @@ pub trait MailRepository {
     /// メールを挿入する。同じ (account_id, folder, uid) の行が既にあれば
     /// 何もせず false を返す（挿入したら true）。
     fn insert_mail(&self, mail: &Mail) -> Result<bool, AppError>;
+
+    /// INBOX 同期用: uid 未確定の行に同じ message_id があれば uid を付け直し、
+    /// 無ければ挿入する。新規挿入時のみ true。
+    fn insert_or_rebind_mail(&self, mail: &Mail) -> Result<bool, AppError>;
 
     /// Sent 同期用: message_id で既存行があれば uid を確定更新、
     /// 無ければ挿入する。新規挿入時のみ true。
@@ -70,6 +74,10 @@ impl<'a> SqliteMailRepository<'a> {
 impl MailRepository for SqliteMailRepository<'_> {
     fn insert_mail(&self, mail: &Mail) -> Result<bool, AppError> {
         mails::insert_mail(self.conn, mail)
+    }
+
+    fn insert_or_rebind_mail(&self, mail: &Mail) -> Result<bool, AppError> {
+        uid_rebind::insert_or_rebind_mail(self.conn, mail)
     }
 
     fn upsert_sent_mail(&self, mail: &Mail) -> Result<bool, AppError> {
