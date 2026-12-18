@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
-import { ThreadDragItem } from "../components/thread-list/ThreadDragItem";
+import { ThreadItem } from "../components/thread-list/ThreadItem";
 import type { Mail, Thread } from "../types/mail";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -45,10 +45,10 @@ const thread = (mails: Mail[]): Thread => ({
   projects: [],
 });
 
-describe("ThreadDragItem", () => {
+describe("ThreadItem compact（未分類一覧の行）", () => {
   it("複数メールのスレッドは件数バッジを表示する", () => {
     render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true), mail("m2", true)])}
         onClick={() => {}}
       />,
@@ -57,13 +57,13 @@ describe("ThreadDragItem", () => {
   });
 
   it("1通のスレッドは件数バッジを出さない", () => {
-    render(<ThreadDragItem thread={thread([mail("m1", true)])} onClick={() => {}} />);
+    render(<ThreadItem compact thread={thread([mail("m1", true)])} onClick={() => {}} />);
     expect(screen.queryByText("1")).not.toBeInTheDocument();
   });
 
   it("スレッド参加者(from_addrs)を全員表示する", () => {
     render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true), mail("m2", true)])}
         onClick={() => {}}
       />,
@@ -75,7 +75,7 @@ describe("ThreadDragItem", () => {
 
   it("日付を表示する", () => {
     render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true)])}
         onClick={() => {}}
       />,
@@ -86,7 +86,7 @@ describe("ThreadDragItem", () => {
 
   it("フラグ付きメールを含むスレッドは★を表示する", () => {
     render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true), mail("m2", true, { is_flagged: true })])}
         onClick={() => {}}
       />,
@@ -96,7 +96,7 @@ describe("ThreadDragItem", () => {
 
   it("フラグ付きメールがないスレッドは★を表示しない", () => {
     render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true)])}
         onClick={() => {}}
       />,
@@ -106,7 +106,7 @@ describe("ThreadDragItem", () => {
 
   it("未読メールを含むスレッドは件名が太字になる", () => {
     render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true), mail("m2", false)])}
         onClick={() => {}}
       />,
@@ -117,7 +117,7 @@ describe("ThreadDragItem", () => {
 
   it("全メール既読のスレッドはグレー背景になる", () => {
     const { container } = render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true), mail("m2", true)])}
         onClick={() => {}}
       />,
@@ -127,7 +127,7 @@ describe("ThreadDragItem", () => {
 
   it("未読を含むスレッドはグレー背景にしない", () => {
     const { container } = render(
-      <ThreadDragItem
+      <ThreadItem compact
         thread={thread([mail("m1", true), mail("m2", false)])}
         onClick={() => {}}
       />,
