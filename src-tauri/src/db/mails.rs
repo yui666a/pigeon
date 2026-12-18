@@ -542,10 +542,11 @@ fn annotate_subtree_projects(
 }
 
 /// 軽量メタ用の SELECT 句（本文カラムを読まない）。
-const THREAD_META_COLUMNS: &str =
-    "m.id, m.message_id, m.in_reply_to, m.\"references\", m.subject, m.date";
+pub(crate) const THREAD_META_COLUMNS: &str =
+    "m.id, m.message_id, m.in_reply_to, m.\"references\", m.subject, m.date, \
+     m.from_addr, m.to_addr, m.cc_addr";
 
-fn row_to_thread_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMailMeta> {
+pub(crate) fn row_to_thread_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMailMeta> {
     Ok(ThreadMailMeta {
         id: row.get(0)?,
         message_id: row.get(1)?,
@@ -553,6 +554,9 @@ fn row_to_thread_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMailMet
         references: row.get(3)?,
         subject: row.get(4)?,
         date: row.get(5)?,
+        from_addr: row.get(6)?,
+        to_addr: row.get(7)?,
+        cc_addr: row.get(8)?,
     })
 }
 
@@ -648,21 +652,11 @@ pub fn get_thread_metas_by_account(
     conn: &Connection,
     account_id: &str,
 ) -> Result<Vec<ThreadMailMeta>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, message_id, in_reply_to, \"references\", subject, date
-         FROM mails WHERE account_id = ?1 ORDER BY date DESC",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {THREAD_META_COLUMNS} FROM mails m WHERE m.account_id = ?1 ORDER BY m.date DESC"
+    ))?;
     let metas = stmt
-        .query_map(params![account_id], |row| {
-            Ok(ThreadMailMeta {
-                id: row.get(0)?,
-                message_id: row.get(1)?,
-                in_reply_to: row.get(2)?,
-                references: row.get(3)?,
-                subject: row.get(4)?,
-                date: row.get(5)?,
-            })
-        })?
+        .query_map(params![account_id], row_to_thread_meta)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(metas)
 }

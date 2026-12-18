@@ -221,4 +221,48 @@ describe("search scope toggle passes projectId to search API", () => {
     useSearchStore.getState().setScopeToProject(true);
     expect(useSearchStore.getState().scopeToProject).toBe(true);
   });
+
+  describe("古い応答の破棄（#362）", () => {
+    const deferred = () => {
+      let resolve!: (r: SearchResult[]) => void;
+      const promise = new Promise<SearchResult[]>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it("遅いセマンティック検索の応答が、後から出した全文検索の結果を上書きしない", async () => {
+      const slow = deferred();
+      mockInvoke.mockReturnValueOnce(slow.promise); // semantic
+      mockInvoke.mockResolvedValueOnce(makeResults(["fts"])); // fulltext
+      useSearchStore.getState().setMode("semantic");
+      const first = useSearchStore.getState().search("acc1", "見積もり");
+      useSearchStore.getState().setMode("fulltext");
+      await useSearchStore.getState().search("acc1", "見積もり");
+      slow.resolve(makeResults(["semantic"]));
+      await first;
+
+      expect(useSearchStore.getState().results.map((r) => r.mail.id)).toEqual(["fts"]);
+      expect(useSearchStore.getState().searching).toBe(false);
+    });
+
+    it("検索をクリアした後に届いた応答は結果として表示しない", async () => {
+      const slow = deferred();
+      mockInvoke.mockReturnValueOnce(slow.promise);
+      const pending = useSearchStore.getState().search("acc1", "q");
+      useSearchStore.getState().clearSearch();
+      slow.resolve(makeResults(["late"]));
+      await pending;
+      expect(useSearchStore.getState().results).toEqual([]);
+    });
+
+    it("古い検索の失敗は新しい検索の結果を消さない", async () => {
+      let reject!: (e: unknown) => void;
+      mockInvoke.mockReturnValueOnce(new Promise((_, r) => (reject = r)));
+      mockInvoke.mockResolvedValueOnce(makeResults(["new"]));
+      const first = useSearchStore.getState().search("acc1", "a");
+      await useSearchStore.getState().search("acc1", "b");
+      reject("boom");
+      await first;
+      expect(useSearchStore.getState().results.map((r) => r.mail.id)).toEqual(["new"]);
+    });
+  });
 });
