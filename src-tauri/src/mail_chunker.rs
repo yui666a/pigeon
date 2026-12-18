@@ -171,6 +171,21 @@ mod tests {
     }
 
     #[test]
+    fn test_huge_subject_is_bounded_without_body() {
+        let chunks = chunk_mail(&"件".repeat(10_000), None);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].chars().count() <= SUBJECT_PREFIX_MAX_CHARS + 10);
+    }
+
+    #[test]
+    fn test_body_limit_is_applied_after_removing_quotes() {
+        // 上限を超える引用の後ろにある本文も索引する
+        let body = format!("{}結論は承認です", "> 引用行\n".repeat(50_000));
+        let chunks = chunk_mail("s", Some(&body));
+        assert_eq!(chunks, vec!["件名: s\n結論は承認です".to_string()]);
+    }
+
+    #[test]
     fn test_termination_on_pathological_input() {
         // オーバーラップで無限ループしないこと（進行保証）
         let body = "え".repeat(CHUNK_OVERLAP_CHARS + 1);
