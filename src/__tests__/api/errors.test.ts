@@ -20,6 +20,10 @@ describe("toApiError", () => {
     expect(err.message).toBe("Reauth required: acc1");
   });
 
+  it("'Send outcome unknown' で始まる失敗は kind 'outcome_unknown' に分類する", () => {
+    expect(toApiError("Send outcome unknown: 打ち切りました").kind).toBe("outcome_unknown");
+  });
+
   it("Error インスタンスは message を使う（'Error:' プレフィックスを付けない）", () => {
     const err = toApiError(new Error("network error"));
     expect(err.message).toBe("network error");

@@ -254,6 +254,41 @@ describe("composeStore", () => {
       expect(toasts[0].message).toContain("SMTP error");
     });
 
+    it("marks the outcome unknown when the send was cut off", async () => {
+      // 届いている可能性があるので、同じ送信ボタンのワンクリックで再送させない
+      mockInvoke.mockRejectedValue("Send outcome unknown: 打ち切りました");
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com", subject: "S", body: "本文" });
+
+      await useComposeStore.getState().send();
+
+      expect(useComposeStore.getState().outcomeUnknown).toBe(true);
+      expect(useComposeStore.getState().isOpen).toBe(true);
+    });
+
+    it("keeps the outcome unknown when a resend fails in an ordinary way", async () => {
+      // 1 通目が届いている可能性は、2 通目の接続失敗では消えない
+      mockInvoke.mockRejectedValueOnce("Send outcome unknown: 打ち切りました");
+      mockInvoke.mockRejectedValueOnce("SMTP error: connection refused");
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com" });
+
+      await useComposeStore.getState().send();
+      await useComposeStore.getState().send();
+
+      expect(useComposeStore.getState().outcomeUnknown).toBe(true);
+    });
+
+    it("does not mark the outcome unknown on an ordinary failure", async () => {
+      mockInvoke.mockRejectedValue("SMTP error: connection refused");
+      useComposeStore.getState().openCompose("new");
+      useComposeStore.setState({ to: "a@ex.com" });
+
+      await useComposeStore.getState().send();
+
+      expect(useComposeStore.getState().outcomeUnknown).toBe(false);
+    });
+
     it("does nothing when no account is selected", async () => {
       useAccountStore.setState({ selectedAccountId: null });
       useComposeStore.getState().openCompose("new");
