@@ -140,13 +140,14 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
         };
         match accounts::get_account(&conn, account_id) {
             Ok(a) => a,
-            Err(e) => {
-                // アカウントが取得できない（削除済み等）なら監視を続ける意味がない
-                eprintln!(
-                    "[info] idle: account {} unavailable ({}), stopping watch",
-                    account_id, e
-                );
+            Err(AppError::AccountNotFound(_)) => {
+                eprintln!("[info] idle: account {account_id} is gone, stopping watch");
                 return SessionOutcome::Stop;
+            }
+            // 別プロセスの書き込みによる SQLITE_BUSY など。止めると再起動まで新着を検知しない
+            Err(e) => {
+                eprintln!("[warn] idle: failed to load account {account_id}: {e}");
+                return SessionOutcome::ConnectFailed;
             }
         }
     };

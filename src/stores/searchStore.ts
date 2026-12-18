@@ -3,6 +3,8 @@ import type { SearchResult } from "../types/mail";
 import type { SearchMode } from "../types/search";
 import { searchApi } from "../api/searchApi";
 import { errorMessage } from "../api/errors";
+import { useAccountStore } from "./accountStore";
+import { useProjectStore } from "./projectStore";
 import { useErrorStore } from "./errorStore";
 
 /** 検索モードの永続化キー。保存先は既存の通知トグルと統一（localStorage 直読み書き）。 */
@@ -26,6 +28,11 @@ interface SearchState {
   scopeToProject: boolean;
   /** projectId を渡すと scopeToProject=true の場合のみ検索範囲をそのサブツリーに限定する */
   search: (accountId: string, query: string, projectId?: string | null) => Promise<void>;
+  /**
+   * 画面から検索を起動する唯一の入口。アカウントと案件スコープは表示中の状態から読む。
+   * mode はその検索にだけ使う（省略時は保存された既定値）。アカウント未選択なら false
+   */
+  runSearch: (query: string, mode?: SearchMode) => boolean;
   /** モードを変更し localStorage に永続化する。再検索は行わない（呼び出し側の責務） */
   setMode: (mode: SearchMode) => void;
   /** localStorage から永続化済みモードを読む（不正値は fulltext） */
@@ -72,6 +79,14 @@ export const useSearchStore = create<SearchState>((set, get) => ({
     }
   },
 
+  runSearch: (query, mode) => {
+    const accountId = useAccountStore.getState().selectedAccountId;
+    if (!accountId) return false;
+    set({ mode: mode ?? readPersistedMode() });
+    void get().search(accountId, query, useProjectStore.getState().selectedProjectId);
+    return true;
+  },
+
   setMode: (mode) => {
     localStorage.setItem(SEARCH_MODE_KEY, mode);
     set({ mode });
@@ -83,7 +98,13 @@ export const useSearchStore = create<SearchState>((set, get) => ({
 
   clearSearch: () => {
     searchSeq++;
-    set({ query: "", results: [], searching: false, selectedIndex: -1 });
+    set({
+      mode: readPersistedMode(),
+      query: "",
+      results: [],
+      searching: false,
+      selectedIndex: -1,
+    });
   },
 
   moveSelection: (direction) => {

@@ -45,6 +45,9 @@ pub enum AppError {
     #[error("Project not found: {0}")]
     ProjectNotFound(String),
 
+    #[error("Note history not found: {0}")]
+    NoteHistoryNotFound(String),
+
     #[error("Saved search not found: {0}")]
     SavedSearchNotFound(String),
 
@@ -74,6 +77,18 @@ pub enum AppError {
 
     #[error("Invalid LLM response: {0}")]
     InvalidLlmResponse(String),
+
+    /// 混雑・レート制限・タイムアウトなど、時間をおけば通りうる LLM の失敗。
+    #[error("LLM temporarily unavailable: {0}")]
+    LlmTransient(String),
+
+    /// 一括分類が続けて失敗したための中断。画面にはこの文がそのまま出る。
+    #[error("{processed}通を処理し、{skipped}通は分類できませんでした。連続して失敗したため中断しました: {reason}")]
+    ClassificationAborted {
+        processed: usize,
+        skipped: usize,
+        reason: String,
+    },
 
     #[error("API key not configured for provider: {0}")]
     MissingApiKey(String),

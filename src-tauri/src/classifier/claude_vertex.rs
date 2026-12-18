@@ -78,13 +78,13 @@ impl ClaudeVertexClassifier {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::HttpRequest(e.to_string()))?;
+            .map_err(crate::classifier::send_error)?;
 
         if !response.status().is_success() {
-            return Err(AppError::Classifier(format!(
-                "Vertex AI returned status {}",
-                response.status()
-            )));
+            return Err(crate::classifier::status_error(
+                "Vertex AI",
+                response.status(),
+            ));
         }
 
         let parsed: MessagesResponse = response

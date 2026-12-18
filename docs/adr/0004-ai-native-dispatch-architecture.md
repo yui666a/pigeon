@@ -92,6 +92,8 @@ UseCase を 2 層の trait で表現する。
 
 Risk は use case 単位で固定せず、実行計画に応じて決まる場合がある。`risk()` は input を参照できる。代表例は archive で、Gmail 等では `plan_archive` が `CopyThenDelete`（サーバー削除を伴う）に解決されるため Sensitive、ローカルのみで完結する場合は Reversible になる。この「プラン依存 Risk」で mail_policy の判定結果と Risk 分類が接続する。削除はプランによらず Sensitive とする。サーバーに触れないローカル行だけの削除（Sent・アーカイブ済み）も、行は同期で戻らず案件の割り当ても CASCADE で消えるため取り消せない。
 
+Risk を判定できないときは安全側に倒す。単件の操作は判定のエラーをそのまま返して実行しない。一括の操作は、判定できないメールが 1 件でもあれば Sensitive とする（無視して Reversible にすると、判定時だけの一時的な DB エラーで承認を通らずに実行される）。
+
 ### D4. Driver enum — `Driver::{Ui, Mcp, Agent}`
 
 「誰が呼んだか」を `Ctx` の `driver: Driver` に持たせ、ゲートの判定材料とする。UI の人間クリックは承認済み扱い、外部 LLM の Sensitive は拒否またはより厳しい承認、常駐エージェントの Sensitive は承認キュー経由、といった差はゲート内の 1 箇所で `ctx.driver()` を見て決める。enum は 3 バリアントで最小とし、分岐の中身は Phase 5 で実装する。

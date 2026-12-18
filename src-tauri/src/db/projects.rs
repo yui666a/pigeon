@@ -5,7 +5,7 @@ use crate::models::directory::ProjectDirectory;
 use crate::models::project::{
     CreateProjectRequest, Project, ProjectWithDirectory, UpdateProjectRequest,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 /// projects テーブルの1行を Project へ変換する共通マッパー。
@@ -76,7 +76,8 @@ pub fn get_project(conn: &Connection, id: &str) -> Result<Project, AppError> {
         params![id],
         row_to_project,
     )
-    .map_err(|_| AppError::ProjectNotFound(id.to_string()))
+    .optional()?
+    .ok_or_else(|| AppError::ProjectNotFound(id.to_string()))
 }
 
 pub fn list_projects(conn: &Connection, account_id: &str) -> Result<Vec<Project>, AppError> {
@@ -1432,5 +1433,18 @@ mod tests {
             all.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec![a.id.as_str(), b.id.as_str()]
         );
+    }
+
+    #[test]
+    fn test_get_project_reports_database_failure_as_such() {
+        // 「存在しない」に丸めると、ロック競合などの一時的な障害で呼び出し側が
+        // 削除済みと判断してしまう
+        let conn = setup_db();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE projects;")
+            .unwrap();
+        assert!(matches!(
+            get_project(&conn, "p1"),
+            Err(AppError::Database(_))
+        ));
     }
 }

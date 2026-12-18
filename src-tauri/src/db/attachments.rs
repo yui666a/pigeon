@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{strip_invisible_chars, Attachment};
 use rusqlite::{params, Connection};
 use uuid::Uuid;
 
@@ -41,7 +41,8 @@ fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
     Ok(Attachment {
         id: row.get(0)?,
         mail_id: row.get(1)?,
-        filename: row.get(2)?,
+        // 除去を入れる前に取り込んだ行があるため、読み出しでも除く（file_path は実体の名前のまま）
+        filename: strip_invisible_chars(&row.get::<_, String>(2)?),
         mime_type: row.get(3)?,
         size: row.get(4)?,
         file_path: row.get(5)?,
@@ -85,6 +86,27 @@ pub fn delete_by_mail_id(conn: &Connection, mail_id: &str) -> Result<(), AppErro
 mod tests {
     use super::*;
     use crate::test_helpers::{insert_test_mail, setup_db};
+
+    #[test]
+    fn test_stored_filename_is_read_without_invisible_chars() {
+        let conn = setup_db();
+        insert_test_mail(&conn, "m1", "S");
+        let path = "/cache/m1/invoice\u{202E}fdp.exe";
+        let att = insert_attachment(
+            &conn,
+            "m1",
+            "invoice\u{202E}fdp.exe",
+            "application/octet-stream",
+            1,
+            path,
+            None,
+        )
+        .unwrap();
+
+        let read = get_by_id(&conn, &att.id).unwrap();
+        assert_eq!(read.filename, "invoicefdp.exe");
+        assert_eq!(read.file_path.as_deref(), Some(path));
+    }
 
     #[test]
     fn test_insert_and_get_by_mail_id() {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { emit } from "@tauri-apps/api/event";
+import { emitEvent } from "../../api/events";
 import { embeddingMapApi } from "../../api/embeddingMapApi";
 import { mailApi } from "../../api/mailApi";
 import { errorMessage } from "../../api/errors";
@@ -46,7 +46,7 @@ export function VisualizationRoot() {
     setAssignError(null);
     const outcome = await assignAndNotify(mailId, project, {
       bulkMove: mailApi.bulkMoveMails,
-      emit,
+      emit: emitEvent,
     });
     if (outcome === "assigned") {
       setPoints((prev) => prev && applyAssignment(prev, mailId, project));
