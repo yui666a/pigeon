@@ -117,6 +117,11 @@ impl SecureStoreState {
         })
     }
 
+    /// 初期化済みなら実体を返す。未初期化でも初期化を始めず、進行中でも待たない。
+    pub fn get_if_initialized(&self) -> Option<&SecureStore> {
+        self.cell.get()
+    }
+
     /// 既に初期化済みかどうか（起動パスに初期化が漏れていないことの検証用）。
     pub fn is_initialized(&self) -> bool {
         self.cell.get().is_some()
