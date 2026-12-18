@@ -51,7 +51,8 @@ fn approve_classification_in_tx(
             params![mail_id],
             |row| row.get(0),
         )
-        .map_err(|_| AppError::MailNotFound(mail_id.to_string()))?;
+        .optional()?
+        .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))?;
 
     if current_project == project_id {
         // Same project — just mark as user-approved
@@ -1652,5 +1653,18 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_approve_reports_database_failure_as_such() {
+        // 「存在しない」に丸めると、ロック競合などの一時的な障害で呼び出し側が
+        // 削除済みと判断してしまう
+        let conn = setup_db();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE mail_project_assignments;")
+            .unwrap();
+        assert!(matches!(
+            approve_classification(&conn, "m1", "p1"),
+            Err(AppError::Database(_))
+        ));
     }
 }

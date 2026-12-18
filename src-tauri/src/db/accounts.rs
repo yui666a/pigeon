@@ -72,7 +72,9 @@ pub fn get_account(conn: &Connection, id: &str) -> Result<Account, AppError> {
          FROM accounts WHERE id = ?1",
         params![id],
         row_to_account,
-    ).map_err(|_| AppError::AccountNotFound(id.to_string()))
+    )
+    .optional()?
+    .ok_or_else(|| AppError::AccountNotFound(id.to_string()))
 }
 
 pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>, AppError> {
@@ -311,5 +313,18 @@ mod tests {
         let conn = setup_db();
         let result = account_exists_by_email(&conn, "nonexistent@example.com").unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_get_account_reports_database_failure_as_such() {
+        // 「存在しない」に丸めると、ロック競合などの一時的な障害で呼び出し側が
+        // 削除済みと判断してしまう
+        let conn = setup_db();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE accounts;")
+            .unwrap();
+        assert!(matches!(
+            get_account(&conn, "acc1"),
+            Err(AppError::Database(_))
+        ));
     }
 }

@@ -243,7 +243,13 @@ fn persist_oauth_account(
     email: &str,
     token_data: &OAuthTokenData,
 ) -> Result<String, AppError> {
-    if let Ok(existing) = accounts::get_account(conn, account_id) {
+    let existing = match accounts::get_account(conn, account_id) {
+        Ok(account) => Some(account),
+        Err(AppError::AccountNotFound(_)) => None,
+        // 「新規」とみなすと、再認証のはずが重複エラーになる
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) = existing {
         // 別の Google アカウントを選ばれたまま保存すると、このアカウントの行に
         // 他人の受信箱が同期され、この行の uid で他人のメールを操作してしまう
         if !existing.email.eq_ignore_ascii_case(email) {
