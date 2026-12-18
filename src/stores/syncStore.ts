@@ -168,10 +168,14 @@ export const useSyncStore = create<SyncState>((set, get) => ({
   },
 }));
 
-// 再認証が済んだアカウントを同期し直す（成功すれば再ログイン表示も下りる）。accountStore から
+// 再認証が済んだアカウントの再ログイン表示を下ろし、同期し直す。同期の完了を待って下ろさないのは、
+// 溜まったメールの取得に何分もかかり、ログインに失敗したように見えるため。accountStore から
 // 呼ばないのは、accountStore が本ストアを import すると循環し、先に accountStore を読み込んだとき
 // 下の subscribe が未初期化の useAccountStore に触れてロードに失敗するため。
 useAccountStore.subscribe((state, prev) => {
   if (state.oauthStatus !== "success" || prev.oauthStatus === "success") return;
-  if (prev.reauthAccountId) void useSyncStore.getState().syncAccount(prev.reauthAccountId);
+  const accountId = prev.reauthAccountId;
+  if (!accountId) return;
+  useSyncStore.setState((s) => ({ reauthAccounts: omitKey(s.reauthAccounts, accountId) }));
+  void useSyncStore.getState().syncAccount(accountId);
 });

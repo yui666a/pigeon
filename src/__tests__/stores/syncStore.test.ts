@@ -178,6 +178,21 @@ describe("syncStore", () => {
       expect(mockInvoke).toHaveBeenCalledWith("sync_account", { accountId: "acc2" });
     });
 
+    it("takes down the re-login guidance on login, without waiting for the sync", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account" ? new Promise(() => {}) : Promise.resolve([]),
+      );
+      useSyncStore.setState({ reauthAccounts: { acc1: true, acc2: true } });
+      useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: "acc2" });
+
+      await useAccountStore
+        .getState()
+        .handleOAuthCallback("pigeon://oauth/callback?code=abc");
+
+      expect(isSyncing(useSyncStore.getState(), "acc2")).toBe(true);
+      expect(useSyncStore.getState().reauthAccounts).toEqual({ acc1: true });
+    });
+
     it("does not sync when a new account is added by OAuth", async () => {
       mockInvoke.mockResolvedValue([]);
       useAccountStore.setState({ oauthStatus: "waiting", reauthAccountId: null });
