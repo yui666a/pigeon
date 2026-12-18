@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::imap_proto::{MailboxDatum, Response};
+use async_imap::Session;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::mail_commands::resolve_imap_credentials;
@@ -200,7 +201,7 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
         }
     };
 
-    let supports_idle = match session.capabilities().await {
+    let supports_idle = match within_io_timeout(session.capabilities()).await {
         Ok(caps) => caps.has_str("IDLE"),
         Err(e) => {
             eprintln!("[warn] idle: CAPABILITY failed for {}: {}", account_id, e);
@@ -216,7 +217,7 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
             account_id,
             POLL_FALLBACK_INTERVAL.as_secs()
         );
-        if let Err(e) = session.logout().await {
+        if let Err(e) = within_io_timeout(session.logout()).await {
             eprintln!("[warn] idle: logout failed for {}: {}", account_id, e);
         }
         loop {
@@ -225,50 +226,128 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
         }
     }
 
-    if let Err(e) = session.select("INBOX").await {
+    if let Err(e) = within_io_timeout(session.select("INBOX")).await {
         eprintln!("[warn] idle: SELECT INBOX failed for {}: {}", account_id, e);
         return SessionOutcome::Disconnected;
     }
 
     // IDLE ループ: IDLE_REFRESH_INTERVAL ごとに張り直し、新着応答でイベントを emit
     loop {
-        let mut handle = session.idle();
-        if let Err(e) = handle.init().await {
-            eprintln!("[warn] idle: IDLE init failed for {}: {}", account_id, e);
-            return SessionOutcome::Disconnected;
-        }
-        let outcome = {
-            let (wait_fut, _interrupt) = handle.wait_with_timeout(IDLE_REFRESH_INTERVAL);
-            wait_fut.await
-        };
-        // DONE で IDLE を終える（タイムアウト時の張り直しにも必要）
-        session = match handle.done().await {
-            Ok(s) => s,
+        let response = match idle_once(session, IDLE_REFRESH_INTERVAL).await {
+            Ok((s, response)) => {
+                session = s;
+                response
+            }
             Err(e) => {
-                eprintln!("[warn] idle: IDLE done failed for {}: {}", account_id, e);
+                eprintln!("[warn] idle: IDLE failed for {}: {}", account_id, e);
                 return SessionOutcome::Disconnected;
             }
         };
-        match outcome {
-            Ok(IdleResponse::NewData(data)) => {
+        match response {
+            IdleResponse::NewData(data) => {
                 if is_new_mail_response(data.parsed()) {
                     emit_new_mail(app, account_id);
                 }
             }
             // タイムアウト（25分無応答）はそのまま IDLE を張り直す
-            Ok(IdleResponse::Timeout) | Ok(IdleResponse::ManualInterrupt) => {}
-            Err(e) => {
-                eprintln!("[warn] idle: IDLE wait failed for {}: {}", account_id, e);
-                return SessionOutcome::Disconnected;
-            }
+            IdleResponse::Timeout | IdleResponse::ManualInterrupt => {}
         }
     }
+}
+
+/// IDLE を 1 回張り、応答か `refresh` の経過を待って DONE で終える。
+/// 期限を付けずに待つのはサーバーが黙るのが正常な待機だけで、IDLE の開始と DONE は
+/// すぐ応答が返るはずなので個別に打ち切る。
+async fn idle_once<S>(
+    session: Session<S>,
+    refresh: Duration,
+) -> Result<(Session<S>, IdleResponse), AppError>
+where
+    S: futures::AsyncRead + futures::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut handle = session.idle();
+    within_io_timeout(handle.init()).await?;
+    let outcome = {
+        let (wait_fut, _interrupt) = handle.wait_with_timeout(refresh);
+        wait_fut.await
+    };
+    let session = within_io_timeout(handle.done()).await?;
+    let response = outcome.map_err(|e| AppError::Imap(format!("IDLE wait failed: {e}")))?;
+    Ok((session, response))
+}
+
+/// IDLE 用の接続で待機以外のコマンドを打ち切る期限。この接続の無通信タイムアウトは
+/// IDLE の待機に合わせて長く、しかも書き込みが進むたびに数え直すため、半開きの接続では
+/// 25 分の待機の後、DONE の応答待ちでさらに同じだけ止まる。
+async fn within_io_timeout<T>(
+    command: impl Future<Output = async_imap::error::Result<T>>,
+) -> Result<T, AppError> {
+    tokio::time::timeout(imap_client::IMAP_IO_TIMEOUT, command)
+        .await
+        .map_err(|_| {
+            AppError::Imap(format!(
+                "no response for {}s",
+                imap_client::IMAP_IO_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| AppError::Imap(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
+
+    /// LOGIN と IDLE の開始には応じ、DONE には `answers_done` のときだけ応じるサーバーへの
+    /// session。応じない場合は、書き込みだけ成功して何も返らない半開きの接続にあたる。
+    async fn idle_session(answers_done: bool) -> Session<Compat<tokio::io::DuplexStream>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let mut idle_tag = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply = match line.split_once(' ') {
+                    Some((tag, "IDLE")) => {
+                        idle_tag = tag.to_string();
+                        "+ idling\r\n".to_string()
+                    }
+                    Some((tag, _)) => format!("{tag} OK done\r\n"),
+                    None if answers_done => format!("{idle_tag} OK idle done\r\n"),
+                    None => continue,
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client.compat());
+        client.read_response().await.unwrap();
+        client.login("u", "p").await.unwrap()
+    }
+
+    // IDLE の待機は async-imap 内の実時間タイマーで動くため、短い refresh を渡す
+    const SHORT_REFRESH: Duration = Duration::from_millis(10);
+
+    #[tokio::test(start_paused = true)]
+    async fn test_unanswered_done_is_cut_off_within_the_command_timeout() {
+        let session = idle_session(false).await;
+        let started = tokio::time::Instant::now();
+
+        assert!(idle_once(session, SHORT_REFRESH).await.is_err());
+
+        // 期限が無いと、再接続まで IDLE の待機と同じ長さだけ新着の検知が止まる
+        assert!(started.elapsed() <= imap_client::IMAP_IO_TIMEOUT + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn test_quiet_idle_returns_the_session_for_the_next_round() {
+        let session = idle_session(true).await;
+        let (session, response) = idle_once(session, SHORT_REFRESH).await.unwrap();
+        assert_eq!(response, IdleResponse::Timeout);
+        assert!(idle_once(session, SHORT_REFRESH).await.is_ok());
+    }
 
     #[test]
     fn test_next_backoff_doubles() {
