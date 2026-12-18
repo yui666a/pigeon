@@ -65,7 +65,7 @@
 |---------|------|--------|------|
 | `get_projects` | account_id | Project[] | プロジェクト一覧取得 |
 | `create_project` | account_id, name, description?, color? | Project | プロジェクト作成 |
-| `update_project` | id, name?, description?, color? | — | プロジェクト更新 |
+| `update_project` | input: { id, name?, description?, color? } | Project | プロジェクト更新（description / color は null で消す） |
 | `archive_project` | id | — | プロジェクトアーカイブ |
 | `delete_project` | id | — | プロジェクト削除 |
 

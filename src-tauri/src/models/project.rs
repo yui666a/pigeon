@@ -39,6 +39,7 @@ pub struct CreateProjectRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateProjectRequest {
     pub name: Option<String>,
-    pub description: Option<String>,
-    pub color: Option<String>,
+    /// `None` は変更しない、`Some(None)` は消す（color も同じ）
+    pub description: Option<Option<String>>,
+    pub color: Option<Option<String>>,
 }
