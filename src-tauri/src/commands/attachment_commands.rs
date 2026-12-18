@@ -10,7 +10,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::db::{accounts, attachments, mails};
 use crate::error::AppError;
 use crate::mail_sync::{imap_client, mime_parser};
-use crate::models::attachment::Attachment;
+use crate::models::attachment::{strip_invisible_chars, Attachment};
 use crate::state::{DbState, SecureStoreState};
 
 /// 添付キャッシュのルート: {data_dir}/Pigeon/attachments
@@ -23,6 +23,7 @@ pub(crate) fn attachments_cache_root() -> PathBuf {
 
 /// 添付ファイル名をキャッシュ保存用に正規化する。
 /// - パス区切り（`/`, `\`）と NUL は `_` に置換
+/// - 制御文字・双方向制御文字などの見えない文字は除去（拡張子の偽装を防ぐ）
 /// - 先頭のドットは除去（`..` などの相対パス表現・隠しファイル化を防ぐ）
 /// - 空になった場合は `attachment-{n}`（n は 1 始まりの連番）
 pub(crate) fn sanitize_filename(name: Option<&str>, index: usize) -> String {
@@ -34,7 +35,10 @@ pub(crate) fn sanitize_filename(name: Option<&str>, index: usize) -> String {
             other => other,
         })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').to_string();
+    let cleaned = strip_invisible_chars(&cleaned)
+        .trim()
+        .trim_start_matches('.')
+        .to_string();
     if cleaned.is_empty() {
         format!("attachment-{}", index + 1)
     } else {
@@ -196,7 +200,22 @@ pub(crate) fn copy_attachment_to(attachment: &Attachment, dest: &Path) -> Result
         .ok_or_else(|| AppError::AttachmentCacheMissing(attachment.filename.clone()))?;
     std::fs::copy(src, dest)
         .map_err(|e| AppError::FileIo(format!("Failed to save attachment: {}", e)))?;
+    #[cfg(target_os = "macos")]
+    mark_quarantined(dest);
     Ok(())
+}
+
+/// ダウンロードしたファイルの印（com.apple.quarantine）を付け、開くときに Gatekeeper の
+/// 検査を通らせる。Info.plist の LSFileQuarantineEnabled を使わないのは、DB や案件
+/// ディレクトリの PIGEON-CONTEXT.md など、アプリが書くすべてのファイルに付くため。
+/// 拡張属性を持てないボリュームもあるので、失敗しても保存は成功とする。
+#[cfg(target_os = "macos")]
+fn mark_quarantined(path: &Path) {
+    // 書式は「フラグ;時刻(16進の UNIX 秒);アプリ名;」。0081 はブラウザのダウンロードと同じ値
+    let value = format!("0081;{:08x};Pigeon;", chrono::Utc::now().timestamp());
+    if let Err(e) = xattr::set(path, "com.apple.quarantine", value.as_bytes()) {
+        eprintln!("[warn] failed to quarantine the saved attachment: {e}");
+    }
 }
 
 /// メールの添付一覧を返す。キャッシュが無ければ IMAP から元メールを取得して抽出する。
@@ -342,6 +361,46 @@ mod tests {
         assert_eq!(sanitize_filename(Some("a/b/c.txt"), 0), "a_b_c.txt");
         assert_eq!(sanitize_filename(Some("a\\b.txt"), 0), "a_b.txt");
         assert_eq!(sanitize_filename(Some("/etc/passwd"), 0), "_etc_passwd");
+    }
+
+    #[test]
+    fn test_sanitize_filename_removes_invisible_chars() {
+        // U+202E（右から左への上書き）で「invoiceexe.pdf」に見せかけた実行ファイル
+        assert_eq!(
+            sanitize_filename(Some("invoice\u{202E}fdp.exe"), 0),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_filename(Some("a\r\n\u{200B}b.txt"), 0), "ab.txt");
+        // 見えない文字の後ろに隠した先頭のドットも除く
+        assert_eq!(sanitize_filename(Some("\u{200B}.profile"), 0), "profile");
+        assert_eq!(sanitize_filename(Some("\u{202E}"), 0), "attachment-1");
+        assert_eq!(
+            sanitize_filename(Some("請求書 (1).pdf"), 0),
+            "請求書 (1).pdf"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_saved_attachment_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cached.command");
+        std::fs::write(&src, b"echo hi").unwrap();
+        let attachment = Attachment {
+            id: "a1".into(),
+            mail_id: "m1".into(),
+            filename: "cached.command".into(),
+            mime_type: "application/octet-stream".into(),
+            size: Some(7),
+            file_path: Some(src.to_string_lossy().into_owned()),
+            content_id: None,
+        };
+        let dest = dir.path().join("saved.command");
+
+        copy_attachment_to(&attachment, &dest).unwrap();
+
+        let value = xattr::get(&dest, "com.apple.quarantine").unwrap().unwrap();
+        assert!(String::from_utf8(value).unwrap().contains(";Pigeon;"));
     }
 
     #[test]

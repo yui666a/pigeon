@@ -54,8 +54,6 @@ impl usecase::ProgressSink for TauriProgressSink {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // cwd 起点で見つからなければ実行ファイル位置から上方探索する。
-    // `open` 起動の .app（cwd=/）でも開発時の .env を拾えるようにする（env_config）。
     env_config::load_dotenv();
 
     let data_dir = match bootstrap::resolve_data_dir() {

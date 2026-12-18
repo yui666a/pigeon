@@ -76,6 +76,10 @@ schemars = "0.8"
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
+# 保存した添付に com.apple.quarantine を付ける
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1"
+
 # Linux は secret-service（GNOME Keyring 等）へ保管する。
 # sync-secret-service は libdbus（Cライブラリ）にリンクしビルドが壊れやすく、
 # linux-native（kernel keyutils）は再起動で鍵が消えるため、どちらも使わない。

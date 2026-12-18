@@ -57,7 +57,6 @@ describe("UnclassifiedList paging", () => {
     useAccountStore.setState({ selectedAccountId: "acc1" });
     const mails = Array.from({ length: 200 }, (_, i) => mail(i));
     useMailStore.setState({
-      unclassifiedMails: mails,
       unclassifiedThreads: mails.map(threadOf),
       hasMoreUnclassified: true,
       threads: [],

@@ -4117,6 +4117,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "xattr",
  "zerocopy",
  "zeroize",
 ]
