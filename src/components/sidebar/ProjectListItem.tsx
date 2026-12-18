@@ -8,9 +8,9 @@ import { useProjectRenameContext } from "./ProjectRenameContext";
 interface ProjectListItemProps {
   project: Project;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (projectId: string) => void;
   /** 操作メニューを指定の画面座標に開く（右クリックと「⋯」で共通） */
-  onOpenMenu: (x: number, y: number) => void;
+  onOpenMenu: (projectId: string, x: number, y: number) => void;
   onDrop: (projectId: string) => void;
   directory?: ProjectDirectory | null;
   scanning?: boolean;
@@ -67,7 +67,7 @@ export const ProjectListItem = memo(function ProjectListItem({
       <button
         tabIndex={0}
         onClick={() => {
-          if (!isDragging) onSelect();
+          if (!isDragging) onSelect(project.id);
         }}
         onMouseEnter={() => {
           if (isDragging) setIsHovered(true);
@@ -83,7 +83,7 @@ export const ProjectListItem = memo(function ProjectListItem({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
-          onOpenMenu(e.clientX, e.clientY);
+          onOpenMenu(project.id, e.clientX, e.clientY);
         }}
         className={`w-full py-2 pl-4 pr-6 text-left text-sm hover:bg-gray-100 ${
           selected ? "bg-blue-50 font-semibold text-blue-700" : ""
@@ -125,7 +125,7 @@ export const ProjectListItem = memo(function ProjectListItem({
           </span>
         </div>
       </button>
-      <RowMenuButton label={`${project.name}のメニュー`} onOpen={onOpenMenu} />
+      <RowMenuButton label={`${project.name}のメニュー`} onOpen={(x, y) => onOpenMenu(project.id, x, y)} />
     </li>
   );
 });

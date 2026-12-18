@@ -10,7 +10,8 @@ import { needsConfirmation } from "../../utils/classifyConfidence";
 interface ThreadItemProps {
   thread: Thread;
   selected: boolean;
-  onClick: () => void;
+  /** memo が効くよう、行ごとのクロージャではなく安定した関数を渡す */
+  onClick: (thread: Thread) => void;
 }
 
 export const ThreadItem = memo(function ThreadItem({
@@ -18,9 +19,10 @@ export const ThreadItem = memo(function ThreadItem({
   selected,
   onClick,
 }: ThreadItemProps) {
+  const open = () => onClick(thread);
   const dateStr = formatShortDate(thread.last_date);
   const mailIds = thread.mails.map((m) => m.id);
-  const { onMouseDown } = useMailDrag(mailIds, thread.subject, onClick);
+  const { onMouseDown } = useMailDrag(mailIds, thread.subject, open);
   const hasUnread = thread.mails.some((m) => !m.is_read);
   const hasFlagged = thread.mails.some((m) => m.is_flagged);
   // 一覧では視認のみ。承認操作は本文側（MailHeader のバッジ）で行う
@@ -34,7 +36,7 @@ export const ThreadItem = memo(function ThreadItem({
     <div
       role="button"
       tabIndex={0}
-      onKeyDown={activateOnKey(onClick)}
+      onKeyDown={activateOnKey(open)}
       onMouseDown={onMouseDown}
       className={`flex w-full cursor-pointer items-start gap-2 border-b px-4 py-3 text-left hover:bg-gray-50 ${bgClass}`}
     >

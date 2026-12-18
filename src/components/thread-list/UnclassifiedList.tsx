@@ -13,7 +13,6 @@ import { useLoadMore } from "../../hooks/useLoadMore";
 import { useBulkActions } from "../../hooks/useBulkActions";
 import { useCreateProjectFromSelection } from "../../hooks/useCreateProjectFromSelection";
 import { openEmbeddingMapWindow } from "../embedding-map/openMapWindow";
-import type { Thread } from "../../types/mail";
 
 export function UnclassifiedList() {
   const selectedAccountId = useAccountStore((s) => s.selectedAccountId);
@@ -84,11 +83,6 @@ export function UnclassifiedList() {
     removeUnclassifiedMail(mailId);
   };
 
-  const handleThreadClick = (thread: Thread) => {
-    // 実スレッドを渡すことで MailView にスレッド内タブが表示される
-    selectThread(thread);
-  };
-
   return (
     <div className="flex h-full flex-col">
       {/* 上部の固定領域: 見出し・分類ボタン・新規案件提案・一括操作バー */}
@@ -154,7 +148,7 @@ export function UnclassifiedList() {
             <ThreadDragItem
               key={thread.thread_id}
               thread={thread}
-              onClick={() => handleThreadClick(thread)}
+              onClick={selectThread}
             />
           ))}
           {hasMore && (
