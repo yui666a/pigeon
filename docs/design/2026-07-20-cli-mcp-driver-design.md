@@ -193,6 +193,6 @@ driver は TTY 判定ではなく `Driver::Mcp` を固定で使う。MCP 経由�
 
 stdout は JSON-RPC が占有する。進捗は `NoOpProgressSink` に落とし（Ctx に progress を設定しない）、診断出力はすべて stderr へ書く。
 
-出力は [ADR 0002](../adr/0002-cloud-llm-data-boundary.md) §6 の境界に収める。本文は冒頭1000文字まで、HTML 本文・宛先・検索の抜粋は返さない。制限は use case ではなく MCP の出力の変換に置くので、UI と CLI の出力は変わらない。クライアントには、`initialize` の `instructions` と出力の `body_text_truncated` で知らせる。
+出力は [ADR 0002](../adr/0002-cloud-llm-data-boundary.md) §6 の境界に収める。本文は冒頭1000文字まで、HTML 本文・宛先・検索の抜粋・未承認の新規案件の名前と説明は返さない。制限は use case ではなく MCP の出力の変換に置くので、UI と CLI の出力は変わらない。クライアントには、`initialize` の `instructions` と出力の `body_text_truncated` で知らせる。
 
 UseCase がエラーを返した場合は JSON-RPC のエラーではなく、`isError: true` を含む成功レスポンスで返す（MCP 仕様。プロトコルエラーと UseCase エラーは別物）。ランタイムを開けない場合（GUI 起動中など）はプロトコル以前の環境エラーなので JSON-RPC エラー（`-32603`）で返す。

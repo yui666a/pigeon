@@ -73,10 +73,15 @@ const ALLOWED_KEYS: &[&str] = &[
     "total",
     "skipped",
     "proposal",
-    "mail_id",
-    "action",
-    "parent_project_id",
 ];
+
+/// AI 分類の結果だけが持つキー。これを持つオブジェクトは `CLASSIFICATION_KEYS` に絞る。
+const CLASSIFICATION_MARKER: &str = "action";
+
+/// AI 分類の結果のうち返してよいキー。新規案件の名前と説明は、人がまだ見ていない
+/// LLM の出力で、外部へ出す許可の無い案件コンテキストを引用しうるため返さない。
+/// 承認済みの案件と同じキー名（project_name / description）なので、別に扱う。
+const CLASSIFICATION_KEYS: &[&str] = &["mail_id", CLASSIFICATION_MARKER];
 
 /// キーが案件 ID のマップ（値は件数）。中のキーは許可リストと照合しない。
 const ID_KEYED_MAP: &str = "by_project";
@@ -101,6 +106,12 @@ fn restrict_allowed(value: Value) -> Value {
 }
 
 fn restrict_object(map: Map<String, Value>) -> Map<String, Value> {
+    if map.contains_key(CLASSIFICATION_MARKER) {
+        return map
+            .into_iter()
+            .filter(|(key, _)| CLASSIFICATION_KEYS.contains(&key.as_str()))
+            .collect();
+    }
     let mut out = Map::new();
     for (key, value) in map {
         if key == BODY_KEY {
@@ -133,6 +144,15 @@ pub fn error_message(error: &AppError) -> String {
     match error {
         // LLM の生の応答を含む。応答は本文や、外部へ出す許可の無い案件コンテキストを引用しうる
         AppError::InvalidLlmResponse(_) => "Invalid LLM response".to_string(),
+        // reason は直前の失敗のエラー文で、上と同じ生の応答のことがある
+        AppError::ClassificationAborted {
+            processed,
+            skipped,
+            reason: _,
+        } => format!(
+            "Classification aborted after repeated LLM failures \
+             (processed: {processed}, skipped: {skipped})"
+        ),
         other => other.to_string(),
     }
 }
@@ -142,6 +162,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::models::classifier::{
+        ClassifyAction, ClassifyBatchOutcome, ClassifyResponse, ClassifyResult,
+    };
 
     #[test]
     fn test_body_is_cut_at_the_boundary_in_chars() {
@@ -194,21 +217,55 @@ mod tests {
     }
 
     #[test]
-    fn test_classification_reason_is_not_returned() {
-        // ローカル LLM の理由は、外部へ出す許可の無い案件コンテキストを引用しうる
-        let out = restrict(json!({
-            "status": "paused",
-            "proposal": { "mail_id": "m1", "action": "create", "project_name": "新案件",
-                          "confidence": 0.8, "reason": "資料によると…" },
-        }));
-        assert_eq!(out["proposal"]["project_name"], "新案件");
-        assert!(out["proposal"].get("reason").is_none());
+    fn test_unapproved_proposal_tells_only_which_mail_it_is_for() {
+        let response = ClassifyResponse {
+            mail_id: "m1".into(),
+            result: ClassifyResult {
+                action: ClassifyAction::Create {
+                    project_name: "新案件".into(),
+                    description: "資料によると…".into(),
+                    parent_project_id: Some("p1".into()),
+                },
+                confidence: 0.8,
+                reason: "資料によると…".into(),
+            },
+        };
+        let allowed = json!({ "mail_id": "m1", "action": "create" });
+
+        let paused = ClassifyBatchOutcome::Paused {
+            proposal: response.clone(),
+            done: 1,
+            total: 2,
+        };
+        assert_eq!(
+            restrict(serde_json::to_value(paused).expect("serialize")),
+            json!({ "status": "paused", "proposal": allowed, "done": 1, "total": 2 })
+        );
+        // use case が分類結果をそのまま返すようになっても同じ
+        assert_eq!(
+            restrict(serde_json::to_value(response).expect("serialize")),
+            allowed
+        );
+    }
+
+    #[test]
+    fn test_approved_project_name_is_returned() {
+        let hit = json!({ "project_id": "p1", "project_name": "承認済みの案件" });
+        assert_eq!(restrict(hit.clone()), hit);
     }
 
     #[test]
     fn test_raw_llm_response_is_not_returned_in_errors() {
-        let message = error_message(&AppError::InvalidLlmResponse("secret".into()));
-        assert!(!message.contains("secret"), "{message}");
+        let invalid = AppError::InvalidLlmResponse("secret".into());
+        let aborted = AppError::ClassificationAborted {
+            processed: 1,
+            skipped: 3,
+            reason: invalid.to_string(),
+        };
+        for error in [invalid, aborted] {
+            let message = error_message(&error);
+            assert!(!message.contains("secret"), "{message}");
+        }
         let message = error_message(&AppError::MailNotFound("m1".into()));
         assert!(message.contains("m1"), "{message}");
     }

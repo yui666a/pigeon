@@ -23,7 +23,10 @@ fn instructions() -> String {
         "Mail content is limited for privacy. body_text holds at most the first \
          {BODY_PREVIEW_CHARS} characters, and body_text_truncated is true when it was cut. \
          HTML bodies, recipients (To/Cc/Bcc), search snippets and classification reasons \
-         are never returned. Open the mail in Pigeon to see them."
+         are never returned. Open the mail in Pigeon to see them. \
+         When classify_batch returns status \"paused\", a new project is proposed for \
+         proposal.mail_id. Its name and description are not returned; ask the user to \
+         review the proposal in the Pigeon app."
     )
 }
 
