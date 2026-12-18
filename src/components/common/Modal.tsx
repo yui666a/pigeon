@@ -53,14 +53,17 @@ export function Modal({ ariaLabel, onClose, className, children }: ModalProps) {
     const handleKeyDown = (e: KeyboardEvent) => {
       const panel = panelRef.current;
       const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
-      // 重なっているときは最前面（DOM の最後）だけがキーを扱う。defaultPrevented は
-      // 先に処理した側（前面のダイアログやエディタの箇条書き）がある印
-      if (!panel || e.defaultPrevented || dialogs[dialogs.length - 1] !== panel) return;
-      // IME の変換取り消しの Esc では閉じない（keyCode 229 は一部ブラウザの変換中）
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
+      // 重なっているときは最前面（DOM の最後）だけがキーを扱う
+      if (!panel || dialogs[dialogs.length - 1] !== panel) return;
+      // IME の変換中のキーは変換の操作（keyCode 229 は一部ブラウザの変換中）
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        // エディタは Esc を常に preventDefault するため、defaultPrevented では判定できない。
+        // 前面が閉じて DOM から消えると背面が最前面になるので、後続のリスナーを止める
+        e.stopImmediatePropagation();
         onClose();
-      } else if (e.key === "Tab") {
+      } else if (e.key === "Tab" && !e.defaultPrevented) {
+        // defaultPrevented の Tab はエディタの箇条書きが使った
         e.preventDefault();
         moveFocus(panel, e.shiftKey ? -1 : 1);
       }

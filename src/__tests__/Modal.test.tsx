@@ -144,4 +144,30 @@ describe("Modal", () => {
     fireEvent.keyDown(screen.getByRole("button", { name: "次" }), { key: "Tab", shiftKey: true });
     expect(radio).toHaveFocus();
   });
+
+  // ProseMirror は Esc を常に preventDefault する
+  it("子が Esc を preventDefault しても閉じる", () => {
+    const onClose = vi.fn();
+    render(
+      <Modal ariaLabel="テスト" onClose={onClose}>
+        <input aria-label="本文" onKeyDown={(e) => e.preventDefault()} />
+      </Modal>,
+    );
+    fireEvent.keyDown(screen.getByLabelText("本文"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("IME 変換中の Tab は横取りしない", () => {
+    render(
+      <Modal ariaLabel="テスト" onClose={() => {}}>
+        <input aria-label="件名" />
+        <button>次</button>
+      </Modal>,
+    );
+    const input = screen.getByLabelText("件名");
+    input.focus();
+    // fireEvent の戻り値は preventDefault されなければ true
+    expect(fireEvent.keyDown(input, { key: "Tab", isComposing: true })).toBe(true);
+    expect(input).toHaveFocus();
+  });
 });
