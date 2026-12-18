@@ -145,7 +145,7 @@ export function ThreadList({ viewMode }: ThreadListProps) {
             key={thread.thread_id}
             thread={thread}
             selected={selectedThread?.thread_id === thread.thread_id}
-            onClick={() => selectThread(thread)}
+            onClick={selectThread}
           />
         ))}
         {hasMore && (

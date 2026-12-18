@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
@@ -104,7 +104,6 @@ function ProjectListInner({
   const linkDirectory = useProjectStore((s) => s.linkDirectory);
   const expandedIds = useProjectStore((s) => s.expandedIds);
   const toggleExpanded = useProjectStore((s) => s.toggleExpanded);
-  const draggingMailIds = useDragStore((s) => s.draggingMailIds);
   const endDrag = useDragStore((s) => s.endDrag);
   const bulkMoveMails = useMailStore((s) => s.bulkMoveMails);
   const unreadByProject = useMailStore((s) => s.unreadCounts.by_project);
@@ -132,14 +131,27 @@ function ProjectListInner({
     [projects, unreadByProject],
   );
 
-  const handleDropOnProject = async (projectId: string) => {
+  // ProjectListItem の memo が効くよう、行へ渡すハンドラは参照を固定する
+  const handleSelectProject = useCallback(
+    (projectId: string) => {
+      selectProject(projectId);
+      onSelectProject();
+    },
+    [selectProject, onSelectProject],
+  );
+  const handleOpenMenu = useCallback(
+    (projectId: string, x: number, y: number) => setContextMenu({ x, y, projectId }),
+    [],
+  );
+  const handleDropOnProject = useCallback(async (projectId: string) => {
+    const { draggingMailIds } = useDragStore.getState();
     if (!draggingMailIds) return;
     const mailIds = [...draggingMailIds];
     endDrag();
     // 一括移動。結果はトーストで要約され、部分失敗もエラーとして通知される。
     // 成功分の一覧からの除去・未読の更新は bulkMoveMails（onMailsMoved）が行い、失敗分は残る
     await bulkMoveMails(mailIds, projectId);
-  };
+  }, [endDrag, bulkMoveMails]);
 
   const handleLinkDirectory = async (projectId: string) => {
     const selected = await open({
@@ -268,11 +280,8 @@ function ProjectListInner({
             <ProjectListItem
               project={node.project}
               selected={selectedProjectId === node.project.id}
-              onSelect={() => {
-                selectProject(node.project.id);
-                onSelectProject();
-              }}
-              onOpenMenu={(x, y) => setContextMenu({ x, y, projectId: node.project.id })}
+              onSelect={handleSelectProject}
+              onOpenMenu={handleOpenMenu}
               onDrop={handleDropOnProject}
               directory={directories[node.project.id] ?? null}
               scanning={!!scanningProjects[node.project.id]}

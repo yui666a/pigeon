@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import { useAccountStore } from "../../stores/accountStore";
 import { useComposeStore } from "../../stores/composeStore";
 import { useMailStore } from "../../stores/mailStore";
@@ -58,6 +58,7 @@ export function Sidebar() {
     if (runSearch(query)) setViewMode("search");
   };
 
+  const showProject = useCallback(() => setViewMode("project"), [setViewMode]);
   const handleClearSearch = () => {
     clearSearch();
     setViewMode("threads");
@@ -142,7 +143,7 @@ export function Sidebar() {
         />
         <ProjectTree
           onSelectUnclassified={() => setViewMode("unclassified")}
-          onSelectProject={() => setViewMode("project")}
+          onSelectProject={showProject}
         />
         <SmartViewList />
       </div>
