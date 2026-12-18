@@ -92,15 +92,6 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   return rest;
 }
 
-function markReadInMails(mails: Mail[], mailId: string): Mail[] {
-  return mails.map((m) => (m.id === mailId ? { ...m, is_read: true } : m));
-}
-
-function markReadInThread(thread: Thread, mailId: string): Thread {
-  if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  return { ...thread, mails: markReadInMails(thread.mails, mailId) };
-}
-
 /** スレッドからメールを除去する。空になったら null（スレッドごと除去） */
 function removeMailFromThread(thread: Thread, mailId: string): Thread | null {
   if (!thread.mails.some((m) => m.id === mailId)) return thread;
@@ -114,109 +105,28 @@ function removeMailFromThread(thread: Thread, mailId: string): Thread | null {
   };
 }
 
-function setFlaggedInMails(mails: Mail[], mailId: string, flagged: boolean): Mail[] {
-  return mails.map((m) => (m.id === mailId ? { ...m, is_flagged: flagged } : m));
-}
-
-function setFlaggedInThread(thread: Thread, mailId: string, flagged: boolean): Thread {
+function patchThread(thread: Thread, mailId: string, patch: Partial<Mail>): Thread {
   if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  return { ...thread, mails: setFlaggedInMails(thread.mails, mailId, flagged) };
+  return { ...thread, mails: thread.mails.map((m) => (m.id === mailId ? { ...m, ...patch } : m)) };
 }
 
-/** スター/フラグを表示用の全状態へ反映する（toggleFlagged の楽観更新・失敗時のロールバック共用） */
-function setFlaggedInState(
-  state: MailState,
-  mailId: string,
-  flagged: boolean,
-): Partial<MailState> {
+/** メール 1 通の変更を、そのメールを持つ表示用の全状態へ反映する */
+function patchMail(state: MailState, mailId: string, patch: Partial<Mail>): Partial<MailState> {
   return {
-    threads: state.threads.map((t) => setFlaggedInThread(t, mailId, flagged)),
+    threads: state.threads.map((t) => patchThread(t, mailId, patch)),
     selectedThread: state.selectedThread
-      ? setFlaggedInThread(state.selectedThread, mailId, flagged)
+      ? patchThread(state.selectedThread, mailId, patch)
       : null,
     selectedMail:
       state.selectedMail?.id === mailId
-        ? { ...state.selectedMail, is_flagged: flagged }
+        ? { ...state.selectedMail, ...patch }
         : state.selectedMail,
-    unclassifiedThreads: state.unclassifiedThreads.map((t) =>
-      setFlaggedInThread(t, mailId, flagged),
-    ),
+    unclassifiedThreads: state.unclassifiedThreads.map((t) => patchThread(t, mailId, patch)),
   };
 }
 
-function markUnreadInMails(mails: Mail[], mailId: string): Mail[] {
-  return mails.map((m) => (m.id === mailId ? { ...m, is_read: false } : m));
-}
-
-function markUnreadInThread(thread: Thread, mailId: string): Thread {
-  if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  return { ...thread, mails: markUnreadInMails(thread.mails, mailId) };
-}
-
-function setFolderInMails(mails: Mail[], mailId: string, folder: string): Mail[] {
-  return mails.map((m) => (m.id === mailId ? { ...m, folder } : m));
-}
-
-function setFolderInThread(thread: Thread, mailId: string, folder: string): Thread {
-  if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  return { ...thread, mails: setFolderInMails(thread.mails, mailId, folder) };
-}
-
-/** アーカイブ解除成功後に、表示用の全状態で該当メールの folder を更新する。
- * 除去はしない: アーカイブ済みメールが見えるのは案件ビュー・検索であり、
- * 解除後も同じ場所に表示され続けるのが自然なため（設計書「アーカイブ解除」） */
-function setFolderInState(
-  state: MailState,
-  mailId: string,
-  folder: string,
-): Partial<MailState> {
-  return {
-    threads: state.threads.map((t) => setFolderInThread(t, mailId, folder)),
-    selectedThread: state.selectedThread
-      ? setFolderInThread(state.selectedThread, mailId, folder)
-      : null,
-    selectedMail:
-      state.selectedMail?.id === mailId
-        ? { ...state.selectedMail, folder }
-        : state.selectedMail,
-    unclassifiedThreads: state.unclassifiedThreads.map((t) =>
-      setFolderInThread(t, mailId, folder),
-    ),
-  };
-}
-
-/** 削除・アーカイブ成功後に、表示用の全状態から該当メールを取り除く */
-function setAssignedByInMails(mails: Mail[], mailId: string, assignedBy: string): Mail[] {
-  return mails.map((m) => (m.id === mailId ? { ...m, assigned_by: assignedBy } : m));
-}
-
-function setAssignedByInThread(thread: Thread, mailId: string, assignedBy: string): Thread {
-  if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  return { ...thread, mails: setAssignedByInMails(thread.mails, mailId, assignedBy) };
-}
-
-/** 分類の確定（assigned_by='user'）を表示用の全状態へ反映する */
-function setAssignedByInState(
-  state: MailState,
-  mailId: string,
-  assignedBy: string,
-): Partial<MailState> {
-  return {
-    threads: state.threads.map((t) => setAssignedByInThread(t, mailId, assignedBy)),
-    selectedThread: state.selectedThread
-      ? setAssignedByInThread(state.selectedThread, mailId, assignedBy)
-      : null,
-    selectedMail:
-      state.selectedMail?.id === mailId
-        ? { ...state.selectedMail, assigned_by: assignedBy }
-        : state.selectedMail,
-    unclassifiedThreads: state.unclassifiedThreads.map((t) =>
-      setAssignedByInThread(t, mailId, assignedBy),
-    ),
-  };
-}
-
-function removeMailFromState(state: MailState, mailId: string): Partial<MailState> {
+/** 表示用の全状態からメール 1 通を取り除く */
+function removeMail(state: MailState, mailId: string): Partial<MailState> {
   return {
     threads: state.threads
       .map((t) => removeMailFromThread(t, mailId))
@@ -458,19 +368,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (mail.is_read) return;
     // ローカルは即時確定。サーバーへの \Seen 反映はバックエンドが
     // バックグラウンドでベストエフォート実行する（失敗しても既読は維持）
-    set((state) => ({
-      threads: state.threads.map((t) => markReadInThread(t, mail.id)),
-      selectedThread: state.selectedThread
-        ? markReadInThread(state.selectedThread, mail.id)
-        : state.selectedThread,
-      selectedMail:
-        state.selectedMail?.id === mail.id
-          ? { ...state.selectedMail, is_read: true }
-          : state.selectedMail,
-      unclassifiedThreads: state.unclassifiedThreads.map((t) =>
-        markReadInThread(t, mail.id),
-      ),
-    }));
+    set((state) => patchMail(state, mail.id, { is_read: true }));
     mailApi
       .markRead(mail.account_id, mail.id)
       .then(() => {
@@ -490,11 +388,11 @@ export const useMailStore = create<MailState>((set, get) => ({
   // （既読の「サーバー失敗はログのみ」より一段階ユーザーに見える形にする）
   toggleFlagged: async (mail) => {
     const next = !mail.is_flagged;
-    set((state) => setFlaggedInState(state, mail.id, next));
+    set((state) => patchMail(state, mail.id, { is_flagged: next }));
     try {
       await mailApi.setFlagged(mail.account_id, mail.id, next);
     } catch (e) {
-      set((state) => setFlaggedInState(state, mail.id, !next));
+      set((state) => patchMail(state, mail.id, { is_flagged: !next }));
       useErrorStore.getState().addError(errorMessage(e));
     }
   },
@@ -503,30 +401,14 @@ export const useMailStore = create<MailState>((set, get) => ({
   // だが、未読化した本文を表示したままだと selectMail の自動既読化で即座に
   // 既読へ戻ってしまうため、成功時は選択を解除する（設計書「自動既読化との干渉回避」）
   markMailUnread: async (mail) => {
-    set((state) => ({
-      threads: state.threads.map((t) => markUnreadInThread(t, mail.id)),
-      selectedThread: state.selectedThread
-        ? markUnreadInThread(state.selectedThread, mail.id)
-        : state.selectedThread,
-      unclassifiedThreads: state.unclassifiedThreads.map((t) =>
-        markUnreadInThread(t, mail.id),
-      ),
-    }));
+    set((state) => patchMail(state, mail.id, { is_read: false }));
     try {
       await mailApi.markUnread(mail.account_id, mail.id);
       set({ selectedMail: null });
       void get().fetchUnreadCounts(mail.account_id);
     } catch (e) {
       // ロールバック: 既読状態に戻す
-      set((state) => ({
-        threads: state.threads.map((t) => markReadInThread(t, mail.id)),
-        selectedThread: state.selectedThread
-          ? markReadInThread(state.selectedThread, mail.id)
-          : state.selectedThread,
-        unclassifiedThreads: state.unclassifiedThreads.map((t) =>
-          markReadInThread(t, mail.id),
-        ),
-      }));
+      set((state) => patchMail(state, mail.id, { is_read: true }));
       useErrorStore.getState().addError(errorMessage(e));
     }
   },
@@ -537,7 +419,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.deleteMail(mail.account_id, mail.id);
-      set((state) => removeMailFromState(state, mail.id));
+      set((state) => removeMail(state, mail.id));
       void get().fetchUnreadCounts(mail.account_id);
       useErrorStore.getState().addSuccess("削除しました");
     } catch (e) {
@@ -551,7 +433,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.archiveMail(mail.account_id, mail.id);
-      set((state) => removeMailFromState(state, mail.id));
+      set((state) => removeMail(state, mail.id));
       void get().fetchUnreadCounts(mail.account_id);
       useErrorStore.getState().addSuccess("アーカイブしました");
     } catch (e) {
@@ -561,14 +443,15 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
   },
 
-  // アーカイブ解除。v1 はローカルの folder 更新のみ（サーバー反映はバック
+  // アーカイブ解除。一覧からは除かない（アーカイブ済みが見える案件ビュー・検索に
+  // 解除後も表示し続けるのが自然なため）。v1 はローカルの folder 更新のみ（サーバー反映はバック
   // エンドが行わない: UID を追跡できないため。設計書「アーカイブ解除」参照）。
   // 成功時のみ folder を 'INBOX' へ更新する（除去はしない）
   unarchiveMail: async (mail) => {
     if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.unarchiveMail(mail.account_id, mail.id);
-      set((state) => setFolderInState(state, mail.id, INBOX_FOLDER));
+      set((state) => patchMail(state, mail.id, { folder: INBOX_FOLDER }));
       void get().fetchUnreadCounts(mail.account_id);
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
@@ -632,10 +515,10 @@ export const useMailStore = create<MailState>((set, get) => ({
         viewing,
       ).has(projectId);
     if (!inView) {
-      set((state) => removeMailFromState(state, mailId));
+      set((state) => removeMail(state, mailId));
       return;
     }
-    set((state) => setAssignedByInState(state, mailId, "user"));
+    set((state) => patchMail(state, mailId, { assigned_by: "user" }));
   },
 
   initSyncListener: async () => {
@@ -690,7 +573,7 @@ export const useMailStore = create<MailState>((set, get) => ({
       set((state) => {
         let next: MailState = state;
         for (const mailId of mailIds) {
-          next = { ...next, ...removeMailFromState(next, mailId) };
+          next = { ...next, ...removeMail(next, mailId) };
         }
         return next;
       });
@@ -766,7 +649,7 @@ export const useMailStore = create<MailState>((set, get) => ({
       const result = await mailApi.bulkMoveMails(mailIds, projectId);
       // 移動が確定したメールは表示中のリスト（案件ビュー・未分類ビュー）から
       // 除去し、移動したことが一目で分かるようにする。失敗分は残して再操作
-      // できるようにする（削除フローと同じ removeMailFromState を再利用）
+      // できるようにする（削除フローと同じ removeMail を再利用）
       get().onMailsMoved(result.succeeded, projectId);
       reportBulkResult(result, "案件への移動");
       return result;

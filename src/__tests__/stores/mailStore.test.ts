@@ -1063,6 +1063,16 @@ describe("mailStore", () => {
       expect(s.selectedMail).toBeNull();
     });
 
+    it("反映を待つ間は開いているメールも未読になる", () => {
+      const m1 = makeMail("m1", { is_read: true });
+      useMailStore.setState({ threads: [makeThread([m1])], selectedMail: m1 });
+      mockInvoke.mockReturnValue(new Promise(() => {}));
+
+      void useMailStore.getState().markMailUnread(m1);
+
+      expect(useMailStore.getState().selectedMail?.is_read).toBe(false);
+    });
+
     it("refreshes unread counts after success", async () => {
       const m1 = makeMail("m1", { is_read: true });
       useMailStore.setState({ threads: [makeThread([m1])] });
