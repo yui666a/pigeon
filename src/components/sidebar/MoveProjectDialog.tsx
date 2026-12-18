@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Modal } from "../common/Modal";
 import { useProjectStore } from "../../stores/projectStore";
+import { refreshAfterProjectStructureChange } from "../../stores/viewSync";
 import { buildProjectTree, collectSubtreeIds } from "../../stores/projectTree";
 import type { ProjectTreeNode } from "../../stores/projectTree";
 
@@ -26,6 +27,7 @@ export function MoveProjectDialog({ projectId, onClose }: MoveProjectDialogProps
     setSubmitting(true);
     try {
       await setProjectParent(projectId, selectedParentId);
+      refreshAfterProjectStructureChange();
       onClose();
     } catch {
       // setProjectParent は projectStore 内で errorStore へ通知済み。
