@@ -745,8 +745,9 @@ mod tests {
         mails::insert_mail(&conn, &m1).unwrap();
         mails::insert_mail(&conn, &m2).unwrap();
 
-        let all = mails::get_mails_by_account(&conn, "acc1", "INBOX").unwrap();
-        let threads = mails::build_threads(&all);
+        let threads = mails::get_thread_page_by_account(&conn, "acc1", "INBOX", 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].mail_count, 2);
     }
@@ -754,8 +755,9 @@ mod tests {
     #[test]
     fn test_get_threads_empty_account() {
         let conn = setup_db();
-        let all = mails::get_mails_by_account(&conn, "acc1", "INBOX").unwrap();
-        let threads = mails::build_threads(&all);
+        let threads = mails::get_thread_page_by_account(&conn, "acc1", "INBOX", 100, 0)
+            .unwrap()
+            .threads;
         assert!(threads.is_empty());
     }
 
@@ -779,7 +781,9 @@ mod tests {
         assignments::assign_mail(&conn, "m1", &proj.id, "ai", Some(0.9)).unwrap();
         assignments::assign_mail(&conn, "m2", &proj.id, "ai", Some(0.85)).unwrap();
 
-        let threads = mails::get_threads_by_project(&conn, &proj.id).unwrap();
+        let threads = mails::get_thread_page_by_project(&conn, &proj.id, 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].mail_count, 2);
     }
@@ -795,7 +799,9 @@ mod tests {
             parent_id: None,
         };
         let proj = projects::insert_project(&conn, &req).unwrap();
-        let threads = mails::get_threads_by_project(&conn, &proj.id).unwrap();
+        let threads = mails::get_thread_page_by_project(&conn, &proj.id, 100, 0)
+            .unwrap()
+            .threads;
         assert!(threads.is_empty());
     }
 }

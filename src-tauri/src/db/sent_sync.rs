@@ -232,8 +232,8 @@ fn has_project_assignment(conn: &Connection, mail_id: &str) -> Result<bool, AppE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::mails::{get_mail_by_id, get_mails_by_account};
-    use crate::test_helpers::{make_mail, setup_db};
+    use crate::db::mails::get_mail_by_id;
+    use crate::test_helpers::{get_mails_by_account, make_mail, setup_db};
 
     #[test]
     fn test_insert_sent_mail_with_next_uid_assigns_sequential_uids() {

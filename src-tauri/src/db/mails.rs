@@ -171,26 +171,6 @@ fn insert_mail_inner(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
     Ok(inserted)
 }
 
-pub fn get_mails_by_account(
-    conn: &Connection,
-    account_id: &str,
-    folder: &str,
-) -> Result<Vec<Mail>, AppError> {
-    // 未分類メールも返す必要があるため LEFT JOIN。割り当てが無い行では
-    // assigned_by / confidence が NULL になり、注釈は None になる
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
-         LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
-         WHERE m.account_id = ?1 AND m.folder = ?2
-         ORDER BY m.date DESC",
-        *MAIL_COLUMNS_PREFIXED
-    ))?;
-    let mails = stmt
-        .query_map(params![account_id, folder], row_to_mail_with_assignment)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(mails)
-}
-
 /// 指定 ID のメールを本文込みで取得する（割り当て注釈つき・date DESC）。
 /// スレッド単位ページングの「本文ハイドレート」段で、窓に入ったスレッドの
 /// メールだけを読むために使う。`ids` が空なら空 Vec（クエリを撃たない）。
@@ -551,31 +531,8 @@ fn filter_active_or_selected(
         .collect())
 }
 
-/// 案件のスレッド一覧を、選択ノード配下のサブツリーごと集約して返す。
-/// サブツリー内の他案件に直接所属するスレッドには、選択ノードからの相対パスを
-/// `Thread.projects` に注釈する（選択ノード直属は注釈なし）。
-pub fn get_threads_by_project(
-    conn: &Connection,
-    project_id: &str,
-) -> Result<Vec<Thread>, AppError> {
-    let all_ids = crate::db::projects::subtree_ids(conn, project_id)?;
-    if all_ids.is_empty() {
-        return Err(AppError::ProjectNotFound(project_id.to_string()));
-    }
-    // アーカイブ済みノード（サブツリー）のメールは親の集約表示に含めない
-    // （アーカイブ済み案件のメールが非表示という従来挙動と一貫させる）。
-    // 選択ノード自身は、アーカイブ済みでも常に含める（自分のメールは見える）。
-    let ids = filter_active_or_selected(conn, &all_ids, project_id)?;
-    let mails = assignments::get_mails_by_projects(conn, &ids)?;
-    let assignment_map = assignments::get_assignment_map(conn, &ids)?;
-
-    let mut threads = crate::threading::build_threads(mails);
-    annotate_subtree_projects(conn, &mut threads, &ids, project_id, &assignment_map)?;
-    Ok(threads)
-}
-
 /// サブツリー集約表示で、選択ノード以外の案件に直接所属するメールを含む
-/// スレッドへ相対パス注釈を付ける。全件版・ページング版の双方が共用する。
+/// スレッドへ相対パス注釈を付ける。
 fn annotate_subtree_projects(
     conn: &Connection,
     threads: &mut [Thread],
@@ -677,9 +634,8 @@ fn get_thread_metas_by_projects(
 
 /// アカウント+フォルダのスレッド一覧を1ページ分返す（新しいスレッド順）。
 ///
-/// `get_mails_by_account` + `build_threads` の全件版を置き換える。本文
-/// （body_text/body_html）を読むのは窓に入ったスレッドのメールだけで、
-/// スレッド判定に必要な軽量メタのみ全件走査する。
+/// 本文（body_text/body_html）を読むのは窓に入ったスレッドのメールだけで、
+/// スレッド判定に必要な軽量メタのみ全件走査する（ADR 0006 決定5）。
 pub fn get_thread_page_by_account(
     conn: &Connection,
     account_id: &str,
@@ -693,7 +649,8 @@ pub fn get_thread_page_by_account(
 }
 
 /// 案件のスレッド一覧を1ページ分返す（サブツリー集約・新しいスレッド順）。
-/// 相対パス注釈の付与は `annotate_subtree_projects` に委譲する。
+/// サブツリー内の他案件に直接所属するスレッドには、選択ノードからの相対パスを
+/// `Thread.projects` に注釈する（選択ノード直属は注釈なし）。
 pub fn get_thread_page_by_project(
     conn: &Connection,
     project_id: &str,
@@ -704,6 +661,9 @@ pub fn get_thread_page_by_project(
     if all_ids.is_empty() {
         return Err(AppError::ProjectNotFound(project_id.to_string()));
     }
+    // アーカイブ済みノード（サブツリー）のメールは親の集約表示に含めない
+    // （アーカイブ済み案件のメールが非表示という従来挙動と一貫させる）。
+    // 選択ノード自身は、アーカイブ済みでも常に含める（自分のメールは見える）。
     let ids = filter_active_or_selected(conn, &all_ids, project_id)?;
 
     let metas = get_thread_metas_by_projects(conn, &ids)?;
@@ -734,7 +694,7 @@ pub fn get_thread_metas_by_account(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{make_mail, setup_db};
+    use crate::test_helpers::{get_mails_by_account, make_mail, setup_db};
 
     #[test]
     fn test_insert_and_get_mails() {
@@ -1490,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_threads_by_project_aggregates_subtree_with_relative_paths() {
+    fn test_get_thread_page_by_project_aggregates_subtree_with_relative_paths() {
         let conn = setup_db();
         crate::db::projects::insert_project_with_id(
             &conn,
@@ -1536,11 +1496,18 @@ mod tests {
         }
 
         // root 選択: 両方のメールが見え、leaf 所属スレッドには相対パスチップ
-        let threads = get_threads_by_project(&conn, "root").unwrap();
+        let threads = get_thread_page_by_project(&conn, "root", 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(threads.len(), 2);
         let leaf_thread = threads.iter().find(|t| t.subject == "音響仕込み").unwrap();
         assert_eq!(leaf_thread.projects.len(), 1);
         assert_eq!(leaf_thread.projects[0].display_path, "埼玉 > 音響");
+        assert_eq!(
+            leaf_thread.mails[0].assigned_project_id.as_deref(),
+            Some("leaf"),
+            "「正しい」の確定先は、選択中の案件ではなくメール自身の割り当て先"
+        );
         let root_thread = threads.iter().find(|t| t.subject == "全体連絡").unwrap();
         assert!(
             root_thread.projects.is_empty(),
@@ -1548,12 +1515,14 @@ mod tests {
         );
 
         // leaf 選択: 自分の1通のみ
-        let threads = get_threads_by_project(&conn, "leaf").unwrap();
+        let threads = get_thread_page_by_project(&conn, "leaf", 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(threads.len(), 1);
     }
 
     #[test]
-    fn test_get_threads_by_project_excludes_archived_descendant_mails() {
+    fn test_get_thread_page_by_project_excludes_archived_descendant_mails() {
         let conn = setup_db();
         crate::db::projects::insert_project_with_id(
             &conn,
@@ -1593,7 +1562,9 @@ mod tests {
         // 子をアーカイブ
         crate::db::projects::archive_project(&conn, "arch_child").unwrap();
 
-        let threads = get_threads_by_project(&conn, "root").unwrap();
+        let threads = get_thread_page_by_project(&conn, "root", 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(
             threads.len(),
             1,
@@ -1603,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_threads_by_project_selected_node_archived_returns_own_mails() {
+    fn test_get_thread_page_by_project_selected_node_archived_returns_own_mails() {
         let conn = setup_db();
         crate::db::projects::insert_project_with_id(
             &conn,
@@ -1623,7 +1594,9 @@ mod tests {
 
         // 選択ノード自身がアーカイブ済みでも ProjectNotFound にはならず、自分の
         // メールは表示される（選択ノードは常にフィルタ対象から除外する）
-        let threads = get_threads_by_project(&conn, "arch").unwrap();
+        let threads = get_thread_page_by_project(&conn, "arch", 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].subject, "連絡");
     }
@@ -1665,7 +1638,9 @@ mod tests {
         crate::db::assignments::assign_mail(&conn, "m1", "sub", "user", None).unwrap();
         crate::db::assignments::assign_mail(&conn, "m2", "sub", "user", None).unwrap();
 
-        let threads = get_threads_by_project(&conn, "root").unwrap();
+        let threads = get_thread_page_by_project(&conn, "root", 100, 0)
+            .unwrap()
+            .threads;
         assert_eq!(threads.len(), 1, "In-Reply-Toで同一スレッドにまとまる");
         assert_eq!(threads[0].mails.len(), 2);
         assert_eq!(

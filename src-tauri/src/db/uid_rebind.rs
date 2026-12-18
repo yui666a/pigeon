@@ -62,10 +62,10 @@ fn find_unconfirmed_by_message_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::mails::{apply_uid_validity, get_mail_by_id, get_mails_by_account};
+    use crate::db::mails::{apply_uid_validity, get_mail_by_id};
     use crate::db::{assignments, projects};
     use crate::models::project::CreateProjectRequest;
-    use crate::test_helpers::{make_mail, setup_db};
+    use crate::test_helpers::{get_mails_by_account, make_mail, setup_db};
 
     fn inbox_mail(id: &str, message_id: &str, uid: u32) -> Mail {
         let mut mail = make_mail(id, message_id, "S", "2026-07-12T10:00:00Z");
