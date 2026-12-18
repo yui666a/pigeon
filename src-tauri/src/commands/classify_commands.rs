@@ -70,7 +70,7 @@ pub async fn classify_batch(
 }
 
 /// 実行中/承認待ちのバッチ分類を中止する。
-/// 実行中ならフラグを立てて次のメール処理前に中断させ、
+/// 実行中ならフラグを立てて（LLM の応答待ちの途中でも）中断させ、
 /// 承認待ちで停止中ならバッチを即破棄する。
 #[tauri::command]
 pub fn cancel_classification(

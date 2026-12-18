@@ -70,6 +70,11 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
           return;
         default:
           // completed / cancelled
+          if (outcome.status === "completed" && outcome.skipped > 0) {
+            useErrorStore
+              .getState()
+              .addError(`${outcome.skipped}通は分類できませんでした（未分類のまま残っています）`);
+          }
           set({
             classifying: false,
             progress: null,
@@ -117,7 +122,7 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
         }
       }
       // 実行中の invoke が返るのを待たず即座に表示を畳む
-      //（バックエンドは次のメール処理前に中断してバッチを破棄する）
+      //（バックエンドも応答待ちを打ち切ってバッチを破棄する）
       set({
         classifying: false,
         progress: null,

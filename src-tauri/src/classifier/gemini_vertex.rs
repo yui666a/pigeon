@@ -6,9 +6,11 @@ use crate::classifier::vertex_common;
 use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
 use crate::error::AppError;
 
-// Gemini は思考トークン（thoughtSignature）を先に消費することがあるため、
-// 分類 JSON を確実に出力できるよう十分な上限を取る。
-const MAX_OUTPUT_TOKENS: u32 = 1024;
+// 思考トークンもこの上限に含まれる。思考は thinking_config で絞るが、切ることは
+// できないモデルがあるため、分類 JSON が途中で切れないだけの余裕を取る。
+const MAX_OUTPUT_TOKENS: u32 = 4096;
+/// Gemini 2.5 系の思考予算。0 は 2.5 Pro が、512 未満は 2.5 Flash-Lite が受け付けない。
+const THINKING_BUDGET_2_5: u32 = 512;
 const PUBLISHER: &str = "google";
 const METHOD: &str = "generateContent";
 
@@ -55,7 +57,11 @@ impl GeminiVertexClassifier {
 
     /// Gemini 用リクエストボディを組み立てる。
     /// system は `systemInstruction`、user は `contents` に入れる（Claude とは別構造）。
-    fn build_request(system_prompt: &str, user_prompt: &str) -> GenerateContentRequest {
+    fn build_request(
+        model: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> GenerateContentRequest {
         GenerateContentRequest {
             system_instruction: Some(Content {
                 role: None,
@@ -69,9 +75,7 @@ impl GeminiVertexClassifier {
                     text: Some(user_prompt.to_string()),
                 }],
             }],
-            generation_config: GenerationConfig {
-                max_output_tokens: MAX_OUTPUT_TOKENS,
-            },
+            generation_config: GenerationConfig::for_model(model),
         }
     }
 
@@ -107,7 +111,7 @@ impl GeminiVertexClassifier {
     async fn chat(&self, system_prompt: &str, user_prompt: &str) -> Result<String, AppError> {
         let url = self.endpoint_url();
         let token = vertex_common::access_token(&self.service_account).await?;
-        let body = Self::build_request(system_prompt, user_prompt);
+        let body = Self::build_request(&self.model, system_prompt, user_prompt);
 
         let response = self
             .client
@@ -162,6 +166,38 @@ struct Part {
 #[serde(rename_all = "camelCase")]
 struct GenerationConfig {
     max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<ThinkingConfig>,
+}
+
+impl GenerationConfig {
+    fn for_model(model: &str) -> Self {
+        Self {
+            max_output_tokens: MAX_OUTPUT_TOKENS,
+            thinking_config: thinking_config(model),
+        }
+    }
+}
+
+/// 思考量の指定。3 系以降は level、2.5 系は budget だけを受け付ける。
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ThinkingConfig {
+    ThinkingLevel(&'static str),
+    ThinkingBudget(u32),
+}
+
+/// モデル ID の世代から思考量を絞る設定を決める。対応しない指定は 400 になるので、
+/// 世代を読み取れないモデルと思考を持たない世代には付けない。
+/// MINIMAL は Pro と 3.7 以降が受け付けないため使わない。
+fn thinking_config(model: &str) -> Option<ThinkingConfig> {
+    let version = model.strip_prefix("gemini-")?.split('-').next()?;
+    let major: u32 = version.split('.').next()?.parse().ok()?;
+    match (major, version) {
+        (3.., _) => Some(ThinkingConfig::ThinkingLevel("LOW")),
+        (_, "2.5") => Some(ThinkingConfig::ThinkingBudget(THINKING_BUDGET_2_5)),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,9 +244,7 @@ impl LlmClassifier for GeminiVertexClassifier {
                     text: Some("ping".to_string()),
                 }],
             }],
-            generation_config: GenerationConfig {
-                max_output_tokens: MAX_OUTPUT_TOKENS,
-            },
+            generation_config: GenerationConfig::for_model(&self.model),
         };
         let response = self
             .client
@@ -254,7 +288,7 @@ mod tests {
 
     #[test]
     fn test_build_request_shape() {
-        let req = GeminiVertexClassifier::build_request("sys", "usr");
+        let req = GeminiVertexClassifier::build_request("gemini-3.5-flash", "sys", "usr");
         let json = serde_json::to_value(&req).unwrap();
         // system は systemInstruction、user は contents
         assert_eq!(json["systemInstruction"]["parts"][0]["text"], "sys");
@@ -267,6 +301,36 @@ mod tests {
         // Claude 用フィールドが混入していないこと
         assert!(json.get("anthropic_version").is_none());
         assert!(json.get("messages").is_none());
+    }
+
+    #[test]
+    fn test_request_limits_thinking_by_model_generation() {
+        let config = |model| {
+            let req = GeminiVertexClassifier::build_request(model, "sys", "usr");
+            serde_json::to_value(&req).unwrap()["generationConfig"]["thinkingConfig"].clone()
+        };
+        for model in [
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash",
+            "gemini-4-argon",
+        ] {
+            assert_eq!(
+                config(model),
+                serde_json::json!({"thinkingLevel": "LOW"}),
+                "{model}"
+            );
+        }
+        for model in ["gemini-2.5-pro", "gemini-2.5-flash-lite"] {
+            assert_eq!(
+                config(model),
+                serde_json::json!({"thinkingBudget": 512}),
+                "{model}"
+            );
+        }
+        for model in ["gemini-2.0-flash", "gemini-flash-latest", "my-tuned-model"] {
+            assert!(config(model).is_null(), "{model}");
+        }
     }
 
     #[test]
