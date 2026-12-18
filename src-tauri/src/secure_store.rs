@@ -125,11 +125,18 @@ impl MasterKeyBackend for FileKeyBackend {
 pub struct FallbackKeyBackend<P, F> {
     primary: P,
     fallback: F,
+    /// 既存のスナップショットがあるか。あるのに鍵の有無を確かめられないときは、
+    /// 「鍵が無い」と答えて新しい鍵を作らせてはならない（既存の秘密が開けなくなる）
+    snapshot_exists: bool,
 }
 
 impl<P: MasterKeyBackend, F: MasterKeyBackend> FallbackKeyBackend<P, F> {
-    pub fn new(primary: P, fallback: F) -> Self {
-        Self { primary, fallback }
+    pub fn new(primary: P, fallback: F, snapshot_exists: bool) -> Self {
+        Self {
+            primary,
+            fallback,
+            snapshot_exists,
+        }
     }
 }
 
@@ -163,7 +170,13 @@ impl<P: MasterKeyBackend, F: MasterKeyBackend> MasterKeyBackend for FallbackKeyB
                     self.primary.describe(),
                     self.fallback.describe()
                 );
-                self.fallback.load()
+                match self.fallback.load()? {
+                    None if self.snapshot_exists => Err(AppError::Stronghold(format!(
+                        "master key is in {} but it is unavailable: {e}",
+                        self.primary.describe()
+                    ))),
+                    key => Ok(key),
+                }
             }
         }
     }
@@ -192,10 +205,13 @@ impl<P: MasterKeyBackend, F: MasterKeyBackend> MasterKeyBackend for FallbackKeyB
 }
 
 /// 実行環境に応じた既定のマスター鍵バックエンドを返す。
-pub fn default_master_key_backend(data_dir: &Path) -> Box<dyn MasterKeyBackend> {
+pub fn default_master_key_backend(
+    data_dir: &Path,
+    snapshot_exists: bool,
+) -> Box<dyn MasterKeyBackend> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, snapshot_exists);
         Box::new(KeychainBackend::new(
             "com.haiso666.pigeon",
             "secure-store-master-key",
@@ -208,10 +224,12 @@ pub fn default_master_key_backend(data_dir: &Path) -> Box<dyn MasterKeyBackend> 
         Box::new(FallbackKeyBackend::new(
             KeychainBackend::new("com.haiso666.pigeon", "secure-store-master-key"),
             FileKeyBackend::new(data_dir.join("master.key")),
+            snapshot_exists,
         ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
+        let _ = snapshot_exists;
         Box::new(FileKeyBackend::new(data_dir.join("master.key")))
     }
 }
@@ -383,30 +401,93 @@ struct SecureStoreInner {
     client_path: Vec<u8>,
 }
 
+/// スナップショットを開けなかった理由。
+enum OpenError {
+    /// 読めたが、鍵が違うか中身が壊れている。この鍵では何度試しても開けない
+    Unreadable(AppError),
+    /// ファイルやメモリの一時的な問題など。スナップショット自体は無事かもしれない
+    Other(AppError),
+}
+
+impl From<OpenError> for AppError {
+    fn from(e: OpenError) -> Self {
+        match e {
+            OpenError::Unreadable(e) | OpenError::Other(e) => e,
+        }
+    }
+}
+
+/// `load_snapshot` の失敗を分類する。iota_stronghold 2.1 は原因を文字列に畳んで返すため、
+/// 復号・形式エラー（`SnapshotError::InvalidFile` / `CorruptedContent`）の表示文で見分ける。
+/// 知らない文言は Other に倒す。誤って Unreadable にすると無事な秘密を手放すが、
+/// 逆はエラーになるだけで再試行できる。
+fn classify_load_error(e: iota_stronghold::ClientError) -> OpenError {
+    let unreadable = matches!(
+        &e,
+        iota_stronghold::ClientError::Inner(reason)
+            if reason.starts_with("invalid file") || reason.starts_with("corrupted file")
+    );
+    let e = AppError::Stronghold(format!("Failed to load snapshot: {}", e));
+    if unreadable {
+        OpenError::Unreadable(e)
+    } else {
+        OpenError::Other(e)
+    }
+}
+
+/// 退避先のパス。既存の退避を上書きしないよう、空いている番号を付ける。
+fn unused_backup_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pigeon.stronghold".to_string());
+    let mut backup = path.with_file_name(format!("{file_name}.unreadable.bak"));
+    let mut n = 2;
+    while backup.exists() {
+        backup = path.with_file_name(format!("{file_name}.unreadable.{n}.bak"));
+        n += 1;
+    }
+    backup
+}
+
 impl StrongholdStore {
-    fn new(path: PathBuf, password: &[u8]) -> Result<Self, AppError> {
+    fn new(path: PathBuf, password: &[u8]) -> Result<Self, OpenError> {
         let snapshot_path = iota_stronghold::SnapshotPath::from_path(&path);
         let stronghold = iota_stronghold::Stronghold::default();
         let keyprovider =
             iota_stronghold::KeyProvider::try_from(zeroize::Zeroizing::new(password.to_vec()))
-                .map_err(|e| AppError::Stronghold(format!("Key derivation failed: {}", e)))?;
+                .map_err(|e| {
+                    OpenError::Other(AppError::Stronghold(format!(
+                        "Key derivation failed: {}",
+                        e
+                    )))
+                })?;
 
         // Load existing snapshot if it exists
         if path.exists() {
             stronghold
                 .load_snapshot(&keyprovider, &snapshot_path)
-                .map_err(|e| AppError::Stronghold(format!("Failed to load snapshot: {}", e)))?;
+                .map_err(classify_load_error)?;
         }
 
         let client_path = b"pigeon".to_vec();
 
         // 既存スナップショットのクライアントを復元し、無ければ新規作成する。
         // create_client を先に呼ぶと空クライアントが既存データを覆い隠し、
-        // 次の commit でスナップショットを空内容で上書きしてしまう（データ消失）
-        let _client = stronghold
-            .load_client(&client_path)
-            .or_else(|_| stronghold.create_client(&client_path))
-            .map_err(|e| AppError::Stronghold(format!("Failed to create/load client: {}", e)))?;
+        // 次の commit でスナップショットを空内容で上書きしてしまう（データ消失）。
+        // 同じ理由で、データが無い以外の復元の失敗では作らずにエラーにする
+        let _client = match stronghold.load_client(&client_path) {
+            Err(iota_stronghold::ClientError::ClientDataNotPresent) => {
+                stronghold.create_client(&client_path)
+            }
+            loaded => loaded,
+        }
+        .map_err(|e| {
+            OpenError::Other(AppError::Stronghold(format!(
+                "Failed to create/load client: {}",
+                e
+            )))
+        })?;
 
         Ok(Self {
             inner: Mutex::new(SecureStoreInner {
@@ -420,7 +501,8 @@ impl StrongholdStore {
     }
 
     /// スナップショットを現行鍵で開く。開けない場合は旧固定鍵からの移行を試み、
-    /// それも不能なら退避して新規作成する（秘密は失われるが起動は継続できる）。
+    /// どちらの鍵でも復号できないなら退避して新規作成する（再認証は要るが起動は継続できる）。
+    /// 復号以外の失敗ではエラーを返し、スナップショットに触れない。
     fn open_with_migration(
         path: PathBuf,
         key: &[u8],
@@ -430,17 +512,15 @@ impl StrongholdStore {
         }
         match Self::new(path.clone(), key) {
             Ok(store) => Ok((store, MasterKeyMigration::AlreadyCurrent)),
-            Err(_) => match Self::new(path.clone(), &legacy_fixed_key()) {
+            Err(OpenError::Other(e)) => Err(e),
+            Err(OpenError::Unreadable(_)) => match Self::new(path.clone(), &legacy_fixed_key()) {
                 Ok(store) => {
                     store.reencrypt(key)?;
                     Ok((store, MasterKeyMigration::MigratedFromLegacy))
                 }
-                Err(_) => {
-                    let file_name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "pigeon.stronghold".to_string());
-                    let backup = path.with_file_name(format!("{file_name}.unreadable.bak"));
+                Err(OpenError::Other(e)) => Err(e),
+                Err(OpenError::Unreadable(_)) => {
+                    let backup = unused_backup_path(&path);
                     std::fs::rename(&path, &backup).map_err(|e| {
                         AppError::Stronghold(format!("failed to back up unreadable snapshot: {e}"))
                     })?;
@@ -891,7 +971,8 @@ mod tests {
 
     #[test]
     fn test_fallback_prefers_primary_and_does_not_touch_fallback() {
-        let backend = FallbackKeyBackend::new(InMemoryBackend::empty(), InMemoryBackend::empty());
+        let backend =
+            FallbackKeyBackend::new(InMemoryBackend::empty(), InMemoryBackend::empty(), false);
         let key = resolve_master_key(&backend).unwrap();
 
         assert_eq!(*backend.primary.load().unwrap().unwrap(), *key);
@@ -904,7 +985,8 @@ mod tests {
     #[test]
     fn test_fallback_migrates_existing_fallback_key_into_primary() {
         // 旧 FileKeyBackend 運用からの移行: 予備にだけ鍵がある状態
-        let backend = FallbackKeyBackend::new(InMemoryBackend::empty(), InMemoryBackend::empty());
+        let backend =
+            FallbackKeyBackend::new(InMemoryBackend::empty(), InMemoryBackend::empty(), false);
         backend.fallback.store(&[9u8; MASTER_KEY_LEN]).unwrap();
 
         let key = resolve_master_key(&backend).unwrap();
@@ -923,7 +1005,7 @@ mod tests {
     #[test]
     fn test_fallback_uses_fallback_when_primary_unavailable() {
         // デーモン不在: load/store とも予備で完結し、鍵は安定して同じものを返す
-        let backend = FallbackKeyBackend::new(FailingBackend, InMemoryBackend::empty());
+        let backend = FallbackKeyBackend::new(FailingBackend, InMemoryBackend::empty(), false);
         let key = resolve_master_key(&backend).unwrap();
         let key2 = resolve_master_key(&backend).unwrap();
         assert_eq!(*key, *key2);
@@ -932,8 +1014,27 @@ mod tests {
 
     #[test]
     fn test_fallback_store_errors_only_if_both_fail() {
-        let backend = FallbackKeyBackend::new(FailingBackend, FailingBackend);
+        let backend = FallbackKeyBackend::new(FailingBackend, FailingBackend, false);
         assert!(resolve_master_key(&backend).is_err());
+    }
+
+    #[test]
+    fn test_fallback_does_not_create_a_new_key_for_an_existing_snapshot() {
+        // 鍵は secret-service にあるがデーモンが不在、という起動。新しい鍵を作ると
+        // 既存のスナップショットが「開けない」と判定されて退避される
+        let backend = FallbackKeyBackend::new(FailingBackend, InMemoryBackend::empty(), true);
+        assert!(resolve_master_key(&backend).is_err());
+        assert!(backend.fallback.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_fallback_key_opens_an_existing_snapshot_when_primary_unavailable() {
+        let backend = FallbackKeyBackend::new(FailingBackend, InMemoryBackend::empty(), true);
+        backend.fallback.store(&[9u8; MASTER_KEY_LEN]).unwrap();
+        assert_eq!(
+            *resolve_master_key(&backend).unwrap(),
+            [9u8; MASTER_KEY_LEN]
+        );
     }
 
     // --- resolve_master_key ---
@@ -1002,6 +1103,72 @@ mod tests {
         }
         let store = SecureStore::new(path, &key).unwrap();
         assert_eq!(store.get("k").unwrap().as_deref(), Some(b"v".as_ref()));
+    }
+
+    // --- 開けないスナップショットの退避 ---
+    //
+    // 復号の失敗は、scrypt の負荷を最小にして暗号化したファイルで起こす。
+    // 実 Stronghold の commit を通さないので、日次ジョブに回さずに済む。
+
+    /// 手持ちの鍵では復号できないスナップショットを置く。
+    fn write_foreign_snapshot(path: &Path, content: &[u8]) -> Vec<u8> {
+        use iota_stronghold::engine::snapshot;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&snapshot::MAGIC);
+        bytes.extend_from_slice(&snapshot::VERSION);
+        snapshot::encrypt_content_with_work_factor(content, &mut bytes, &[3u8; 32], 1).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    fn open_and_expect_backup(path: &Path) -> PathBuf {
+        match SecureStore::open_with_migration(path.to_path_buf(), &random_key())
+            .map(|(_, outcome)| outcome)
+        {
+            Ok(MasterKeyMigration::UnreadableBackedUp { backup }) => backup,
+            other => panic!("expected UnreadableBackedUp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_second_unreadable_snapshot_does_not_overwrite_the_first_backup() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pigeon.stronghold");
+
+        let first = write_foreign_snapshot(&path, b"first");
+        let first_backup = open_and_expect_backup(&path);
+        let second = write_foreign_snapshot(&path, b"second");
+        let second_backup = open_and_expect_backup(&path);
+
+        assert_ne!(first_backup, second_backup);
+        assert_eq!(std::fs::read(first_backup).unwrap(), first);
+        assert_eq!(std::fs::read(second_backup).unwrap(), second);
+    }
+
+    #[test]
+    fn test_corrupted_snapshot_is_backed_up() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pigeon.stronghold");
+        std::fs::write(&path, b"not a snapshot at all").unwrap();
+        assert!(open_and_expect_backup(&path).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_io_error_keeps_the_snapshot_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pigeon.stronghold");
+        write_foreign_snapshot(&path, b"secrets");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // root では権限が効かず、読めない状態を作れない
+        }
+
+        assert!(SecureStore::open_with_migration(path.clone(), &random_key()).is_err());
+
+        assert!(path.exists(), "復号の失敗ではないので退避しない");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     // --- open_with_migration ---
