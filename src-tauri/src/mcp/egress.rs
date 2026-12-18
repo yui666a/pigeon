@@ -74,6 +74,8 @@ const ALLOWED_KEYS: &[&str] = &[
     "total",
     "skipped",
     "proposal",
+    "fetched",
+    "exhausted",
 ];
 
 /// AI 分類の結果だけが持つキー。これを持つオブジェクトは `CLASSIFICATION_KEYS` に絞る。
@@ -423,6 +425,14 @@ mod tests {
             case(SemanticSearchUseCase, hits, hits_out),
             case(SendMailUseCase, (), None),
             case(SyncAccountUseCase, 3, None),
+            case(
+                BackfillAccountUseCase,
+                BackfillOutcome {
+                    fetched: 3,
+                    exhausted: true,
+                },
+                None,
+            ),
         ];
 
         let mut registry = Registry::new();

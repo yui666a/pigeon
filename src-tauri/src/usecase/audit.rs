@@ -27,8 +27,9 @@ impl AuditEntry {
     }
 }
 
-/// 利用者が書いた本文のキー。切り詰めでは短い本文が全文残るため、文字数だけにする。
-const CONTENT_KEYS: &[&str] = &["body_text", "body_html"];
+/// 値を残さないキー。利用者が書いた本文は、切り詰めでは短いものの全文が残るため、
+/// 文字数だけにする。外部画像の URL は受信者ごとのトークンを含みうるため、件数だけにする。
+const CONTENT_KEYS: &[&str] = &["body_text", "body_html", "urls"];
 
 /// 監査ログ用の入力要約。対象の特定（mail_id 等）には十分で、
 /// 長い値は切り詰め、本文は残さない（DB への重複保存を避ける）。
@@ -49,6 +50,9 @@ pub fn summarize_input(input: &Value) -> String {
                         let v = match v {
                             Value::String(s) if CONTENT_KEYS.contains(&k.as_str()) => {
                                 Value::String(format!("（{} 文字）", s.chars().count()))
+                            }
+                            Value::Array(items) if CONTENT_KEYS.contains(&k.as_str()) => {
+                                Value::String(format!("（{} 件）", items.len()))
                             }
                             other => truncate_values(other),
                         };

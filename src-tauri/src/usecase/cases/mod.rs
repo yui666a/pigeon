@@ -1,11 +1,13 @@
 pub mod account;
 pub mod assign;
+pub mod attachment;
 pub mod classification_review;
 pub mod classify;
 pub mod directory;
 pub mod flag;
 pub mod mailbox;
 pub mod project;
+pub mod remote_image;
 pub mod search;
 pub mod send;
 pub mod sync;
@@ -25,4 +27,6 @@ pub fn register_all(registry: &mut Registry) {
     classify::register_classify_cases(registry);
     classification_review::register_classification_review_cases(registry);
     directory::register_directory_cases(registry);
+    attachment::register_attachment_cases(registry);
+    remote_image::register_remote_image_cases(registry);
 }

@@ -5,12 +5,12 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
-use tauri::State;
+use serde_json::json;
+use tauri::AppHandle;
 
-use crate::commands::attachment_commands::load_or_fetch_attachments;
+use crate::commands::bus;
 use crate::error::AppError;
 use crate::models::attachment::Attachment;
-use crate::state::{DbState, SecureStoreState};
 
 /// 本文中の `<img src="cid:...">` に対応する画像データ（data URI）
 #[derive(Debug, Clone, Serialize)]
@@ -55,11 +55,11 @@ fn to_inline_images(attachments: &[Attachment]) -> Vec<InlineImage> {
 /// 未キャッシュなら IMAP から元メールを取得する。
 #[tauri::command]
 pub async fn get_inline_images(
-    state: State<'_, DbState>,
-    secure_store: State<'_, SecureStoreState>,
+    app: AppHandle,
     mail_id: String,
 ) -> Result<Vec<InlineImage>, AppError> {
-    let attachments = load_or_fetch_attachments(&state, &secure_store, &mail_id).await?;
+    let input = json!({ "mail_id": mail_id });
+    let attachments: Vec<Attachment> = bus::dispatch(&app, "list_attachments", input).await?;
     Ok(to_inline_images(&attachments))
 }
 

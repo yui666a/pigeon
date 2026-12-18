@@ -27,9 +27,11 @@ pub(crate) async fn dispatch<T: DeserializeOwned>(
         app.state::<ClassifyBatches>(),
         app.state::<SyncLocks>(),
     );
+    let progress = crate::TauriProgressSink::new(app.clone());
     let approved_directories = app.state::<ApprovedDirectories>();
     let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks)
-        .with_approved_directories(&approved_directories);
+        .with_approved_directories(&approved_directories)
+        .with_progress(&progress);
     let out = usecase::dispatch(&registry, name, input, &ctx).await?;
     serde_json::from_value(out)
         .map_err(|e| AppError::Validation(format!("unexpected {name} output: {e}")))
