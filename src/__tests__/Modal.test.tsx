@@ -123,4 +123,25 @@ describe("Modal", () => {
     expect(front).toHaveBeenCalledTimes(1);
     expect(back).not.toHaveBeenCalled();
   });
+
+  // Tab の行き先はブラウザ任せにしない（WebKit はボタンを飛ばすことがあり、端の判定では背面へ出る）
+  it("端でなくても Tab は自分で次へ移し、ラジオ群は選択中の1個だけに止まる", () => {
+    render(
+      <Modal ariaLabel="テスト" onClose={() => {}}>
+        <input aria-label="入力" />
+        <input type="radio" name="g" aria-label="未選択" />
+        <input type="radio" name="g" aria-label="選択中" defaultChecked />
+        <button>次</button>
+      </Modal>,
+    );
+    const input = screen.getByLabelText("入力");
+    input.focus();
+    fireEvent.keyDown(input, { key: "Tab" });
+    const radio = screen.getByLabelText("選択中");
+    expect(radio).toHaveFocus();
+    fireEvent.keyDown(radio, { key: "Tab" });
+    expect(screen.getByRole("button", { name: "次" })).toHaveFocus();
+    fireEvent.keyDown(screen.getByRole("button", { name: "次" }), { key: "Tab", shiftKey: true });
+    expect(radio).toHaveFocus();
+  });
 });
