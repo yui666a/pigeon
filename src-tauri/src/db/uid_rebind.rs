@@ -16,8 +16,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub fn insert_or_rebind_mail(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
     crate::db::tx::with_tx(conn, |conn| {
         let occupant = find_uid_occupant(conn, &mail.account_id, &mail.folder, mail.uid)?;
-        if matches!(occupant, Some((_, _, true))) {
-            // 現在の UID 体系で取り込み済み
+        if let Some((_, occupant_message_id, true)) = &occupant {
+            // 同じ message_id なら現在の UID 体系で取り込み済み。違えば行を壊さず残す
+            if *occupant_message_id != mail.message_id {
+                eprintln!(
+                    "[warn] {} uid {} occupied by different message ({}); skipping import of {}",
+                    mail.folder, mail.uid, occupant_message_id, mail.message_id
+                );
+            }
             return Ok(false);
         }
         let target = find_unconfirmed_by_message_id(conn, mail)?;
@@ -145,6 +151,17 @@ mod tests {
         let stale = get_mail_by_id(&conn, "stale").unwrap();
         assert!(!stale.uid_confirmed);
         assert_ne!(stale.uid, 5);
+    }
+
+    #[test]
+    fn test_confirmed_row_of_another_mail_is_not_overwritten() {
+        let conn = setup_db();
+        insert_mail(&conn, &inbox_mail("m1", "<m1@e>", 5)).unwrap();
+
+        assert!(!insert_or_rebind_mail(&conn, &inbox_mail("m2", "<m2@e>", 5)).unwrap());
+
+        let kept = get_mail_by_id(&conn, "m1").unwrap();
+        assert_eq!((kept.uid, kept.uid_confirmed), (5, true));
     }
 
     #[test]

@@ -5,20 +5,22 @@
 //! ここに集約した（設計書 2026-07-12-mail-delete-archive-design.md、
 //! 2026-07-13-bulk-actions-design.md）。
 //!
-//! # v1 制限: Sent の UID は信頼できない
+//! # v1 制限: Sent はサーバー上のフォルダが分からない
 //!
-//! Sent フォルダ同期（2026-07-12-sent-sync-uidplus-design.md）により送信後の
-//! Sent 行の uid は後追いで確定するが、同期前の送信直後の行は APPEND 時の
-//! 推定 uid のままで、確定済みかをローカル行から判定する手段が現状ない。
-//! 破壊的操作での誤爆を避けるため、Sent へのサーバー反映は安全側で
-//! 一律スキップする。
+//! 送信直後の Sent 行の uid は推定値で、Sent フォルダ同期
+//! （2026-07-12-sent-sync-uidplus-design.md）が後追いで確定する。未確定かは
+//! `uid_confirmed` で判定できるが、確定後も行が持つのは論理名 "Sent" だけで、
+//! サーバーの実フォルダ名（Gmail ではロケール依存）を保存していない。別フォルダの
+//! 同じ uid への誤爆を避けるため、Sent へのサーバー反映は一律スキップする。
 //!
 //! # v1 制限: アーカイブ済みの行はサーバー上の位置が分からない
 //!
-//! アーカイブ後の行は folder を論理名 "Archive" にするだけで、uid は INBOX 時代の
-//! 値のまま残る。移動先の UID（COPYUID）は読めず、Gmail の実体は All Mail にある
+//! アーカイブ後の行の folder は論理名 "Archive" で、uid はローカルで振った未確定の
+//! 空き番号になる。移動先の UID（COPYUID）は読めず、Gmail の実体は All Mail にある
 //! （ADR 0005「なぜ unarchive をローカルのみにするのか」）。サーバーの "Archive" を
 //! この uid で操作すると別メールに当たるため、サーバー操作は一切しない。
+//! v27 より前にアーカイブした行は INBOX の uid を確定済みのまま持つので、
+//! `uid_confirmed` だけでなくフォルダ名でも判定する。
 
 use crate::error::AppError;
 use crate::models::account::AccountProvider;
@@ -46,7 +48,7 @@ pub(crate) fn ensure_raw_fetchable(folder: &str, uid_confirmed: bool) -> Result<
     }
     if !uid_confirmed {
         return Err(AppError::Validation(
-            "サーバー上の位置がまだ確定していないため、添付・インライン画像を取得できません（同期後に再度お試しください）".into(),
+            "サーバー上の位置が分からないため、添付・インライン画像を取得できません（送信直後のメールは同期後に取得できます）".into(),
         ));
     }
     Ok(())
