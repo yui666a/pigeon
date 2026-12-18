@@ -124,10 +124,15 @@ fn sync_progress_payload(account_id: &str, done: usize, total: usize) -> serde_j
     })
 }
 
+/// 1 回の遡りで取得する上限。画面が指定する件数（Sidebar.tsx の BACKFILL_LIMIT）と同じ。
+/// MCP からも呼べるので、INBOX 全体の取得を 1 回で始められないようにする。
+const MAX_BACKFILL: u32 = 5000;
+
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct BackfillAccountInput {
     pub account_id: String,
-    /// 取得する最大件数
+    /// 取得する最大件数。5000 を超える値は 5000 として扱う。続きは、exhausted が true に
+    /// なるまで繰り返し呼んで取得する。
     pub limit: u32,
 }
 
@@ -180,7 +185,7 @@ async fn backfill_locked(
         ctx.db(),
         &account,
         || resolve_imap_credentials(&account, secure_store),
-        input.limit,
+        input.limit.min(MAX_BACKFILL),
         |done, total| {
             // sync-progress と分けるのは、同じアカウントの同期の進捗と区別するため
             ctx.progress().emit(
@@ -282,9 +287,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_failed_backfill_releases_the_lock() {
-        let (db, pending, batches, sync_locks) = build_states();
-        let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
+    async fn test_failed_backfill_releases_the_lock_and_resends_missed_mail() {
+        use crate::state::SecureStoreState;
+
+        let (db, pending, batches, _) = build_states();
+        // 初期化の処理は 'static を求めるので、ロックを共有するには leak する
+        let sync_locks: &'static SyncLocks = Box::leak(Box::new(SyncLocks::new()));
+        // 遡っている最中に IDLE の新着が届き、その後で失敗する
+        let store = SecureStoreState::lazy(|| {
+            assert!(sync_locks.begin_or_request_rerun("acc1", true).is_none());
+            Err(AppError::Stronghold("keychain denied".into()))
+        });
+        let sink = crate::usecase::progress::RecordingProgressSink::new();
+        let ctx = Ctx::new(&db, &store, &pending, &batches, sync_locks).with_progress(&sink);
 
         BackfillAccountUseCase
             .run(
@@ -295,9 +310,12 @@ mod tests {
                 &ctx,
             )
             .await
-            .expect_err("SecureStore が無い");
+            .expect_err("SecureStore を開けない");
 
         assert!(sync_locks.try_begin("acc1").is_some());
+        let events = sink.events.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "new-mail-detected");
     }
 
     #[test]
