@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { listen } from "@tauri-apps/api/event";
+import { listenTo } from "../api/events";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Account, CreateAccountRequest, OAuthStatus } from "../types/account";
 import { accountApi } from "../api/accountApi";
@@ -125,7 +125,7 @@ export const useAccountStore = create<AccountState>((set, get) => ({
   },
 
   initDeepLinkListener: async () => {
-    const unlisten = await listen<string[]>("deep-link://new-url", (event) => {
+    const unlisten = await listenTo("deep-link://new-url", (event) => {
       const urls = event.payload;
       if (urls.length > 0) {
         const url = urls[0];
