@@ -6,6 +6,7 @@ pub mod flag;
 pub mod mailbox;
 pub mod project;
 pub mod project_note;
+pub mod saved_search;
 pub mod search;
 pub mod send;
 pub mod sync;
@@ -23,6 +24,7 @@ pub fn register_all(registry: &mut Registry) {
     project::register_project_cases(registry);
     project_note::register_project_note_cases(registry);
     draft::register_draft_cases(registry);
+    saved_search::register_saved_search_cases(registry);
     sync::register_sync_cases(registry);
     classify::register_classify_cases(registry);
 }

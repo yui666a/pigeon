@@ -10,7 +10,7 @@ pub struct SavedSearch {
     pub created_at: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateSavedSearchRequest {
     pub name: String,
     pub query: String,
