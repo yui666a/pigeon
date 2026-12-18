@@ -101,6 +101,49 @@ pub fn test_sa_json() -> &'static str {
     })
 }
 
+/// アーカイブ済みの枝を持つ案件の木と、各案件に 1 通ずつのメール（`m-<案件ID>`）を作る。
+///
+/// root ─ active
+///      └ archived（アーカイブ済み）─ archived-child（アーカイブ済み）
+///                                  └ unmarked（印の無い子。過去のマージで作られうる形）
+pub fn insert_archived_subtree(conn: &Connection) {
+    for (id, parent) in [
+        ("root", None),
+        ("active", Some("root")),
+        ("archived", Some("root")),
+        ("archived-child", Some("archived")),
+        ("unmarked", Some("archived")),
+    ] {
+        crate::db::projects::insert_project_with_id(conn, id, "acc1", id, None, None, parent)
+            .unwrap();
+        let mail_id = format!("m-{id}");
+        let message_id = format!("<{id}@ex.com>");
+        let mut mail = make_mail(&mail_id, &message_id, id, "2026-07-18T10:00:00");
+        mail.body_text = Some("スピーカーの予算".into());
+        crate::db::mails::insert_mail(conn, &mail).unwrap();
+        crate::db::assignments::assign_mail(conn, &mail_id, id, "user", None).unwrap();
+    }
+    crate::db::projects::archive_project(conn, "archived").unwrap();
+    conn.execute(
+        "UPDATE projects SET is_archived = FALSE WHERE id = 'unmarked'",
+        [],
+    )
+    .unwrap();
+}
+
+/// 案件の一覧に出るメールの ID（昇順）。
+pub fn listed_mail_ids(conn: &Connection, project_id: &str) -> Vec<String> {
+    let page = crate::db::mails::get_thread_page_by_project(conn, project_id, 100, 0).unwrap();
+    let mut ids: Vec<String> = page
+        .threads
+        .into_iter()
+        .flat_map(|thread| thread.mails)
+        .map(|mail| mail.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// どのアカウントのサーバーへ接続したかを数えるための偽の IMAP サーバー。
 /// 接続を受けたらすぐに切るので、操作そのものは失敗する。
 pub struct FakeImapServer {

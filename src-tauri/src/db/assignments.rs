@@ -4,6 +4,39 @@ use crate::models::mail::Mail;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
+/// メールを案件へ割り当ててよいかを確かめる。割り当てを書く前に必ず通す
+/// （`assign_mail` と `assignment_review::reassign_with_correction`）。
+///
+/// アーカイブ済み案件は一覧に出ないので、入れたメールは案件からも未分類からも
+/// 見えなくなる。アカウントの境界は DB のトリガー（trg_mpa_account_check）も守るが、
+/// 英語の生のエラーになるため、ここで先に弾く。
+pub(crate) fn ensure_assignable(
+    conn: &Connection,
+    mail_id: &str,
+    project_id: &str,
+) -> Result<(), AppError> {
+    let mail_account = crate::db::accounts::get_account_of_mail(conn, mail_id)?.id;
+    let project = match crate::db::projects::get_project(conn, project_id) {
+        Err(AppError::ProjectNotFound(_)) => {
+            return Err(AppError::Validation(
+                "割り当て先の案件が見つかりません".into(),
+            ))
+        }
+        other => other?,
+    };
+    if project.account_id != mail_account {
+        return Err(AppError::Validation(
+            "別のアカウントの案件には割り当てられません".into(),
+        ));
+    }
+    if crate::db::projects::is_archived(conn, project_id)? {
+        return Err(AppError::Validation(
+            "アーカイブ済みの案件には割り当てられません".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// INSERT OR REPLACE a mail-to-project assignment.
 pub fn assign_mail(
     conn: &Connection,
@@ -12,6 +45,7 @@ pub fn assign_mail(
     assigned_by: &str,
     confidence: Option<f64>,
 ) -> Result<(), AppError> {
+    ensure_assignable(conn, mail_id, project_id)?;
     conn.execute(
         "INSERT OR REPLACE INTO mail_project_assignments
          (mail_id, project_id, assigned_by, confidence)
@@ -388,6 +422,52 @@ mod tests {
         let m2 = result.iter().find(|m| m.id == "m2").unwrap();
         assert_eq!(m2.assigned_by.as_deref(), Some("user"));
         assert_eq!(m2.confidence, None);
+    }
+
+    /// archived（配下に child）と active、別アカウントの other を持つ DB。
+    /// child は、アーカイブの後で付いた印の無い子（過去のマージで作られうる形）
+    fn projects_with_archived() -> Connection {
+        let conn = setup_db();
+        create_account(&conn, "acc2");
+        for (id, account_id) in [("archived", "acc1"), ("active", "acc1"), ("other", "acc2")] {
+            create_project(&conn, id, account_id, id);
+        }
+        crate::db::projects::insert_project_with_id(
+            &conn,
+            "child",
+            "acc1",
+            "child",
+            None,
+            None,
+            Some("archived"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET is_archived = TRUE WHERE id = 'archived'",
+            [],
+        )
+        .unwrap();
+        insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
+        conn
+    }
+
+    #[test]
+    fn test_assign_rejects_unassignable_projects() {
+        let conn = projects_with_archived();
+        for (project_id, reason) in [
+            ("archived", "アーカイブ済み"),
+            ("child", "アーカイブ済み"),
+            ("other", "別のアカウント"),
+            ("ghost", "見つかりません"),
+        ] {
+            let error = assign_mail(&conn, "m1", project_id, "user", None).unwrap_err();
+            assert!(
+                matches!(&error, AppError::Validation(message) if message.contains(reason)),
+                "{project_id}: {error}"
+            );
+            assert!(get_assignment_info(&conn, "m1").unwrap().is_none());
+        }
+        assign_mail(&conn, "m1", "active", "user", None).unwrap();
     }
 
     #[test]
