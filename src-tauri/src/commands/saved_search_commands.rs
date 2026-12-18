@@ -1,11 +1,11 @@
-//! 保存検索（スマートビュー）の Tauri commands。
-//! 特権メール操作ではないため dispatch バスを介さず、projects と同じく
-//! db 層へ直接委譲する薄いラッパ（本体ロジックは db::saved_searches が持つ）。
+//! 保存検索（スマートビュー）の command。書き換えの本体は usecase::cases::saved_search。
 
-use tauri::State;
+use serde_json::json;
+use tauri::{AppHandle, State};
 
+use crate::commands::bus;
 use crate::db::saved_searches;
-use crate::models::saved_search::{CreateSavedSearchRequest, SavedSearch};
+use crate::models::saved_search::SavedSearch;
 use crate::state::DbState;
 
 #[tauri::command]
@@ -16,52 +16,35 @@ pub fn list_saved_searches(state: State<DbState>) -> Result<Vec<SavedSearch>, St
 }
 
 #[tauri::command]
-pub fn create_saved_search(
-    state: State<DbState>,
+pub async fn create_saved_search(
+    app: AppHandle,
     name: String,
     query: String,
     mode: String,
 ) -> Result<SavedSearch, String> {
-    let req = CreateSavedSearchRequest { name, query, mode };
-    state
-        .with_conn(|conn| saved_searches::insert_saved_search(conn, &req))
-        .map_err(|e| e.to_string())
+    bus::dispatch(
+        &app,
+        "create_saved_search",
+        json!({ "name": name, "query": query, "mode": mode }),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn rename_saved_search(state: State<DbState>, id: i64, name: String) -> Result<(), String> {
-    state
-        .with_conn(|conn| saved_searches::rename_saved_search(conn, id, &name))
-        .map_err(|e| e.to_string())
+pub async fn rename_saved_search(app: AppHandle, id: i64, name: String) -> Result<(), String> {
+    bus::dispatch(
+        &app,
+        "rename_saved_search",
+        json!({ "id": id, "name": name }),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn delete_saved_search(state: State<DbState>, id: i64) -> Result<(), String> {
-    state
-        .with_conn(|conn| saved_searches::delete_saved_search(conn, id))
+pub async fn delete_saved_search(app: AppHandle, id: i64) -> Result<(), String> {
+    bus::dispatch(&app, "delete_saved_search", json!({ "id": id }))
+        .await
         .map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    // コマンド関数は State<DbState> を要求し単体では組み立てにくいため、
-    // project_commands.rs の既存流儀に倣い、委譲先の db 層関数を直接叩いて
-    // ラウンドトリップを検証する。
-    use crate::test_helpers::setup_db;
-
-    #[test]
-    fn test_create_and_list_roundtrip() {
-        let conn = setup_db();
-        let created = crate::db::saved_searches::insert_saved_search(
-            &conn,
-            &crate::models::saved_search::CreateSavedSearchRequest {
-                name: "照明".into(),
-                query: "灯体".into(),
-                mode: "semantic".into(),
-            },
-        )
-        .unwrap();
-        let listed = crate::db::saved_searches::list_saved_searches(&conn).unwrap();
-        assert_eq!(listed[0].id, created.id);
-    }
 }
