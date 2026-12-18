@@ -82,7 +82,7 @@ export function useKeyboardShortcuts() {
       if (isTextInput(e.target)) return;
       if (useComposeStore.getState().isOpen) return;
       // ダイアログ表示中は背面のメールに効かせない（Modal は aria-modal を付ける）
-      if (document.querySelector('[aria-modal="true"]')) return;
+      if (document.querySelector('[aria-modal="true"], [role="menu"]')) return;
 
       const navDirection = NAV_SHORTCUTS[e.key];
       if (navDirection) {
