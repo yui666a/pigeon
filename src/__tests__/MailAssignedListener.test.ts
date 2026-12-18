@@ -20,20 +20,20 @@ function makeMail(id: string): Mail {
 describe("handleMailAssigned", () => {
   it("未分類リストから該当メールを除去する", () => {
     useMailStore.setState({
-      unclassifiedMails: [makeMail("m1"), makeMail("m2")],
-      unclassifiedThreads: [],
+      unclassifiedThreads: [
+        { thread_id: "t", mails: [makeMail("m1"), makeMail("m2")] } as never,
+      ],
     });
     useProjectStore.setState({ selectedProjectId: null });
 
     useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p1" });
 
-    expect(useMailStore.getState().unclassifiedMails.map((m) => m.id)).toEqual(["m2"]);
+    expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails).map((m) => m.id)).toEqual(["m2"]);
   });
 
   it("割り当て先の案件を表示中ならスレッド一覧を取り直す", () => {
     const fetchThreadsByProject = vi.fn().mockResolvedValue(undefined);
     useMailStore.setState({
-      unclassifiedMails: [],
       unclassifiedThreads: [],
       fetchThreadsByProject,
     });
@@ -48,7 +48,6 @@ describe("handleMailAssigned", () => {
   it("別の案件を表示中ならスレッド一覧は取り直さない", () => {
     const fetchThreadsByProject = vi.fn().mockResolvedValue(undefined);
     useMailStore.setState({
-      unclassifiedMails: [],
       unclassifiedThreads: [],
       fetchThreadsByProject,
     });
@@ -61,7 +60,7 @@ describe("handleMailAssigned", () => {
 
   it("案件ビュー以外では、直前に選んだ案件が割り当て先でも一覧を差し替えない", () => {
     const fetchThreadsByProject = vi.fn().mockResolvedValue(undefined);
-    useMailStore.setState({ unclassifiedMails: [], unclassifiedThreads: [], fetchThreadsByProject });
+    useMailStore.setState({ unclassifiedThreads: [], fetchThreadsByProject });
     useProjectStore.setState({ selectedProjectId: "p1" });
     useUiStore.setState({ viewMode: "threads" });
 

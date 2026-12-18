@@ -23,7 +23,6 @@ describe("UnclassifiedList fetch triggers", () => {
     mockInvoke.mockResolvedValue([]);
     useAccountStore.setState({ selectedAccountId: "acc1" });
     useMailStore.setState({
-      unclassifiedMails: [],
       unclassifiedThreads: [],
       threads: [],
       syncingAccounts: {},

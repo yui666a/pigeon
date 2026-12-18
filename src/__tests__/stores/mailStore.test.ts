@@ -78,7 +78,6 @@ describe("mailStore", () => {
       selectedMail: null,
       syncingAccounts: {},
       reauthAccounts: {},
-      unclassifiedMails: [],
       unclassifiedThreads: [],
       syncProgress: null,
       unreadCounts: { by_project: {}, unclassified: 0 },
@@ -214,13 +213,12 @@ describe("mailStore", () => {
           threads: [makeThread([m1])],
           selectedThread: makeThread([m1]),
           selectedMail: m1,
-          unclassifiedMails: [m1],
           unclassifiedThreads: [makeThread([m1])],
         });
         useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p2" });
         const s = useMailStore.getState();
         // 未分類側はどのビューでも除く。INBOX と検索は案件に関係なくメールを出し続ける
-        expect(s.unclassifiedMails).toHaveLength(0);
+        expect(s.unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
         expect(s.unclassifiedThreads).toHaveLength(0);
         const keepsOpen = viewMode === "threads" || viewMode === "search";
         expect(s.selectedMail?.id ?? null).toBe(keepsOpen ? "m1" : null);
@@ -454,7 +452,7 @@ describe("mailStore", () => {
     it("marks unread mail as read and invokes mark_read", () => {
       mockInvoke.mockResolvedValue(undefined);
       const mail = makeMail("m1");
-      useMailStore.setState({ unclassifiedMails: [mail] });
+      useMailStore.setState({ unclassifiedThreads: [makeThread([mail])] });
 
       useMailStore.getState().selectMail(mail);
 
@@ -463,7 +461,7 @@ describe("mailStore", () => {
         mailId: "m1",
       });
       expect(useMailStore.getState().selectedMail?.is_read).toBe(true);
-      expect(useMailStore.getState().unclassifiedMails[0].is_read).toBe(true);
+      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails)[0].is_read).toBe(true);
     });
 
     it("updates is_read inside threads too", () => {
@@ -542,7 +540,6 @@ describe("mailStore", () => {
       useMailStore.setState({
         threads: [makeThread([makeMail("a0")])],
         unclassifiedThreads: [makeThread([makeMail("u0")])],
-        unclassifiedMails: [makeMail("u0")],
         hasMoreThreads: true,
         hasMoreUnclassified: true,
       });
@@ -552,7 +549,7 @@ describe("mailStore", () => {
       const st = useMailStore.getState();
       expect(st.threads).toEqual([]);
       expect(st.unclassifiedThreads).toEqual([]);
-      expect(st.unclassifiedMails).toEqual([]);
+      expect(st.unclassifiedThreads.flatMap((t) => t.mails)).toEqual([]);
       expect(st.hasMoreThreads).toBe(false);
       expect(st.hasMoreUnclassified).toBe(false);
     });
@@ -667,7 +664,7 @@ describe("mailStore", () => {
   });
 
   describe("fetchUnclassified", () => {
-    it("sets unclassifiedThreads and flattened unclassifiedMails on success", async () => {
+    it("sets unclassifiedThreads and derives the mail count on success", async () => {
       const m1 = { id: "m1", subject: "Re: Test" };
       const m2 = { id: "m2", subject: "Re: Test" };
       const threads = [
@@ -683,7 +680,7 @@ describe("mailStore", () => {
         offset: 0,
       });
       expect(useMailStore.getState().unclassifiedThreads).toEqual(threads);
-      expect(useMailStore.getState().unclassifiedMails).toEqual([m1, m2]);
+      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails)).toEqual([m1, m2]);
     });
 
     it("reports an error toast on failure", async () => {
@@ -698,18 +695,17 @@ describe("mailStore", () => {
   });
 
   describe("removeUnclassifiedMail", () => {
-    it("removes a specific mail from unclassifiedMails", () => {
+    it("removes a specific mail from unclassified threads", () => {
       useMailStore.setState({
-        unclassifiedMails: [
-          { id: "m1" } as never,
-          { id: "m2" } as never,
+        unclassifiedThreads: [
+          { thread_id: "t", mails: [{ id: "m1" }, { id: "m2" }] } as never,
         ],
       });
 
       useMailStore.getState().removeUnclassifiedMail("m1");
 
-      expect(useMailStore.getState().unclassifiedMails).toHaveLength(1);
-      expect(useMailStore.getState().unclassifiedMails[0].id).toBe("m2");
+      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(1);
+      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails)[0].id).toBe("m2");
     });
   });
 
@@ -736,14 +732,13 @@ describe("mailStore", () => {
       const m2 = makeMail("m2");
       useMailStore.setState({
         unclassifiedThreads: [makeThread([m1, m2])],
-        unclassifiedMails: [m1, m2],
       });
       mockInvoke.mockResolvedValue({ succeeded: ["m1"], failed: [] });
 
       await useMailStore.getState().bulkMoveMails(["m1"], "proj1");
 
       expect(
-        useMailStore.getState().unclassifiedMails.map((m) => m.id),
+        useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails).map((m) => m.id),
       ).toEqual(["m2"]);
       const remaining = useMailStore
         .getState()
@@ -786,7 +781,7 @@ describe("mailStore", () => {
         threads: [thread],
         selectedThread: thread,
         selectedMail: m1,
-        unclassifiedMails: [m1],
+        unclassifiedThreads: [makeThread([m1])],
       });
       mockInvoke.mockResolvedValue(undefined);
 
@@ -801,7 +796,7 @@ describe("mailStore", () => {
       expect(s.threads[0].mail_count).toBe(1);
       expect(s.selectedThread?.mails.map((m) => m.id)).toEqual(["m2"]);
       expect(s.selectedMail).toBeNull();
-      expect(s.unclassifiedMails).toHaveLength(0);
+      expect(s.unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
     });
 
     it("shows a success toast on successful delete", async () => {
@@ -925,7 +920,7 @@ describe("mailStore", () => {
         threads: [thread],
         selectedThread: thread,
         selectedMail: m1,
-        unclassifiedMails: [m1],
+        unclassifiedThreads: [makeThread([m1])],
       });
       mockInvoke.mockResolvedValue(undefined);
 
@@ -938,7 +933,7 @@ describe("mailStore", () => {
       const s = useMailStore.getState();
       expect(s.threads[0].mails.map((m) => m.id)).toEqual(["m2"]);
       expect(s.selectedMail).toBeNull();
-      expect(s.unclassifiedMails).toHaveLength(0);
+      expect(s.unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
     });
 
     it("shows a success toast on successful archive", async () => {
@@ -997,7 +992,7 @@ describe("mailStore", () => {
         threads: [thread],
         selectedThread: thread,
         selectedMail: m1,
-        unclassifiedMails: [m1],
+        unclassifiedThreads: [makeThread([m1])],
       });
       mockInvoke.mockResolvedValue(undefined);
 
@@ -1012,7 +1007,7 @@ describe("mailStore", () => {
       expect(s.threads[0].mails[0].is_flagged).toBe(true);
       expect(s.selectedThread?.mails[0].is_flagged).toBe(true);
       expect(s.selectedMail?.is_flagged).toBe(true);
-      expect(s.unclassifiedMails[0].is_flagged).toBe(true);
+      expect(s.unclassifiedThreads.flatMap((t) => t.mails)[0].is_flagged).toBe(true);
     });
 
     it("toggles back to false when already flagged", async () => {
@@ -1052,7 +1047,7 @@ describe("mailStore", () => {
         threads: [thread],
         selectedThread: thread,
         selectedMail: m1,
-        unclassifiedMails: [m1],
+        unclassifiedThreads: [makeThread([m1])],
       });
       mockInvoke.mockResolvedValue(undefined);
 
@@ -1064,7 +1059,7 @@ describe("mailStore", () => {
       });
       const s = useMailStore.getState();
       expect(s.threads[0].mails[0].is_read).toBe(false);
-      expect(s.unclassifiedMails[0].is_read).toBe(false);
+      expect(s.unclassifiedThreads.flatMap((t) => t.mails)[0].is_read).toBe(false);
       // 選択解除: 未読化した本文を表示したまま自動既読化が再度走るのを防ぐ
       expect(s.selectedMail).toBeNull();
     });
@@ -1104,7 +1099,7 @@ describe("mailStore", () => {
         threads: [thread],
         selectedThread: thread,
         selectedMail: m1,
-        unclassifiedMails: [m1],
+        unclassifiedThreads: [makeThread([m1])],
       });
       mockInvoke.mockResolvedValue(undefined);
 
@@ -1122,7 +1117,7 @@ describe("mailStore", () => {
       ]);
       expect(s.selectedThread?.mails[0].folder).toBe("INBOX");
       expect(s.selectedMail?.folder).toBe("INBOX");
-      expect(s.unclassifiedMails[0].folder).toBe("INBOX");
+      expect(s.unclassifiedThreads.flatMap((t) => t.mails)[0].folder).toBe("INBOX");
     });
 
     it("refreshes unread counts after success", async () => {
