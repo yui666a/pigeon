@@ -19,15 +19,17 @@ pub struct MapChunkRow {
 /// vec_chunks.embedding の生バイト列を f32 配列へ復元する。
 /// 書き込みは zerocopy::IntoBytes（chunks.rs）でリトルエンディアン。
 pub fn decode_embedding(blob: &[u8]) -> Result<Vec<f32>, AppError> {
-    if blob.len() % 4 != 0 {
+    if !blob.len().is_multiple_of(4) {
         return Err(AppError::Validation(format!(
             "f32 境界に揃っていません: {} バイト",
             blob.len()
         )));
     }
     Ok(blob
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect())
 }
 

@@ -89,7 +89,7 @@ pnpm tauri build    # リリースビルド（バンドルを生成）
 ```bash
 pnpm test                                   # フロントエンド (Vitest)
 cd src-tauri && cargo test                  # Rust
-cd src-tauri && cargo clippy -- -D warnings # リント
+cd src-tauri && cargo clippy --all-targets -- -D warnings # リント
 cd src-tauri && cargo fmt -- --check        # フォーマット確認
 ```
 

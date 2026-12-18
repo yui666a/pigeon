@@ -8,6 +8,7 @@ use crate::models::project::{Project, ProjectWithDirectory};
 use crate::state::{DbState, SecureStoreState, SyncLocks};
 use crate::usecase::{dispatch, Registry};
 
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn create_project(
     registry: State<'_, Registry>,
@@ -71,6 +72,7 @@ pub fn get_projects_with_directories(
     state.with_conn(|conn| projects::list_projects_with_directories(conn, &account_id))
 }
 
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn update_project(
     registry: State<'_, Registry>,
@@ -98,6 +100,7 @@ pub async fn update_project(
         .map_err(|e| AppError::Validation(format!("unexpected update_project output: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn set_project_parent(
     registry: State<'_, Registry>,
@@ -167,6 +170,7 @@ pub async fn delete_project(
 
 /// Merge source project into target: reassign all mails, log corrections, delete source.
 /// Returns the number of mails moved.
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn merge_projects(
     registry: State<'_, Registry>,

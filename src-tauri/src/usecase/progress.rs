@@ -14,6 +14,7 @@ impl ProgressSink for NoOpProgressSink {
 }
 
 #[cfg(test)]
+#[derive(Default)]
 pub struct RecordingProgressSink {
     pub events: std::sync::Mutex<Vec<(String, Value)>>,
 }
@@ -21,9 +22,7 @@ pub struct RecordingProgressSink {
 #[cfg(test)]
 impl RecordingProgressSink {
     pub fn new() -> Self {
-        Self {
-            events: std::sync::Mutex::new(Vec::new()),
-        }
+        Self::default()
     }
 }
 

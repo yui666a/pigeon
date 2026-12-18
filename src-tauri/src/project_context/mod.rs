@@ -575,12 +575,13 @@ mod tests {
         // inventory_hash が新しいスキャン結果まで進んでいること。
         // 進んでいなければ、次回同一構成での再スキャンが再び「構成変更」と誤判定し、
         // LLMを呼び直して履歴を消費し続けてしまう（バグの本体）。
-        let conn = db.lock().unwrap();
-        let ctx = crate::db::project_contexts::get_context(&conn, "p1")
-            .unwrap()
-            .unwrap();
-        let new_hash = ctx.inventory_hash.clone();
-        drop(conn);
+        let new_hash = {
+            let conn = db.lock().unwrap();
+            crate::db::project_contexts::get_context(&conn, "p1")
+                .unwrap()
+                .unwrap()
+                .inventory_hash
+        };
 
         // 3回目: 構成を変えずに再スキャン → inventory_hashが進んでいれば自己修復のみ
         let third = rescan_project(&db, &MockGenerator, "p1").await.unwrap();

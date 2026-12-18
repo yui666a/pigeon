@@ -41,7 +41,7 @@ pnpm tauri dev
 ```bash
 pnpm test                                  # フロントエンドテスト (Vitest)
 cd src-tauri && cargo test                 # Rustテスト
-cd src-tauri && cargo clippy -- -D warnings
+cd src-tauri && cargo clippy --all-targets -- -D warnings
 pnpm tauri build                           # リリースビルド
 ```
 

@@ -550,20 +550,6 @@ fn unclassified_with_reason(reason: String, confidence: f64) -> ClassifyResult {
     }
 }
 
-/// 分類結果を確定・保留・未分類に振り分ける（確信度ポリシーの本体）。
-/// 呼び出し元へ返す（＝フロントに見せる）結果を返す。
-///
-/// - Assign（確信度 >= `CONFIDENCE_UNCERTAIN`）: project_id の帰属を検証の上で
-///   割り当てを確定し、過去の分類で残った Create 提案があれば除去する。
-///   存在しない/他アカウントの project_id は Unclassified に正規化する
-/// - Assign（確信度 < `CONFIDENCE_UNCERTAIN`）: 永続化しない（設計書 §確信度による
-///   初期状態: INSERT しない）。DB に存在しない割り当てを「assign」として
-///   フロントに見せると承認時に割り当て不在で不整合になるため、応答も
-///   Unclassified に正規化する（却下した候補は理由に残す）
-/// - Create: 案件名/説明をサニタイズし、確信度によらず提案として保留キューに
-///   積む（ユーザー承認待ち）。サニタイズ後に名前が空なら不成立として
-///   Unclassified に正規化する
-/// - Unclassified: 何も永続化しない
 /// AI の判断を1件記録する。
 ///
 /// `persisted` は割り当てを実際に書いたか（訂正率の分母になる）。呼び出し側が
@@ -621,6 +607,20 @@ fn log_judgement(
     Ok(())
 }
 
+/// 分類結果を確定・保留・未分類に振り分ける（確信度ポリシーの本体）。
+/// 呼び出し元へ返す（＝フロントに見せる）結果を返す。
+///
+/// - Assign（確信度 >= `CONFIDENCE_UNCERTAIN`）: project_id の帰属を検証の上で
+///   割り当てを確定し、過去の分類で残った Create 提案があれば除去する。
+///   存在しない/他アカウントの project_id は Unclassified に正規化する
+/// - Assign（確信度 < `CONFIDENCE_UNCERTAIN`）: 永続化しない（設計書 §確信度による
+///   初期状態: INSERT しない）。DB に存在しない割り当てを「assign」として
+///   フロントに見せると承認時に割り当て不在で不整合になるため、応答も
+///   Unclassified に正規化する（却下した候補は理由に残す）
+/// - Create: 案件名/説明をサニタイズし、確信度によらず提案として保留キューに
+///   積む（ユーザー承認待ち）。サニタイズ後に名前が空なら不成立として
+///   Unclassified に正規化する
+/// - Unclassified: 何も永続化しない
 pub fn apply_result(
     conn: &Connection,
     pending: &PendingClassifications,
