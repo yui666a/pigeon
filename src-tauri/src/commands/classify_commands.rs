@@ -46,6 +46,7 @@ pub async fn classify_mail(
 /// classify-progress イベントの payload（account_id / current / total /
 /// assigned_mail_id）は use case 側で組み立てる。frontend の
 /// `ClassifyProgressEvent` 型（src/types/classifier.ts）との対応はそちらを参照。
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn classify_batch(
     app: AppHandle,

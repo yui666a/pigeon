@@ -212,7 +212,7 @@ mod tests {
 
         // 承認キューに pending で積まれている
         let pending_rows = db
-            .with_conn(|conn| crate::db::approval_queue::list_pending(conn))
+            .with_conn(crate::db::approval_queue::list_pending)
             .unwrap();
         assert_eq!(pending_rows.len(), 1);
         assert_eq!(pending_rows[0].use_case, "probe");

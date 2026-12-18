@@ -182,7 +182,6 @@ where
 /// logical_folder はローカル DB 上の正規化名（"INBOX" / "Sent"）で、
 /// DB 反映方式（MergeStrategy）もここから決まる。
 /// 取り込んだ新規件数を返す。進捗コールバックはバッチごとに呼ぶ。
-#[allow(clippy::too_many_arguments)]
 async fn sync_folder_into(
     state: &DbState,
     session: &mut imap_client::ImapSession,

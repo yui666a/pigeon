@@ -89,7 +89,7 @@ cd src-tauri && cargo test
 pnpm test
 
 # Rust リント
-cd src-tauri && cargo clippy -- -D warnings
+cd src-tauri && cargo clippy --all-targets -- -D warnings
 cd src-tauri && cargo fmt -- --check
 ```
 

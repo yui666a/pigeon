@@ -8,6 +8,7 @@ use crate::usecase::{dispatch, BulkResult, Registry};
 
 /// 複数メールを一括削除する。dispatch バス経由（1件でもサーバー削除を伴えば
 /// Sensitive）。処理本体は BulkDeleteMailsUseCase（usecase/cases/mailbox.rs）。
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn bulk_delete_mails(
     registry: State<'_, Registry>,
@@ -33,6 +34,7 @@ pub async fn bulk_delete_mails(
 
 /// 複数メールを一括アーカイブする。dispatch バス経由（1件でもサーバー反映を
 /// 伴えば Sensitive）。処理本体は BulkArchiveMailsUseCase。
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn bulk_archive_mails(
     registry: State<'_, Registry>,
@@ -58,6 +60,7 @@ pub async fn bulk_archive_mails(
 
 /// 複数メールを一括で案件へ割り当てる。dispatch バス経由（Reversible + 監査）。
 /// 処理本体は BulkMoveMailsUseCase（usecase/cases/assign.rs）。
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn bulk_move_mails(
     registry: State<'_, Registry>,

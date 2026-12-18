@@ -9,6 +9,7 @@ use crate::state::{DbState, SecureStoreState, SyncLocks};
 use crate::usecase::{dispatch, Registry};
 
 /// UI driver の全文検索。dispatch バス経由（ADR 0004 D1: 特権的な裏口を作らない）。
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn search_mails(
     registry: State<'_, Registry>,
@@ -38,6 +39,7 @@ pub async fn search_mails(
 /// async な埋め込み呼び出しをそのまま UseCase::run に置くことができない。
 /// dispatch に渡すのは生成済みのベクトルのみで、DB 読み（KNN 検索）は
 /// 必ずバス経由という ADR 0004 の境界はここでも保たれる。
+#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn semantic_search(
     registry: State<'_, Registry>,
