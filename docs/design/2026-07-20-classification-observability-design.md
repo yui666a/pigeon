@@ -69,7 +69,7 @@ CREATE TABLE classification_log (
     -- AI が選んだ行動: 'assign' | 'create' | 'unclassified'
     action        TEXT NOT NULL CHECK(action IN ('assign', 'create', 'unclassified')),
     -- assign のとき提案先の案件。case は残すが案件削除で参照は切れる。
-    -- LLM が存在しない案件 ID を返したときは NULL（判断だけ残す）
+    -- LLM が存在しない・他アカウントの案件 ID を返したときは NULL（判断だけ残す）
     project_id    TEXT REFERENCES projects(id) ON DELETE SET NULL,
     -- 提案時点の案件パスのスナップショット（案件が消えても意味を保つ）
     project_path  TEXT,

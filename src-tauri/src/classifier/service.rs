@@ -451,9 +451,11 @@ fn log_judgement(
         }
         ClassifyAction::Unclassified => ("unclassified", None, None),
     };
-    // LLM が存在しない案件 ID を返すことがある。外部キーで記録ごと落ちないよう
-    // 案件 ID は空にし、判断（action と確信度）だけ残す
-    let project_id = project_id.filter(|id| crate::db::projects::get_project(conn, id).is_ok());
+    // LLM が存在しない・他アカウントの案件 ID を返すことがある。外部キーで記録ごと
+    // 落ちないよう案件 ID は空にし、判断（action と確信度）だけ残す
+    let project_id = project_id.filter(|id| {
+        projects::get_project(conn, id).is_ok_and(|project| project.account_id == account_id)
+    });
 
     // 案件パスは提案時点のスナップショット。案件が後で改名・削除されても
     // 「どこへ入れようとしたか」の意味を保つ
@@ -512,8 +514,10 @@ pub fn apply_result(
                     result.confidence,
                 ));
             }
-            assignments::assign_mail(conn, mail_id, project_id, "ai", Some(result.confidence))?;
-            log_judgement(conn, mail_id, &result, model, true)?;
+            let written =
+                assignments::assign_mail(conn, mail_id, project_id, "ai", Some(result.confidence));
+            log_judgement(conn, mail_id, &result, model, written.is_ok())?;
+            written?;
             pending.remove(mail_id)?;
             Ok(result)
         }
@@ -728,6 +732,24 @@ mod tests {
 
         apply_result(&conn, &pending, "m1", assign_result("ghost", 0.95), None).unwrap();
 
+        assert_eq!(log_rows(&conn), vec![("assign".into(), 0.95, 0)]);
+    }
+
+    #[test]
+    fn test_apply_result_logs_judgement_even_when_assignment_write_fails() {
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+        let proj = insert_project(&conn, "Proj");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_assign BEFORE INSERT ON mail_project_assignments
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+
+        let res = apply_result(&conn, &pending, "m1", assign_result(&proj.id, 0.95), None);
+
+        assert!(res.is_err());
         assert_eq!(log_rows(&conn), vec![("assign".into(), 0.95, 0)]);
     }
 
@@ -1119,6 +1141,18 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "他アカウントの案件には割り当てない"
+        );
+        let logged: (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT project_id, project_path, persisted FROM classification_log",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            logged,
+            (None, None, 0),
+            "他アカウントの案件をログに残さない"
         );
     }
 
