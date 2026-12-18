@@ -3,6 +3,7 @@ pub mod classifier;
 pub mod cli;
 pub mod commands;
 pub mod context;
+pub mod credentials;
 pub mod db;
 pub mod embedding;
 pub mod env_config;
