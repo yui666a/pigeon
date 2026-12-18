@@ -18,15 +18,23 @@ pub fn to_tool_definition(info: &UseCaseInfo) -> Value {
 }
 
 /// 出力に無いものを「メールに無い」と誤解させないための、クライアントへの説明。
+///
+/// このサーバーが動いているあいだ GUI は排他ロックのため起動できず、提案は終了すると
+/// 消える。そのため、提案をアプリで承認するよう案内しても利用者は実行できない。
 fn instructions() -> String {
     format!(
         "Mail content is limited for privacy. body_text holds at most the first \
          {BODY_PREVIEW_CHARS} characters, and body_text_truncated is true when it was cut. \
-         HTML bodies, recipients (To/Cc/Bcc), search snippets and classification reasons \
-         are never returned. Open the mail in Pigeon to see them. \
-         When classify_batch returns status \"paused\", a new project is proposed for \
-         proposal.mail_id. Its name and description are not returned; ask the user to \
-         review the proposal in the Pigeon app."
+         HTML bodies, recipients (To/Cc/Bcc), search snippets, classification reasons and \
+         details of some errors are never returned. The Pigeon app cannot start while this \
+         server is in use, so to read a full mail the user must quit this MCP client first \
+         and then open the mail in the app.\n\
+         When classify_batch returns status \"paused\", Pigeon proposes a new project for \
+         proposal.mail_id, but the proposed name and description are not returned. Either \
+         ask the user for a project name, create it with create_project and assign the mail \
+         with bulk_move_mails, or leave the mail unclassified; the user can classify it \
+         again in the app after quitting this client. Calling classify_batch again \
+         continues with the next mail."
     )
 }
 
@@ -35,7 +43,7 @@ fn instructions() -> String {
 /// 成功レスポンスで返す（プロトコルエラーと UseCase エラーは別物）。
 ///
 /// 出力を ADR 0002 の境界に収めるのもここで行う。use case の結果をクライアントへ
-/// 返す経路はこの関数だけなので、use case が増えても素通しにならない。
+/// 返す経路はこの関数だけなので、use case ごとに制限を呼び忘れることがない。
 pub fn to_call_tool_result(outcome: Result<Value, AppError>) -> Value {
     match outcome {
         Ok(out) => {
@@ -169,7 +177,7 @@ async fn handle_request(
             let runtime = match state.runtime() {
                 Ok(r) => r,
                 Err(e) => {
-                    return JsonRpcResponse::failure(id, INTERNAL_ERROR, e.to_string());
+                    return JsonRpcResponse::failure(id, INTERNAL_ERROR, egress::error_message(&e));
                 }
             };
             // progress は設定しない = NoOpProgressSink。stdout を汚さない。
@@ -292,18 +300,18 @@ mod tests {
         }
     }
 
+    /// `instructions` で案内する手順が、承認を求められずに通る。
     #[tokio::test]
-    async fn test_account_and_project_tools_lose_no_fields() {
+    async fn test_proposed_mail_can_be_filed_without_the_app() {
         use std::sync::Mutex;
 
         use crate::classifier::service::{ClassifyBatches, PendingClassifications};
         use crate::context::Ctx;
         use crate::state::{DbState, SyncLocks};
-        use crate::test_helpers::setup_db;
+        use crate::test_helpers::{insert_test_mail, setup_db};
 
         let conn = setup_db();
-        crate::db::projects::insert_project_with_id(&conn, "p1", "acc1", "案件", None, None, None)
-            .expect("project");
+        insert_test_mail(&conn, "m1", "件名");
         let db = DbState(Mutex::new(conn));
         let (pending, batches, locks) = (
             PendingClassifications::new(),
@@ -311,17 +319,30 @@ mod tests {
             SyncLocks::new(),
         );
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_driver(Driver::Mcp);
-        let state = ServerState::new();
+        let registry = ServerState::new().registry;
 
-        for (name, args) in [
-            ("get_accounts", serde_json::json!({})),
-            ("get_projects", serde_json::json!({ "account_id": "acc1" })),
-        ] {
-            let out = dispatch(&state.registry, name, args, &ctx)
-                .await
-                .expect(name);
-            assert_eq!(egress::restrict(out.clone()), out, "{name}");
-        }
+        let project = dispatch(
+            &registry,
+            "create_project",
+            serde_json::json!({ "account_id": "acc1", "name": "利用者が答えた名前" }),
+            &ctx,
+        )
+        .await
+        .expect("create_project");
+        let project_id = egress::restrict(project)["id"].clone();
+        dispatch(
+            &registry,
+            "bulk_move_mails",
+            serde_json::json!({ "mail_ids": ["m1"], "project_id": project_id }),
+            &ctx,
+        )
+        .await
+        .expect("bulk_move_mails");
+
+        let unclassified = db
+            .with_conn(|conn| crate::db::assignments::get_unclassified_mail_ids(conn, "acc1"))
+            .expect("unclassified");
+        assert!(unclassified.is_empty(), "{unclassified:?}");
     }
 
     /// tool 一覧はランタイム（DB / SecureStore）に触らず導出できる。
