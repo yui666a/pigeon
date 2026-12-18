@@ -77,6 +77,21 @@ pub fn get_account(conn: &Connection, id: &str) -> Result<Account, AppError> {
     .ok_or_else(|| AppError::AccountNotFound(id.to_string()))
 }
 
+/// メールが属するアカウントを返す。メールに対する操作のアカウントは呼び出し側から
+/// 受け取らず、必ずここから得る（食い違うと、無関係なメールの uid を別アカウントの
+/// サーバーに適用する）。メールが存在しなければ MailNotFound。
+pub fn get_account_of_mail(conn: &Connection, mail_id: &str) -> Result<Account, AppError> {
+    let account_id: String = conn
+        .query_row(
+            "SELECT account_id FROM mails WHERE id = ?1",
+            params![mail_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))?;
+    get_account(conn, &account_id)
+}
+
 pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT id, name, email, imap_host, imap_port, smtp_host, smtp_port, auth_type, provider, created_at
@@ -298,6 +313,17 @@ mod tests {
             1,
             "案件割り当ても失われない"
         );
+    }
+
+    #[test]
+    fn test_get_account_of_mail() {
+        let conn = crate::test_helpers::setup_db();
+        seed_account_data(&conn);
+        assert_eq!(get_account_of_mail(&conn, "m1").unwrap().id, "acc1");
+        assert!(matches!(
+            get_account_of_mail(&conn, "ghost"),
+            Err(AppError::MailNotFound(_))
+        ));
     }
 
     #[test]

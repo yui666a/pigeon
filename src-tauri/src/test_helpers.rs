@@ -101,6 +101,34 @@ pub fn test_sa_json() -> &'static str {
     })
 }
 
+/// どのアカウントのサーバーへ接続したかを数えるための偽の IMAP サーバー。
+/// 接続を受けたらすぐに切るので、操作そのものは失敗する。
+pub struct FakeImapServer {
+    pub port: u16,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FakeImapServer {
+    pub fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                // 切断より先に数える（操作が戻った時点で数え終わっているように）
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        Self { port, connections }
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub fn insert_test_mail(conn: &Connection, id: &str, subject: &str) {
     let mail = make_mail(
         id,
