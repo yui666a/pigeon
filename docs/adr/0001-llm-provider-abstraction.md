@@ -60,7 +60,7 @@ pub trait LlmClassifier: TextGenerator + Send + Sync {
 |---|---|---|---|
 | `ollama`（既定） | `OllamaClassifier` | 不要（ローカル） | `llama3.1:8b` |
 | `claude` | `ClaudeClassifier`（Anthropic 直 API） | API キー（`x-api-key`） | `claude-haiku-4-5` |
-| `claude_vertex` | `ClaudeVertexClassifier`（Claude on Vertex AI） | GCP サービスアカウント JSON（`Bearer`） | `claude-haiku-4-5@20251001` |
+| `claude_vertex` | `ClaudeVertexClassifier`（Claude on Vertex AI） | GCP サービスアカウント JSON（`Bearer`） | `claude-haiku-5-5` |
 | `gemini_vertex` | `GeminiVertexClassifier`（Gemini on Vertex AI） | GCP サービスアカウント JSON（`Bearer`） | `gemini-3.5-flash` |
 | `openai` | 未実装 | — | UI の口だけ。選択すると `UnsupportedProvider` |
 

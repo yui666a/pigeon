@@ -267,12 +267,12 @@ Anthropic 直 API との差分は次の3点のみ。ボディ・レスポンス�
     "anthropic_version": "vertex-2023-10-16",
     "system": "<システムプロンプト>",
     "messages": [{ "role": "user", "content": "<ユーザープロンプト>" }],
-    "max_tokens": 1024
+    "max_tokens": 8192
   }
   ```
 - **認証**: `Authorization: Bearer <access_token>`（`x-api-key` ではない）。アクセストークンは SA JSON から OAuth2 スコープ `https://www.googleapis.com/auth/cloud-platform` で取得。必要 IAM ロールは `roles/aiplatform.user`（Vertex AI User）。
-- **レスポンス**: 標準 Messages API と同形。`content[0].text` を共通の `classifier::parse` に渡す。
-- **モデルID**: Vertex 上の ID は直 API と異なり、多くが `@YYYYMMDD` サフィックスを持つ。デフォルトは `claude-haiku-4-5@20251001`。サフィックスの有無はモデルごとに違うため、UI の自由入力で正確な文字列を渡す。
+- **レスポンス**: 標準 Messages API と同形。最初の `text` ブロックを共通の `classifier::parse` に渡す（思考が既定でオンのモデルは先頭に `thinking` ブロックを返し、思考トークンも `max_tokens` に数える）。
+- **モデルID**: Vertex 上の ID は直 API と異なり、多くが `@YYYYMMDD` サフィックスを持つ。デフォルトは `claude-haiku-5-5`（サフィックスなし）。サフィックスの有無はモデルごとに違うため、UI の自由入力で正確な文字列を渡す。
 
 ### 12.3 認証実装（Rust）
 
@@ -287,8 +287,8 @@ SA JSON → アクセストークン取得に `gcp_auth` クレート（`CustomS
 | キー | デフォルト | 説明 |
 |---|---|---|
 | `vertex_project_id` | （空） | GCP プロジェクト ID。リポジトリには置かず、ユーザーのローカル DB にのみ保存 |
-| `vertex_location` | `global` | リージョン。`global` はホスト名が特殊（`aiplatform.googleapis.com`、リージョン接頭辞なし）で料金も安いためデフォルト。他リージョンは `{location}-aiplatform.googleapis.com` |
-| `vertex_model` | `claude-haiku-4-5@20251001` | Vertex 上のモデル ID |
+| `vertex_location` | `global` | リージョン。`global` はホスト名が特殊（`aiplatform.googleapis.com`、リージョン接頭辞なし）で料金も安いためデフォルト。マルチリージョンの `us` / `eu` は `aiplatform.{location}.rep.googleapis.com`、他リージョンは `{location}-aiplatform.googleapis.com` |
+| `vertex_model` | `claude-haiku-5-5` | Vertex 上のモデル ID。Sonnet 4.6 より新しいモデルは単一リージョンでは提供されず、`global` / `us` / `eu` で使う |
 
 **SecureStore（Stronghold, 暗号化）**
 
@@ -308,7 +308,7 @@ SA JSON → アクセストークン取得に `gcp_auth` クレート（`CustomS
     └─ None/空 → Err(MissingApiKey("claude_vertex"))
   project_id = settings("vertex_project_id")  └─ 空 → Err(MissingApiKey)
   location   = settings("vertex_location", "global")
-  model      = settings("vertex_model", "claude-haiku-4-5@20251001")
+  model      = settings("vertex_model", "claude-haiku-5-5")
   Ok(Box::new(ClaudeVertexClassifier::new(sa_json, project_id, location, model)?))
 ```
 

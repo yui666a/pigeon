@@ -1,59 +1,15 @@
 use tauri::State;
 
-use crate::classifier::factory::{build_classifier_from_params, ClassifierParams};
+use crate::classifier::factory::{
+    build_classifier_from_params, load_llm_settings, ClassifierParams, CLAUDE_API_KEY,
+    VERTEX_SA_JSON,
+};
 use crate::db::settings;
 use crate::error::AppError;
 use crate::models::settings::LlmSettings;
 use crate::secure_store::SecureStore;
 use crate::state::{DbState, SecureStoreState};
 use rusqlite::Connection;
-
-const CLAUDE_API_KEY: &str = "claude_api_key";
-const VERTEX_SA_JSON: &str = "vertex_sa_json";
-const DEFAULT_VERTEX_LOCATION: &str = "global";
-const DEFAULT_VERTEX_MODEL: &str = "claude-haiku-4-5@20251001";
-const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
-const DEFAULT_EMBEDDING_MODEL: &str = "bge-m3";
-
-/// SecureStore に非空の値が保存されているかを返す。
-fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
-    Ok(store
-        .get(key)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false))
-}
-
-pub(crate) fn load_llm_settings(
-    conn: &Connection,
-    store: &SecureStore,
-) -> Result<LlmSettings, AppError> {
-    Ok(LlmSettings {
-        provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
-        ollama_endpoint: settings::get_or_default(
-            conn,
-            "ollama_endpoint",
-            "http://localhost:11434",
-        )?,
-        ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
-        claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
-        claude_api_key_set: secret_is_set(store, CLAUDE_API_KEY)?,
-        vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
-        vertex_location: settings::get_or_default(
-            conn,
-            "vertex_location",
-            DEFAULT_VERTEX_LOCATION,
-        )?,
-        vertex_model: settings::get_or_default(conn, "vertex_model", DEFAULT_VERTEX_MODEL)?,
-        vertex_sa_json_set: secret_is_set(store, VERTEX_SA_JSON)?,
-        gemini_model: settings::get_or_default(conn, "gemini_model", DEFAULT_GEMINI_MODEL)?,
-        embedding_model: settings::get_or_default(
-            conn,
-            "embedding_model",
-            DEFAULT_EMBEDDING_MODEL,
-        )?,
-    })
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_llm_settings(
@@ -218,7 +174,7 @@ mod tests {
         let (conn, store) = setup();
         let s = load_llm_settings(&conn, &store).unwrap();
         assert_eq!(s.vertex_location, "global");
-        assert_eq!(s.vertex_model, "claude-haiku-4-5@20251001");
+        assert_eq!(s.vertex_model, "claude-haiku-5-5");
         assert_eq!(s.vertex_project_id, "");
         assert!(!s.vertex_sa_json_set);
         assert_eq!(s.gemini_model, "gemini-3.5-flash");
