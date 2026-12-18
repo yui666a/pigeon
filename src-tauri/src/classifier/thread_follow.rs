@@ -8,7 +8,7 @@ use crate::classifier::service::CONFIDENCE_AUTO_ASSIGN;
 use crate::db::assignments::{
     assign_mail, get_assignment_map_by_account, get_follow_exclusions, Assignment,
 };
-use crate::db::{accounts, mails};
+use crate::db::{accounts, mails, projects};
 use crate::error::AppError;
 use crate::threading::{Correspondents, ThreadMailMeta};
 
@@ -21,7 +21,8 @@ use crate::threading::{Correspondents, ThreadMailMeta};
 /// 広げると、確認を経ない推測がスレッド全体と将来の返信へ伝わる。
 ///
 /// 追従させるのは、送信者がスレッドの既存の参加者であるメールだけ
-/// （`mails_from_participants`）。それ以外は未分類に残す。
+/// （`mails_from_participants`）。それ以外は未分類に残す。案件がアーカイブ済みのときも
+/// 追従させない。
 ///
 /// 判定は `mails::build_threads` と同じロジック（In-Reply-To/References + 件名フォールバック）
 /// をアカウント全フォルダのメールに対して適用する。設計:
@@ -77,11 +78,14 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
             .filter(|id| !excluded.contains(*id))
             .filter_map(|id| metas_by_id.get(id.as_str()).copied())
             .collect();
-        for mail_id in mails_from_participants(&thread, &assigned, &own_address) {
-            // 割り当て済みのメールはスキップ（スレッドは互いに素なので先読みマップで判定できる）
-            if assigned.contains_key(mail_id) {
-                continue;
-            }
+        // 割り当て済みのメールはスキップ（スレッドは互いに素なので先読みマップで判定できる）
+        let mut to_follow = mails_from_participants(&thread, &assigned, &own_address);
+        to_follow.retain(|mail_id| !assigned.contains_key(*mail_id));
+        // 終わった案件へ入れると、返信が届いたことに気づけない
+        if to_follow.is_empty() || projects::is_archived(&tx, target_project)? {
+            continue;
+        }
+        for mail_id in to_follow {
             assign_mail(&tx, mail_id, target_project, "ai", None)?;
             followed.push(mail_id.to_string());
         }
@@ -320,6 +324,31 @@ mod tests {
         reject_classification(&conn, "m2").unwrap();
 
         assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_auto_follow_leaves_reply_to_archived_project_unclassified() {
+        // アーカイブ済み案件に入れると、案件ツリーにも未分類にも出なくなる。
+        // 祖先だけがアーカイブ済みの場合も同じ
+        for archived in ["proj1", "parent"] {
+            let conn = confirmed_thread_with(&[("m2", "client@example.com", "me@example.com")]);
+            create_project(&conn, "parent", "acc1", "Parent");
+            crate::db::projects::set_parent(&conn, "proj1", Some("parent")).unwrap();
+            conn.execute(
+                "UPDATE projects SET is_archived = TRUE WHERE id = ?1",
+                [archived],
+            )
+            .unwrap();
+
+            assert!(
+                auto_follow_threads(&conn, "acc1").unwrap().is_empty(),
+                "{archived}"
+            );
+            assert_eq!(
+                crate::db::assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap(),
+                ["m2"]
+            );
+        }
     }
 
     #[test]

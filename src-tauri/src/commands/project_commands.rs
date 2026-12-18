@@ -81,21 +81,11 @@ pub async fn update_project(
     pending: State<'_, PendingClassifications>,
     batches: State<'_, ClassifyBatches>,
     sync_locks: State<'_, SyncLocks>,
-    id: String,
-    name: Option<String>,
-    description: Option<String>,
-    color: Option<String>,
+    // 型つきの引数で受けると欠落と null が区別できないので、JSON のまま use case へ渡す
+    input: serde_json::Value,
 ) -> Result<Project, AppError> {
     let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks);
-    let out = dispatch(
-        &registry,
-        "update_project",
-        serde_json::json!({
-            "id": id, "name": name, "description": description, "color": color,
-        }),
-        &ctx,
-    )
-    .await?;
+    let out = dispatch(&registry, "update_project", input, &ctx).await?;
     serde_json::from_value(out)
         .map_err(|e| AppError::Validation(format!("unexpected update_project output: {e}")))
 }
@@ -268,7 +258,7 @@ mod tests {
 
         let update = UpdateProjectRequest {
             name: Some("New Name".into()),
-            description: Some("Added desc".into()),
+            description: Some(Some("Added desc".into())),
             color: None,
         };
         let updated = projects::update_project(&conn, &project.id, &update).unwrap();

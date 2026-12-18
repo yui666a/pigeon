@@ -3,6 +3,7 @@
 //! フロントエンドは検索モードによらず同じ表示コードを使える。
 
 use crate::db::mails::{row_to_mail, MAIL_COLUMNS_PREFIXED, MAIL_COLUMN_COUNT};
+use crate::db::projects::scope_predicate;
 use crate::error::AppError;
 use crate::models::mail::SearchResult;
 use rusqlite::{params, Connection};
@@ -75,16 +76,10 @@ pub fn search_mails_semantic(
          LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
          LEFT JOIN projects p ON mpa.project_id = p.id
          WHERE m.account_id = ?3
-           AND (?4 IS NULL OR mpa.project_id IN (
-               WITH RECURSIVE scope(id) AS (
-                   SELECT id FROM projects WHERE id = ?4
-                   UNION ALL
-                   SELECT p2.id FROM projects p2 JOIN scope s ON p2.parent_id = s.id
-               )
-               SELECT id FROM scope
-           ))
+           AND {}
          ORDER BY knn.distance",
-        *MAIL_COLUMNS_PREFIXED
+        *MAIL_COLUMNS_PREFIXED,
+        scope_predicate(4)
     ))?;
 
     let rows = stmt
@@ -220,6 +215,42 @@ mod tests {
         let results = search_mails_semantic(&conn, "acc1", &axis_vec(0), None, 10).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].mail.account_id, "acc1");
+    }
+
+    #[test]
+    fn test_semantic_scope_matches_the_thread_list_for_archived_projects() {
+        let conn = setup_db();
+        crate::test_helpers::insert_archived_subtree(&conn);
+        let mails: Vec<String> = conn
+            .prepare("SELECT id FROM mails")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for id in &mails {
+            crate::db::chunks::insert_chunks(&conn, id, &["件名: S\n本文".to_string()]).unwrap();
+        }
+        for chunk in crate::db::chunks::pending_chunks(&conn, 100).unwrap() {
+            crate::db::chunks::store_embedding(&conn, chunk.id, &vec![0.1; 1024]).unwrap();
+        }
+        let ids = |scope: Option<&str>| {
+            let mut ids: Vec<String> =
+                search_mails_semantic(&conn, "acc1", &vec![0.1; 1024], scope, 50)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.mail.id)
+                    .collect();
+            ids.sort();
+            ids
+        };
+
+        for scope in ["root", "archived"] {
+            let listed = crate::test_helpers::listed_mail_ids(&conn, scope);
+            assert_eq!(ids(Some(scope)), listed, "{scope}");
+        }
+        assert_eq!(ids(Some("root")), ["m-active", "m-root"]);
+        assert_eq!(ids(None).len(), 5, "案件を指定しない検索は絞らない");
     }
 
     #[test]

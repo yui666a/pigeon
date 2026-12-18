@@ -503,35 +503,6 @@ pub fn get_unread_counts(conn: &Connection, account_id: &str) -> Result<UnreadCo
     })
 }
 
-/// `ids`（selected_id のサブツリー、深い順）のうち、is_archived = FALSE の
-/// ものだけに絞る。selected_id 自身はアーカイブ済みでも常に残す
-/// （選択ノードが直接アーカイブ済みでも自分のメールは見えるようにするため）。
-/// subtree_ids の契約（深い順・delete用）を変えないよう、ここでは新しい
-/// Vec を返すだけで subtree_ids 自体は変更しない。
-fn filter_active_or_selected(
-    conn: &Connection,
-    ids: &[String],
-    selected_id: &str,
-) -> Result<Vec<String>, AppError> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql =
-        format!("SELECT id FROM projects WHERE id IN ({placeholders}) AND is_archived = FALSE");
-    let mut stmt = conn.prepare(&sql)?;
-    let active: std::collections::HashSet<String> = stmt
-        .query_map(rusqlite::params_from_iter(ids.iter()), |row| row.get(0))?
-        .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
-    Ok(ids
-        .iter()
-        .filter(|id| id.as_str() == selected_id || active.contains(id.as_str()))
-        .cloned()
-        .collect())
-}
-
 /// サブツリー集約表示で、選択ノード以外の案件に直接所属するメールを含む
 /// スレッドへ相対パス注釈を付ける。
 fn annotate_subtree_projects(
@@ -658,14 +629,10 @@ pub fn get_thread_page_by_project(
     limit: usize,
     offset: usize,
 ) -> Result<ThreadPage, AppError> {
-    let all_ids = crate::db::projects::subtree_ids(conn, project_id)?;
-    if all_ids.is_empty() {
+    let ids = crate::db::projects::visible_subtree_ids(conn, project_id)?;
+    if ids.is_empty() {
         return Err(AppError::ProjectNotFound(project_id.to_string()));
     }
-    // アーカイブ済みノード（サブツリー）のメールは親の集約表示に含めない
-    // （アーカイブ済み案件のメールが非表示という従来挙動と一貫させる）。
-    // 選択ノード自身は、アーカイブ済みでも常に含める（自分のメールは見える）。
-    let ids = filter_active_or_selected(conn, &all_ids, project_id)?;
 
     let metas = get_thread_metas_by_projects(conn, &ids)?;
     let groups = group_mail_ids_into_threads(&metas);

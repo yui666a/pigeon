@@ -1,4 +1,5 @@
 use crate::db::mails::{row_to_mail, MAIL_COLUMNS_PREFIXED, MAIL_COLUMN_COUNT};
+use crate::db::projects::scope_predicate;
 use crate::error::AppError;
 use crate::models::mail::SearchResult;
 use rusqlite::{types::Value, Connection};
@@ -118,23 +119,6 @@ pub fn search_mails(
             }
         })
         .collect())
-}
-
-/// 案件サブツリースコープの共通 WHERE 述語。`?N` は呼び出し側の
-/// バインド番号に合わせて渡す（同一パラメータを2箇所で使う）。
-/// スコープ未指定（NULL）時は常に真になり、指定時のみサブツリー内の
-/// project_id に絞り込む（未分類メールは対象外）。
-fn scope_predicate(param_num: usize) -> String {
-    format!(
-        "(?{param_num} IS NULL OR mpa.project_id IN (
-            WITH RECURSIVE scope(id) AS (
-                SELECT id FROM projects WHERE id = ?{param_num}
-                UNION ALL
-                SELECT p2.id FROM projects p2 JOIN scope s ON p2.parent_id = s.id
-            )
-            SELECT id FROM scope
-        ))"
-    )
 }
 
 /// 件名→本文の順でスニペットを試み、どちらにも無ければ件名をそのまま使う
@@ -679,6 +663,36 @@ mod tests {
         let scoped = search_mails(&conn, "acc1", "予算", Some("root"), 50).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].mail.id, "m1");
+    }
+
+    #[test]
+    fn test_search_scope_matches_the_thread_list_for_archived_projects() {
+        let conn = setup_db();
+        crate::test_helpers::insert_archived_subtree(&conn);
+
+        // FTS（3 文字以上）と LIKE（2 文字）の両方
+        for query in ["スピーカー", "予算"] {
+            let ids = |scope: Option<&str>| {
+                let mut ids: Vec<String> = search_mails(&conn, "acc1", query, scope, 50)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.mail.id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            for scope in ["root", "archived"] {
+                let listed = crate::test_helpers::listed_mail_ids(&conn, scope);
+                assert_eq!(ids(Some(scope)), listed, "{query} {scope}");
+            }
+            assert_eq!(ids(Some("root")), ["m-active", "m-root"]);
+            assert_eq!(
+                ids(Some("archived")),
+                ["m-archived", "m-unmarked"],
+                "指定した案件自身は、アーカイブ済みでも含める"
+            );
+            assert_eq!(ids(None).len(), 5, "案件を指定しない検索は絞らない");
+        }
     }
 
     #[test]

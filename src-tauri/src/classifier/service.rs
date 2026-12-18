@@ -501,7 +501,7 @@ pub(crate) fn sanitize_proposed_text(value: &str, max_chars: usize) -> String {
         .to_string()
 }
 
-/// create 提案の parent_project_id を検証する。存在しない・別アカウントの場合は
+/// create 提案の parent_project_id を検証する。存在しない・別アカウント・アーカイブ済みの場合は
 /// None（=ルート作成）に落とす。create はユーザー承認制のためエラーにはしない。
 pub(crate) fn validate_parent_project(
     conn: &Connection,
@@ -510,25 +510,13 @@ pub(crate) fn validate_parent_project(
 ) -> Option<String> {
     let pid = parent_project_id?;
     match projects::get_project(conn, pid) {
-        Ok(p) if p.account_id == account_id => Some(p.id),
+        Ok(p)
+            if p.account_id == account_id
+                && projects::is_archived(conn, pid).is_ok_and(|archived| !archived) =>
+        {
+            Some(p.id)
+        }
         _ => None,
-    }
-}
-
-/// LLM が返した project_id が、当該メールのアカウント配下に実在するか。
-/// LLM 出力は信頼できない（幻覚・プロンプトインジェクションで操作可能）ため、
-/// 割り当て前にアプリ層で検証する。DB トリガー（trg_mpa_account_check）は
-/// アカウント境界のみ担保し、エラーも不透明なため、ここで先に弾く。
-fn is_assignable_project(
-    conn: &Connection,
-    mail_id: &str,
-    project_id: &str,
-) -> Result<bool, AppError> {
-    let mail = mails::get_mail_by_id(conn, mail_id)?;
-    match projects::get_project(conn, project_id) {
-        Ok(project) => Ok(project.account_id == mail.account_id),
-        Err(AppError::ProjectNotFound(_)) => Ok(false),
-        Err(e) => Err(e),
     }
 }
 
@@ -645,15 +633,22 @@ pub fn apply_result(
     }
     match result.action {
         ClassifyAction::Assign { ref project_id } if result.confidence >= CONFIDENCE_UNCERTAIN => {
-            if !is_assignable_project(conn, mail_id, project_id)? {
-                log_judgement(conn, mail_id, &result, model, false)?;
-                return Ok(unclassified_with_reason(
-                    format!(
-                        "候補の案件 {project_id} がこのアカウントに存在しないため未分類のままにします。{}",
-                        result.reason
-                    ),
-                    result.confidence,
-                ));
+            // LLM 出力は信頼できない（幻覚・プロンプトインジェクションで操作可能）うえ、
+            // 応答を待つ間に案件がアーカイブされることもある。割り当てられない候補は
+            // エラーにせず、未分類に残す
+            match assignments::ensure_assignable(conn, mail_id, project_id) {
+                Ok(()) => {}
+                Err(AppError::Validation(why)) => {
+                    log_judgement(conn, mail_id, &result, model, false)?;
+                    return Ok(unclassified_with_reason(
+                        format!(
+                            "{why}（候補: {project_id}）。未分類のままにします。{}",
+                            result.reason
+                        ),
+                        result.confidence,
+                    ));
+                }
+                Err(e) => return Err(e),
             }
             let written =
                 assignments::assign_mail(conn, mail_id, project_id, "ai", Some(result.confidence));
@@ -1229,6 +1224,31 @@ mod tests {
             res.reason.contains("ghost-project"),
             "却下した候補を理由に残す"
         );
+    }
+
+    #[test]
+    fn test_apply_result_project_archived_meanwhile_normalized_to_unclassified() {
+        // LLM を待つ間にアーカイブされた案件。エラーで一括分類を止めず、未分類に残す
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+        let proj = insert_project(&conn, "Proj");
+        projects::archive_project(&conn, &proj.id).unwrap();
+
+        let res = apply_result(&conn, &pending, "m1", assign_result(&proj.id, 0.95), None).unwrap();
+
+        assert!(matches!(res.action, ClassifyAction::Unclassified));
+        assert!(res.reason.contains("アーカイブ済み"), "{}", res.reason);
+        assert_eq!(log_rows(&conn), vec![("assign".into(), 0.95, 0)]);
+    }
+
+    #[test]
+    fn test_validate_parent_project_falls_back_to_root_when_archived() {
+        let conn = setup_db();
+        let proj = insert_project(&conn, "Proj");
+        projects::archive_project(&conn, &proj.id).unwrap();
+
+        assert_eq!(validate_parent_project(&conn, "acc1", Some(&proj.id)), None);
     }
 
     #[test]

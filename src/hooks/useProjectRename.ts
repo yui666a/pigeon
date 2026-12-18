@@ -29,7 +29,7 @@ export function useProjectRename(projects: Project[]) {
     if (renamingProjectId && renameValue.trim()) {
       submittingIdRef.current = renamingProjectId;
       try {
-        await updateProject(renamingProjectId, renameValue.trim());
+        await updateProject(renamingProjectId, { name: renameValue.trim() });
       } finally {
         submittingIdRef.current = null;
       }

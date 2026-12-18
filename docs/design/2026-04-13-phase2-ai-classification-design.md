@@ -258,7 +258,7 @@ pub struct ClassifyResponse {
 |---------|------|--------|------|
 | `create_project` | account_id, name, description?, color? | Project | 案件を手動作成 |
 | `get_projects` | account_id | Project[] | アカウントの案件一覧取得 |
-| `update_project` | id, name?, description?, color? | Project | 案件を更新 |
+| `update_project` | input: { id, name?, description?, color? } | Project | 案件を更新。省略した項目は変えない。description / color は null で消す（name は消せない） |
 | `archive_project` | id | — | 案件を論理削除（is_archived = true） |
 | `delete_project` | id | — | 案件を物理削除（CASCADE で assignments, correction_log も削除） |
 
@@ -461,6 +461,8 @@ pub const CONFIDENCE_UNCERTAIN: f64 = 0.4;
 スレッド追従（同じスレッドで 1 案件に定まる仲間の案件へ、未分類メールを自動で割り当てる）の追従元は、ユーザーの割り当てと `CONFIDENCE_AUTO_ASSIGN` 以上の AI 割り当てに限る。要確認（⚠）の推測や、追従で入った割り当て（`assigned_by='ai'`・確信度なし）からは広げない。広げると、確認を経ない推測がスレッド全体と将来の返信へ伝わり、却下は元の 1 通にしか効かないので追従分が残る。追従で入った割り当ては確信度を持たず ⚠ も付かないが、追従元が確定済みか高確信度に限られ、送信者も次のとおり既存の参加者に限られるので確認を求めない。
 
 追従させるのは、送信者がスレッドの既存の参加者であるメールだけとし、それ以外は未分類に残す。In-Reply-To / References は送信者が自由に書けるため、Message-ID を知る部外者が返信を装うと、確認なしで案件へ入り込めるからである。参加者は、自分のアドレスと追従元のメールの送受信者から始め、参加者が送ったメールの To/Cc を加えて広げる。部外者のメールや、送信者を確かめられない追従済みのメールは参加者の根拠にしない。参加者が別のアドレスから返信した場合も未分類に残る（AI 分類か手動で振り分ける）。`From` そのものの偽装は、この判定では防げない。
+
+スレッドの案件がアーカイブ済み（祖先がアーカイブ済みの場合を含む）なら追従させず、届いた返信は未分類に残す。終わった案件へ入れると、案件ツリーにも未分類にも出ず、返信が届いたことに気づけない。未分類に残った返信は、通常どおり AI 分類の対象になる（候補はアーカイブ済みでない案件だけ）。
 
 ---
 

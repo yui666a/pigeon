@@ -6,7 +6,9 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::db::assignments::{assign_mail, get_assignment_info, insert_correction};
+use crate::db::assignments::{
+    assign_mail, ensure_assignable, get_assignment_info, insert_correction,
+};
 use crate::error::AppError;
 
 /// Approve (or correct) a classification.
@@ -67,6 +69,7 @@ pub(crate) fn reassign_with_correction(
     from_project: &str,
     to_project: &str,
 ) -> Result<(), AppError> {
+    ensure_assignable(conn, mail_id, to_project)?;
     // パスの解決は行の更新前に行う（from がこの後の処理で消える場合に備える）
     let from_path = crate::db::projects::project_path_string(conn, from_project)?;
     let to_path = crate::db::projects::project_path_string(conn, to_project)?;
@@ -183,6 +186,63 @@ mod tests {
 
     fn insert_mail(conn: &Connection, mail: &Mail) {
         mails::insert_mail(conn, mail).unwrap();
+    }
+
+    #[test]
+    fn test_review_operations_do_not_move_mail_into_archived_project() {
+        let conn = setup_db();
+        create_project(&conn, "active", "acc1", "Active");
+        create_project(&conn, "archived", "acc1", "Archived");
+        insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
+        insert_mail(&conn, &make_mail("m2", "acc1", "S", "2026-04-13T10:00:00"));
+        assign_mail(&conn, "m1", "active", "ai", Some(0.5)).unwrap();
+        projects::insert_project_with_id(
+            &conn,
+            "child",
+            "acc1",
+            "Child",
+            None,
+            None,
+            Some("archived"),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET is_archived = TRUE WHERE id = 'archived'",
+            [],
+        )
+        .unwrap();
+
+        // 割り当て済み（付け替え）・未分類（新規）・承認時の修正
+        for result in [
+            move_mail_to_project(&conn, "m1", "archived"),
+            move_mail_to_project(&conn, "m2", "archived"),
+            approve_classification(&conn, "m1", "archived"),
+            // 祖先だけがアーカイブ済み
+            move_mail_to_project(&conn, "m1", "child"),
+        ] {
+            assert!(matches!(result, Err(AppError::Validation(_))), "{result:?}");
+        }
+
+        let (project_id, assigned_by, _) = get_assignment_info(&conn, "m1").unwrap().unwrap();
+        assert_eq!(
+            (project_id.as_str(), assigned_by.as_str()),
+            ("active", "ai")
+        );
+        assert!(get_assignment_info(&conn, "m2").unwrap().is_none());
+        assert!(get_recent_corrections(&conn, "acc1", 20)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_approve_in_place_is_allowed_after_the_project_was_archived() {
+        let conn = setup_db();
+        create_project(&conn, "p", "acc1", "P");
+        insert_mail(&conn, &make_mail("m1", "acc1", "S", "2026-04-13T10:00:00"));
+        assign_mail(&conn, "m1", "p", "ai", Some(0.5)).unwrap();
+        projects::archive_project(&conn, "p").unwrap();
+
+        approve_classification(&conn, "m1", "p").unwrap();
     }
 
     #[test]
