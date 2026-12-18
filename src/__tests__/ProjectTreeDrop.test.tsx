@@ -129,7 +129,6 @@ describe("ProjectTree drop", () => {
 
     expect(useDragStore.getState().draggingMailIds).toBeNull();
     await waitFor(() => {
-      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
       expect(useMailStore.getState().unclassifiedThreads).toHaveLength(0);
     });
   });

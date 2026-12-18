@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { isSyncing, useMailStore } from "../../stores/mailStore";
+import { isSyncing, useMailStore, selectUnclassifiedCount } from "../../stores/mailStore";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -218,7 +218,6 @@ describe("mailStore", () => {
         useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p2" });
         const s = useMailStore.getState();
         // 未分類側はどのビューでも除く。INBOX と検索は案件に関係なくメールを出し続ける
-        expect(s.unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
         expect(s.unclassifiedThreads).toHaveLength(0);
         const keepsOpen = viewMode === "threads" || viewMode === "search";
         expect(s.selectedMail?.id ?? null).toBe(keepsOpen ? "m1" : null);
@@ -549,7 +548,6 @@ describe("mailStore", () => {
       const st = useMailStore.getState();
       expect(st.threads).toEqual([]);
       expect(st.unclassifiedThreads).toEqual([]);
-      expect(st.unclassifiedThreads.flatMap((t) => t.mails)).toEqual([]);
       expect(st.hasMoreThreads).toBe(false);
       expect(st.hasMoreUnclassified).toBe(false);
     });
@@ -680,7 +678,8 @@ describe("mailStore", () => {
         offset: 0,
       });
       expect(useMailStore.getState().unclassifiedThreads).toEqual(threads);
-      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails)).toEqual([m1, m2]);
+      // 件数はスレッド数ではなくメール数
+      expect(selectUnclassifiedCount(useMailStore.getState())).toBe(2);
     });
 
     it("reports an error toast on failure", async () => {
@@ -796,7 +795,7 @@ describe("mailStore", () => {
       expect(s.threads[0].mail_count).toBe(1);
       expect(s.selectedThread?.mails.map((m) => m.id)).toEqual(["m2"]);
       expect(s.selectedMail).toBeNull();
-      expect(s.unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
+      expect(s.unclassifiedThreads).toHaveLength(0);
     });
 
     it("shows a success toast on successful delete", async () => {
@@ -933,7 +932,7 @@ describe("mailStore", () => {
       const s = useMailStore.getState();
       expect(s.threads[0].mails.map((m) => m.id)).toEqual(["m2"]);
       expect(s.selectedMail).toBeNull();
-      expect(s.unclassifiedThreads.flatMap((t) => t.mails)).toHaveLength(0);
+      expect(s.unclassifiedThreads).toHaveLength(0);
     });
 
     it("shows a success toast on successful archive", async () => {

@@ -597,7 +597,6 @@ export const useMailStore = create<MailState>((set, get) => ({
   fetchUnclassified: async (accountId) => {
     const seq = ++unclassifiedSeq;
     try {
-      // スレッド単位で取得し、メール一覧はフラット化して両方の状態を一致させる
       const page = toPage(
         await mailApi.fetchUnclassifiedThreads(accountId, THREAD_PAGE_SIZE, 0),
       );

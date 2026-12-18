@@ -249,7 +249,7 @@ describe("classifyStore batch flow", () => {
   });
 
   // 未分類一覧に2件セットして分類バッチを開始する共通セットアップ。
-  // 進捗イベント発火後に 未分類一覧に残る ID を返す。
+  // 進捗イベント発火後に未分類一覧に残る ID を返す。
   const setupWithUnclassified = async () => {
     useMailStore.setState({
       unclassifiedThreads: [
