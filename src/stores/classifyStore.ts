@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { listen } from "@tauri-apps/api/event";
+import { listenTo } from "../api/events";
 import { classifyApi } from "../api/classifyApi";
 import { errorMessage } from "../api/errors";
 import { useErrorStore } from "./errorStore";
@@ -7,7 +7,6 @@ import { useAccountStore } from "./accountStore";
 import { useMailStore } from "./mailStore";
 import { useProjectStore } from "./projectStore";
 import type {
-  ClassifyProgressEvent,
   ClassifyResponse,
 } from "../types/classifier";
 
@@ -171,7 +170,7 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
     },
 
     initProgressListener: async () => {
-      const unlisten = await listen<ClassifyProgressEvent>(
+      const unlisten = await listenTo(
         "classify-progress",
         (event) => {
           // 実行中バッチのアカウントの進捗のみ反映する
