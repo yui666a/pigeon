@@ -35,6 +35,7 @@ export function ComposeModal() {
   const format = useComposeStore((s) => s.format);
   const attachments = useComposeStore((s) => s.attachments);
   const sending = useComposeStore((s) => s.sending);
+  const closing = useComposeStore((s) => s.closing);
   const outcomeUnknown = useComposeStore((s) => s.outcomeUnknown);
   // 前回の送信が届いたか分からないときは、同じボタンのワンクリックで再送させない
   const sendOrConfirmResend = async () => {
@@ -57,6 +58,7 @@ export function ComposeModal() {
   const removeAttachment = useComposeStore((s) => s.removeAttachment);
   const send = useComposeStore((s) => s.send);
   const closeCompose = useComposeStore((s) => s.closeCompose);
+  const discardCompose = useComposeStore((s) => s.discardCompose);
   const hasAccount = fromEmail !== undefined;
 
   const totalSize = attachments.reduce((sum, a) => sum + a.size, 0);
@@ -79,6 +81,8 @@ export function ComposeModal() {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // IME の変換取り消しの Esc では閉じない（keyCode 229 は一部ブラウザの変換中）
+      if (e.isComposing || e.keyCode === 229) return;
       // 送信中は閉じない（入力内容と送信状態を保護する）
       if (useComposeStore.getState().sending) return;
       void useComposeStore.getState().closeCompose();
@@ -96,9 +100,10 @@ export function ComposeModal() {
           <h2 className="text-sm font-semibold">{MODE_TITLES[mode]}</h2>
           <button
             onClick={() => void closeCompose()}
-            disabled={sending}
+            disabled={sending || closing}
             className="text-gray-400 hover:text-gray-600 disabled:opacity-40"
             aria-label="閉じる"
+            title="閉じる（下書きとして保存）"
           >
             ✕
           </button>
@@ -116,6 +121,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={to}
+              readOnly={closing}
               onChange={(e) => setField("to", e.target.value)}
               placeholder="宛先（カンマ区切り）"
               className="flex-1 rounded border px-2 py-1"
@@ -126,6 +132,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={cc}
+              readOnly={closing}
               onChange={(e) => setField("cc", e.target.value)}
               className="flex-1 rounded border px-2 py-1"
             />
@@ -135,6 +142,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={bcc}
+              readOnly={closing}
               onChange={(e) => setField("bcc", e.target.value)}
               className="flex-1 rounded border px-2 py-1"
             />
@@ -144,6 +152,7 @@ export function ComposeModal() {
             <input
               type="text"
               value={subject}
+              readOnly={closing}
               onChange={(e) => setField("subject", e.target.value)}
               className="flex-1 rounded border px-2 py-1"
             />
@@ -190,6 +199,7 @@ export function ComposeModal() {
               <span className="sr-only">本文</span>
               <textarea
                 value={body}
+                readOnly={closing}
                 onChange={(e) => setField("body", e.target.value)}
                 rows={12}
                 className="w-full flex-1 resize-none rounded border px-2 py-1 font-mono text-sm"
@@ -253,15 +263,15 @@ export function ComposeModal() {
         )}
         <div className="flex items-center justify-end gap-2 border-t px-4 py-3">
           <button
-            onClick={() => void closeCompose()}
-            disabled={sending}
+            onClick={() => void discardCompose()}
+            disabled={sending || closing}
             className="rounded border px-4 py-1.5 text-sm hover:bg-gray-100 disabled:opacity-40"
           >
-            キャンセル
+            破棄
           </button>
           <button
             onClick={() => void sendOrConfirmResend()}
-            disabled={sending || !hasAccount || overLimit}
+            disabled={sending || closing || !hasAccount || overLimit}
             className="flex items-center gap-2 rounded bg-blue-600 px-4 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-40"
           >
             {sending && (

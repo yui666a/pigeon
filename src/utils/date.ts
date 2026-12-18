@@ -6,6 +6,11 @@ export function formatShortDate(dateStr: string): string {
   return date.toLocaleDateString(LOCALE, { month: "numeric", day: "numeric" });
 }
 
+/** Date with year for search results: "2026/4/15" */
+export function formatDate(dateStr: string): string {
+  return new Date(dateStr).toLocaleDateString(LOCALE);
+}
+
 /** Full date-time for mail headers: "2026/4/15 10:30:00" */
 export function formatFullDate(dateStr: string): string {
   return new Date(dateStr).toLocaleString(LOCALE);

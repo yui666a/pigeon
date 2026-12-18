@@ -177,6 +177,9 @@ const MIGRATIONS: &[Migration] = &[
     (21, migrate_v21),
     (22, migrate_v22),
     (23, migrate_v23),
+    (24, migrate_v24),
+    (25, migrate_v25),
+    (26, migrate_v26),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -714,9 +717,52 @@ fn migrate_v23(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// mails.date を UTC の固定書式（models::mail::MAIL_DATE_FORMAT）へ書き換える。
+/// 受信メールは元のオフセットのまま、送信メールは UTC で保存していたため、
+/// 文字列順と時系列順がずれていた。SQLite の strftime はオフセット付きの値を
+/// UTC に換算する。読めない値（NULL が返る）は書き換えない。
+fn migrate_v24(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        UPDATE mails
+           SET date = strftime('%Y-%m-%dT%H:%M:%SZ', date)
+         WHERE strftime('%Y-%m-%dT%H:%M:%SZ', date) IS NOT NULL
+           AND date <> strftime('%Y-%m-%dT%H:%M:%SZ', date);
+        ",
+    )?;
+    Ok(())
+}
+
+/// ダイジェスト（cached_context の auto 部）をどの送信ポリシーで生成したかを記録する
+/// （ADR 0002）。値は `db::project_contexts::DIGEST_*`。NULL はディレクトリ由来の
+/// ダイジェストを含まない。既存のダイジェストは生成時のポリシーが分からないので、
+/// クラウドへ注入せず次のクラウドでの再スキャンで作り直すよう stale にする。
+fn migrate_v25(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        ALTER TABLE project_contexts ADD COLUMN digest_policy TEXT;
+        UPDATE project_contexts SET digest_policy = 'stale' WHERE inventory_hash IS NOT NULL;
+        ",
+    )?;
+    Ok(())
+}
+
+/// サイズ上限を超えてヘッダだけを保存した行の印。raw_size などからの推測では、
+/// サイズ不明で全文を取った行や送信行と区別できない。既存行は 0（本文あり）とみなす。
+fn migrate_v26(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch("ALTER TABLE mails ADD COLUMN body_omitted INTEGER NOT NULL DEFAULT 0;")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIGRATIONS の最新バージョン。マイグレーションを足すたびに直書きの数値を
+    /// 書き換えずに済むよう、適用後のバージョンの検証はこれを基準にする。
+    fn latest() -> i32 {
+        MIGRATIONS.last().map(|(v, _)| *v).unwrap_or(0)
+    }
 
     /// v17 相当の失敗するマイグレーション: 一部のスキーマ変更
     /// （ALTER TABLE ADD COLUMN = 非冪等）を適用した後に失敗する。
@@ -878,8 +924,13 @@ mod tests {
              INSERT INTO projects (id, account_id, name) VALUES ('p2', 'acc1', '音響');",
         )
         .unwrap();
-        let m = crate::test_helpers::make_mail("m1", "<m1@ex>", "S", "2026-07-18T10:00:00");
-        crate::db::mails::insert_mail(&conn, &m).unwrap();
+        // 現行の insert_mail は最新スキーマの列を書くため、v19 時点の列だけで入れる
+        conn.execute(
+            "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr, subject, date, uid)
+             VALUES ('m1', 'acc1', 'INBOX', '<m1@ex>', 'a@e', 'b@e', 'S', '2026-07-18T10:00:00', 1)",
+            [],
+        )
+        .unwrap();
         conn.execute_batch(
             "INSERT INTO correction_log (mail_id, from_project, to_project) VALUES ('m1', 'p1', 'p2');
              INSERT INTO correction_log (mail_id, from_project, to_project) VALUES ('m1', NULL, 'p2');
@@ -928,7 +979,7 @@ mod tests {
         run_migrations(&conn).unwrap();
 
         let mut with_broken: Vec<Migration> = MIGRATIONS.to_vec();
-        with_broken.push((24, migrate_broken_partial));
+        with_broken.push((latest() + 1, migrate_broken_partial));
 
         let result = apply_migrations(&conn, &with_broken);
         assert!(result.is_err(), "壊れたマイグレーションは失敗する");
@@ -941,7 +992,7 @@ mod tests {
         // schema_version は進んでいない
         assert_eq!(
             schema_version(&conn),
-            23,
+            latest(),
             "失敗したバージョンに schema_version は進まない"
         );
     }
@@ -954,17 +1005,17 @@ mod tests {
         run_migrations(&conn).unwrap();
 
         let mut with_broken: Vec<Migration> = MIGRATIONS.to_vec();
-        with_broken.push((24, migrate_broken_partial));
+        with_broken.push((latest() + 1, migrate_broken_partial));
         assert!(apply_migrations(&conn, &with_broken).is_err());
 
         // 修正版で再実行 → duplicate column にならず完走する
         let mut with_fixed: Vec<Migration> = MIGRATIONS.to_vec();
-        with_fixed.push((24, migrate_fixed));
+        with_fixed.push((latest() + 1, migrate_fixed));
         apply_migrations(&conn, &with_fixed)
             .expect("失敗後の再実行は duplicate column にならず完走する");
 
         assert!(column_exists(&conn, "mails", "broken_col"));
-        assert_eq!(schema_version(&conn), 24);
+        assert_eq!(schema_version(&conn), latest() + 1);
     }
 
     #[test]
@@ -974,21 +1025,21 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         // v0 から実行し、最後のバージョンだけ失敗させる
         let mut with_broken: Vec<Migration> = MIGRATIONS.to_vec();
-        with_broken.push((24, migrate_broken_partial));
+        with_broken.push((latest() + 1, migrate_broken_partial));
 
         assert!(apply_migrations(&conn, &with_broken).is_err());
 
-        // 成功済みバージョン（v1〜v23）はコミット済みのまま
+        // 成功済みバージョン（MIGRATIONS の全件）はコミット済みのまま
         assert_eq!(
             schema_version(&conn),
-            23,
+            latest(),
             "成功したバージョンまでは確定している"
         );
         assert!(column_exists(&conn, "mails", "is_read"), "v7 は適用済み");
 
         // その後、通常の run_migrations は冪等に成功する
         run_migrations(&conn).unwrap();
-        assert_eq!(schema_version(&conn), 23);
+        assert_eq!(schema_version(&conn), latest());
     }
 
     #[test]
@@ -1107,7 +1158,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -1318,7 +1369,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -1345,7 +1396,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -1500,7 +1551,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -1707,7 +1758,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -1803,7 +1854,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -1922,7 +1973,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -2050,7 +2101,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -2071,7 +2122,7 @@ mod tests {
         let version: i32 = conn
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, latest());
     }
 
     #[test]
@@ -2204,7 +2255,7 @@ mod tests {
 
         // 残りのマイグレーション（v17）を適用
         apply_migrations(&conn, MIGRATIONS).unwrap();
-        assert_eq!(schema_version(&conn), 23);
+        assert_eq!(schema_version(&conn), latest());
 
         let trigger_count: i32 = conn
             .query_row(
@@ -2276,6 +2327,46 @@ mod tests {
         );
     }
 
+    /// v25: 既存のダイジェストは生成時の送信ポリシーが分からないので stale にする
+    #[test]
+    fn test_migration_v25_marks_existing_digests_stale() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let upto_v23: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v <= 23)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &upto_v23).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+                 VALUES ('acc1', 'T', 't@e.com', 'i', 's', 'plain', 'other');
+             INSERT INTO projects (id, account_id, name) VALUES ('p1', 'acc1', 'A'), ('p2', 'acc1', 'B');
+             INSERT INTO project_contexts (project_id, cached_context, inventory_hash)
+                 VALUES ('p1', 'ダイジェスト', 'ih');
+             INSERT INTO project_contexts (project_id, cached_context) VALUES ('p2', 'ノートのみ');",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let policy = |id: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT digest_policy FROM project_contexts WHERE project_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(policy("p1").as_deref(), Some("stale"));
+        assert_eq!(
+            policy("p2"),
+            None,
+            "ディレクトリ由来のダイジェストが無い案件は対象外"
+        );
+    }
+
     /// v23 適用前の DB（v22 まで）にも後から索引を張れること
     #[test]
     fn test_migration_v23_applies_on_existing_db() {
@@ -2308,7 +2399,7 @@ mod tests {
         .unwrap();
 
         apply_migrations(&conn, MIGRATIONS).unwrap();
-        assert_eq!(get_schema_version(&conn).unwrap(), 23);
+        assert_eq!(get_schema_version(&conn).unwrap(), latest());
 
         let count: i64 = conn
             .query_row(
@@ -2319,6 +2410,94 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1, "既存の未読行は索引追加後も引ける");
+    }
+
+    #[test]
+    fn test_migration_v26_adds_body_omitted_defaulting_to_false() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let before: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v < 26)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &before).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('a1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr,
+                                subject, date, uid, fetched_at, is_read)
+             VALUES ('m1', 'a1', 'INBOX', '<m1@e.com>', 'a@e.com', 'b@e.com',
+                     'S', '2026-07-20T10:00:00Z', 1, 'x', 0)",
+            [],
+        )
+        .unwrap();
+
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+
+        // 既存行は本文を取得済みとみなす（修正前のヘッダのみの行は区別できない）
+        let omitted: bool = conn
+            .query_row("SELECT body_omitted FROM mails WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!omitted);
+    }
+
+    #[test]
+    fn test_migration_v24_normalizes_mail_dates_to_utc() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let upto_v23: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v <= 23)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &upto_v23).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('a1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        let cases = [
+            // 受信メール（元のオフセットのまま）
+            ("m1", "2026-04-13T10:00:00+09:00", "2026-04-13T01:00:00Z"),
+            ("m2", "2026-04-12T20:00:00-05:00", "2026-04-13T01:00:00Z"),
+            // 送信メール（chrono の to_rfc3339。ナノ秒付き）
+            (
+                "m3",
+                "2026-04-13T01:30:00.123456789+00:00",
+                "2026-04-13T01:30:00Z",
+            ),
+            ("m4", "2026-04-13T01:00:00Z", "2026-04-13T01:00:00Z"),
+            // 読めない値は書き換えない（並びが変わるだけで情報は失わない）
+            ("m5", "not a date", "not a date"),
+        ];
+        for (i, (id, date, _)) in cases.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr,
+                                    subject, date, uid, fetched_at, is_read)
+                 VALUES (?1, 'a1', 'INBOX', ?2, 'a@e.com', 'b@e.com', 'S', ?3, ?4, 'x', 0)",
+                rusqlite::params![id, format!("<{id}@e.com>"), date, i as i64 + 1],
+            )
+            .unwrap();
+        }
+
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+
+        for (id, _, expected) in cases {
+            let date: String = conn
+                .query_row("SELECT date FROM mails WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(date, expected, "{id}");
+        }
     }
 
     /// AI の全判断を記録するログ。破棄された低確信 assign も残すため、

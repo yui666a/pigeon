@@ -42,6 +42,13 @@ function setupInvoke(
 describe("CloudSettingsDialog", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it("ツリーのチェックボックスはパスを aria-label に持つ", async () => {
+    setupInvoke();
+    render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
+    expect(await screen.findByRole("checkbox", { name: "香盤表.md" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "図面" })).toBeInTheDocument();
+  });
+
   it("renders file tree with all checkboxes off by default (deny by default)", async () => {
     setupInvoke();
     render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
@@ -104,7 +111,7 @@ describe("CloudSettingsDialog", () => {
   it("shows the local-LLM notice", async () => {
     setupInvoke();
     render(<CloudSettingsDialog project={project} directory={directory} onClose={vi.fn()} />);
-    expect(await screen.findByText(/ローカルLLM/)).toBeInTheDocument();
+    expect(await screen.findByText(/このマシン内で推論する Ollama を使っている間は/)).toBeInTheDocument();
   });
 
   it("re-syncs rules from the backend even when set_cloud_rule fails (display must never diverge from actual rules)", async () => {

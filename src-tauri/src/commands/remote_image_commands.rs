@@ -45,14 +45,16 @@ fn validate_image_url(url_str: &str) -> Result<reqwest::Url, AppError> {
             }
         }
         url::Host::Ipv6(ip) => {
-            if ip.is_loopback() || ip.is_unspecified() {
+            if !is_public_ipv6(ip) {
                 return Err(AppError::Validation(format!(
                     "image url points to non-public address: {ip}"
                 )));
             }
         }
         url::Host::Domain(domain) => {
-            if domain.eq_ignore_ascii_case("localhost") {
+            // *.localhost もループバックに解決される（RFC 6761）。末尾のドットは同じ名前
+            let name = domain.trim_end_matches('.').to_ascii_lowercase();
+            if name == "localhost" || name.ends_with(".localhost") {
                 return Err(AppError::Validation("image url points to localhost".into()));
             }
         }
@@ -60,13 +62,47 @@ fn validate_image_url(url_str: &str) -> Result<reqwest::Url, AppError> {
     Ok(url)
 }
 
-/// IPv4 が公開アドレスか（private/loopback/link-local/unspecified/broadcast を除外）。
+/// IPv4 が公開アドレスか（private/loopback/link-local/unspecified/broadcast/
+/// multicast、0.0.0.0/8、CGNAT の 100.64.0.0/10 を除外）。
 fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
     !(ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_unspecified()
-        || ip.is_broadcast())
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b)))
+}
+
+/// IPv6 が公開アドレスか。IPv4 を埋め込む形（射影 ::ffff:a.b.c.d・互換 ::a.b.c.d・
+/// NAT64 64:ff9b::/96）は埋め込まれた IPv4 で判定し、loopback/unspecified/multicast、
+/// ULA（fc00::/7）、リンクローカル（fe80::/10）、6to4（2002::/16）を除外する。
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let std::net::IpAddr::V4(v4) = ip.to_canonical() {
+        return is_public_ipv4(v4);
+    }
+    let seg = ip.segments();
+    let embedded_v4 = || {
+        let [.., a, b, c, d] = ip.octets();
+        std::net::Ipv4Addr::new(a, b, c, d)
+    };
+    // IPv4 互換 ::a.b.c.d（::/96）と NAT64 64:ff9b::/96 は下位 32bit の IPv4 で判定する。
+    // :: と ::1 は下の unspecified / loopback で弾く
+    let ipv4_compatible = seg[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback();
+    let nat64 = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    if ipv4_compatible || nat64 {
+        return is_public_ipv4(embedded_v4());
+    }
+    let first = seg[0];
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+        // 6to4（廃止済み）は IPv4 を埋め込んで中継させる。画像取得で正当に使う場面が無い
+        || first == 0x2002)
 }
 
 /// Content-Type が data URI に安全に埋め込める画像型か検証する。
@@ -221,6 +257,57 @@ mod tests {
         ] {
             assert!(validate_image_url(url).is_err(), "{url} should be rejected");
         }
+    }
+
+    #[test]
+    fn test_rejects_non_public_ipv6_and_ipv4_ranges() {
+        for url in [
+            "http://[::ffff:127.0.0.1]/a.png", // IPv4 射影（ループバック）
+            "http://[::ffff:10.0.0.1]/a.png",  // IPv4 射影（プライベート）
+            "http://[::]/a.png",
+            "http://[fc00::1]/a.png",      // ULA
+            "http://[fd12:3456::1]/a.png", // ULA
+            "http://[fe80::1]/a.png",      // リンクローカル
+            "http://[ff02::1]/a.png",      // マルチキャスト
+            "http://100.64.0.1/a.png",     // CGNAT 共有アドレス
+            "http://0.1.2.3/a.png",        // 0.0.0.0/8
+            "http://224.0.0.1/a.png",      // マルチキャスト
+        ] {
+            assert!(validate_image_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_rejects_ipv6_forms_that_embed_an_ipv4_address() {
+        // IPv4 互換 ::a.b.c.d・NAT64 64:ff9b::/96・6to4 2002::/16 は IPv4 を埋め込む。
+        // NAT64 環境ではゲートウェイ経由で内部の IPv4 に届く
+        for url in [
+            "http://[::127.0.0.1]/a.png",
+            "http://[::10.0.0.1]/a.png",
+            "http://[64:ff9b::7f00:1]/a.png",
+            "http://[64:ff9b::a00:1]/a.png",
+            "http://[2002:7f00:1::]/a.png",
+        ] {
+            assert!(validate_image_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_rejects_localhost_subdomains() {
+        // *.localhost はループバックに解決される（RFC 6761）
+        for url in [
+            "http://foo.localhost/a.png",
+            "http://A.LocalHost/a.png",
+            "http://localhost./a.png",
+        ] {
+            assert!(validate_image_url(url).is_err(), "{url} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_allows_public_ipv6() {
+        assert!(validate_image_url("https://[2606:4700:4700::1111]/a.png").is_ok());
+        assert!(validate_image_url("https://notlocalhost.example/a.png").is_ok());
     }
 
     // --- validate_image_content_type ---

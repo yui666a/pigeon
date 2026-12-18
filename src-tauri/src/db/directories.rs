@@ -39,6 +39,14 @@ pub fn link_directory(
          VALUES (?1, ?2, ?3, TRUE)",
         params![id, project_id, path],
     )?;
+    // 外部編集の検知に使う同期の記録（context_hash）は前のディレクトリのファイルの
+    // ものなので消す。残すと新しいディレクトリの既存ファイルが外部編集に見え、
+    // アプリで書いたノートを置き換えてしまう
+    tx.execute(
+        "UPDATE project_contexts SET context_hash = NULL WHERE project_id = ?1",
+        params![project_id],
+    )?;
+    crate::db::project_contexts::mark_digest_stale(&tx, project_id)?;
     let dir = tx
         .query_row(
             &format!(
@@ -70,10 +78,14 @@ pub fn get_directory_by_project(
 }
 
 pub fn unlink_directory(conn: &Connection, project_id: &str) -> Result<(), AppError> {
-    conn.execute(
+    // 許可ルールは CASCADE で消えるので、ダイジェストもクラウドへ注入しない
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "DELETE FROM project_directories WHERE project_id = ?1",
         params![project_id],
     )?;
+    crate::db::project_contexts::mark_digest_stale(&tx, project_id)?;
+    tx.commit()?;
     Ok(())
 }
 

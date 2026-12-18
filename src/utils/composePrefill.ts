@@ -19,17 +19,41 @@ const EMPTY_PREFILL: ComposePrefill = {
   body: "",
 };
 
-/** カンマ区切りの宛先文字列を配列へ分割する（trim・空要素除去） */
+/**
+ * カンマ区切りの宛先文字列を配列へ分割する（trim・空要素除去）。
+ * 表示名の quoted-string（`"Doe, John" <j@x>`）と `<...>` の中のカンマでは分割しない
+ */
 export function splitRecipients(value: string): string[] {
-  return value
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  const parts: string[] = [];
+  let current = "";
+  let inQuote = false;
+  let inAngle = false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (inQuote && c === "\\" && i + 1 < value.length) {
+      current += c + value[++i];
+      continue;
+    }
+    if (c === '"' && !inAngle) inQuote = !inQuote;
+    else if (c === "<" && !inQuote) inAngle = true;
+    else if (c === ">" && !inQuote) inAngle = false;
+    else if (c === "," && !inQuote && !inAngle) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += c;
+  }
+  parts.push(current);
+  return parts.map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
-/** "Name <a@b.com>" 形式にも対応してメールアドレス部分を小文字で取り出す */
+/**
+ * "Name <a@b.com>" 形式にも対応してメールアドレス部分を小文字で取り出す。
+ * 表示名の quoted-string の中の `<...>` を拾わないよう、末尾の `<...>` だけを見る
+ */
 function emailOf(addr: string): string {
-  const match = addr.match(/<([^>]+)>/);
+  const match = addr.match(/<([^<>]+)>\s*$/);
   return (match ? match[1] : addr).trim().toLowerCase();
 }
 

@@ -60,6 +60,8 @@ pub fn make_mail(id: &str, message_id: &str, subject: &str, date: &str) -> Mail 
         uid_confirmed: true,
         assigned_by: None,
         confidence: None,
+        assigned_project_id: None,
+        body_omitted: false,
     }
 }
 

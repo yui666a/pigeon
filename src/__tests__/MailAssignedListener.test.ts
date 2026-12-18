@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { useMailStore } from "../stores/mailStore";
 import { useProjectStore } from "../stores/projectStore";
+import { useUiStore } from "../stores/uiStore";
 import type { Mail } from "../types/mail";
 
 function makeMail(id: string): Mail {
@@ -37,6 +38,7 @@ describe("handleMailAssigned", () => {
       fetchThreadsByProject,
     });
     useProjectStore.setState({ selectedProjectId: "p1" });
+    useUiStore.setState({ viewMode: "project" });
 
     useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p1" });
 
@@ -51,6 +53,17 @@ describe("handleMailAssigned", () => {
       fetchThreadsByProject,
     });
     useProjectStore.setState({ selectedProjectId: "other" });
+
+    useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p1" });
+
+    expect(fetchThreadsByProject).not.toHaveBeenCalled();
+  });
+
+  it("案件ビュー以外では、直前に選んだ案件が割り当て先でも一覧を差し替えない", () => {
+    const fetchThreadsByProject = vi.fn().mockResolvedValue(undefined);
+    useMailStore.setState({ unclassifiedMails: [], unclassifiedThreads: [], fetchThreadsByProject });
+    useProjectStore.setState({ selectedProjectId: "p1" });
+    useUiStore.setState({ viewMode: "threads" });
 
     useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p1" });
 

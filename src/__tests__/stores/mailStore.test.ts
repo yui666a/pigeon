@@ -142,6 +142,49 @@ describe("mailStore", () => {
     });
   });
 
+  describe("案件ビュー以外では最後に選んだ案件を参照しない", () => {
+    beforeEach(() => {
+      // 案件ビューを離れても selectedProjectId は残る
+      useProjectStore.setState({ selectedProjectId: "p1" });
+      useUiStore.setState({ viewMode: "threads" });
+      useAccountStore.setState({ selectedAccountId: "acc1" });
+    });
+
+    it("fetchMoreThreads は INBOX の続きを取得する", async () => {
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])], hasMoreThreads: true });
+      mockInvoke.mockResolvedValue({ threads: [], has_more: false });
+      await useMailStore.getState().fetchMoreThreads();
+      expect(mockInvoke).toHaveBeenCalledWith("get_threads", expect.anything());
+      expect(mockInvoke).not.toHaveBeenCalledWith("get_threads_by_project", expect.anything());
+    });
+
+    it("集約表示で子案件への確定は一覧に残し、サブツリー外への修正だけ取り除く", () => {
+      const proj = (id: string, parent: string | null) => ({
+        id, account_id: "acc1", name: id, description: null, color: null,
+        is_archived: false, parent_id: parent, created_at: "", updated_at: "",
+      });
+      useProjectStore.setState({
+        selectedProjectId: "parent",
+        projects: [proj("parent", null), proj("c1", "parent"), proj("c2", "parent"), proj("other", null)],
+      });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+
+      useMailStore.getState().applyAssignmentApproved("m1", "c1");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+      useMailStore.getState().applyAssignmentApproved("m1", "c2");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+      useMailStore.getState().applyAssignmentApproved("m1", "other");
+      expect(useMailStore.getState().threads).toHaveLength(0);
+    });
+
+    it("applyAssignmentApproved は INBOX の一覧からメールを取り除かない", () => {
+      useMailStore.setState({ threads: [makeThread([makeMail("m1")])] });
+      useMailStore.getState().applyAssignmentApproved("m1", "p2");
+      expect(useMailStore.getState().threads).toHaveLength(1);
+    });
+  });
+
   describe("fetchThreads", () => {
     it("sets threads on success", async () => {
       const threads = [
@@ -317,6 +360,106 @@ describe("mailStore", () => {
       useMailStore.getState().selectThread(makeThread([]));
       useMailStore.getState().selectThread(null);
       expect(mockInvoke).not.toHaveBeenCalledWith("mark_read", expect.anything());
+    });
+  });
+
+  describe("アカウント・ビューの世代照合（#412）", () => {
+    type Page = { threads: Thread[]; has_more: boolean };
+    const deferred = () => {
+      let resolve!: (p: Page) => void;
+      const promise = new Promise<Page>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it("表示中でないアカウントの未読数では表示中のバッジを置き換えない", async () => {
+      useAccountStore.setState({ selectedAccountId: "acc1" });
+      useMailStore.setState({ unreadCounts: { by_project: { p1: 3 }, unclassified: 2 } });
+      mockInvoke.mockResolvedValue({ by_project: {}, unclassified: 0 });
+
+      await useMailStore.getState().fetchUnreadCounts("accB");
+
+      expect(useMailStore.getState().unreadCounts).toEqual({ by_project: { p1: 3 }, unclassified: 2 });
+    });
+
+    it("アカウントを切り替えた時点で前アカウントの一覧を空にする（応答待ち・取得失敗でも残さない）", () => {
+      useMailStore.setState({
+        threads: [makeThread([makeMail("a0")])],
+        unclassifiedThreads: [makeThread([makeMail("u0")])],
+        unclassifiedMails: [makeMail("u0")],
+        hasMoreThreads: true,
+        hasMoreUnclassified: true,
+      });
+
+      useAccountStore.setState({ selectedAccountId: "accB" });
+
+      const st = useMailStore.getState();
+      expect(st.threads).toEqual([]);
+      expect(st.unclassifiedThreads).toEqual([]);
+      expect(st.unclassifiedMails).toEqual([]);
+      expect(st.hasMoreThreads).toBe(false);
+      expect(st.hasMoreUnclassified).toBe(false);
+    });
+
+    it("切替前に出した取得の応答は、切替後に返っても一覧へ入れない", async () => {
+      const slow = deferred();
+      mockInvoke.mockReturnValueOnce(slow.promise);
+      const pending = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      useAccountStore.setState({ selectedAccountId: "accB" });
+      slow.resolve({ threads: [makeThread([makeMail("a-late")])], has_more: false });
+      await pending;
+      expect(useMailStore.getState().threads).toEqual([]);
+    });
+
+    it("古い fetchThreads の応答は新しい取得の結果を上書きしない", async () => {
+      const first = deferred();
+      const second = deferred();
+      mockInvoke.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+      const a = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      const b = useMailStore.getState().fetchThreads("acc1", "INBOX");
+      second.resolve({ threads: [makeThread([makeMail("new")])], has_more: false });
+      await b;
+      first.resolve({ threads: [makeThread([makeMail("old")])], has_more: true });
+      await a;
+
+      const ids = useMailStore.getState().threads.flatMap((t) => t.mails.map((m) => m.id));
+      expect(ids).toEqual(["new"]);
+    });
+
+    it("続きの読み込み中に一覧が取り直されたら、件数が同じでも追記しない", async () => {
+      const full = Array.from({ length: 2 }, (_, i) => makeThread([makeMail(`a${i}`)]));
+      useMailStore.setState({ threads: full, hasMoreThreads: true });
+      const more = deferred();
+      mockInvoke.mockReturnValueOnce(more.promise);
+      const pending = useMailStore.getState().fetchMoreThreads();
+      // 別アカウントへ切替わり、同じ件数の先頭ページで置き換わる
+      mockInvoke.mockResolvedValueOnce({
+        threads: [makeThread([makeMail("b0")]), makeThread([makeMail("b1")])],
+        has_more: true,
+      });
+      await useMailStore.getState().fetchThreads("accB", "INBOX");
+      more.resolve({ threads: [makeThread([makeMail("a-more")])], has_more: false });
+      await pending;
+
+      const ids = useMailStore.getState().threads.flatMap((t) => t.mails.map((m) => m.id));
+      expect(ids).toEqual(["b0", "b1"]);
+    });
+
+    it("続きの未分類の応答は、取り直し後なら追記しない", async () => {
+      useMailStore.setState({
+        unclassifiedThreads: [makeThread([makeMail("u0")])],
+        hasMoreUnclassified: true,
+      });
+      const more = deferred();
+      mockInvoke.mockReturnValueOnce(more.promise);
+      const pending = useMailStore.getState().fetchMoreUnclassified("acc1");
+      mockInvoke.mockResolvedValueOnce({ threads: [makeThread([makeMail("v0")])], has_more: true });
+      await useMailStore.getState().fetchUnclassified("accB");
+      more.resolve({ threads: [makeThread([makeMail("u-more")])], has_more: false });
+      await pending;
+
+      const ids = useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails.map((m) => m.id));
+      expect(ids).toEqual(["v0"]);
     });
   });
 

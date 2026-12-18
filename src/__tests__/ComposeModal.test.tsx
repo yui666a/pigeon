@@ -1,5 +1,6 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { ComposeModal } from "../components/compose/ComposeModal";
 import { useComposeStore } from "../stores/composeStore";
 import { useAccountStore } from "../stores/accountStore";
@@ -11,10 +12,9 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 const mockOpen = vi.fn();
-const mockAsk = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: (...args: unknown[]) => mockOpen(...args),
-  ask: (...args: unknown[]) => mockAsk(...args),
+  ask: vi.fn(),
 }));
 
 function makeAccount(): Account {
@@ -73,7 +73,7 @@ describe("ComposeModal", () => {
     expect(screen.getByLabelText("本文")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "送信" })).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "キャンセル" }),
+      screen.getByRole("button", { name: "破棄" }),
     ).toBeInTheDocument();
   });
 
@@ -85,12 +85,12 @@ describe("ComposeModal", () => {
   });
 
   it("送信結果が不明なときの再送は確認で取り消せる", async () => {
-    mockAsk.mockResolvedValue(false);
+    vi.mocked(ask).mockResolvedValue(false);
     useComposeStore.setState({ isOpen: true, outcomeUnknown: true, to: "a@ex.com" });
     render(<ComposeModal />);
 
     fireEvent.click(screen.getByRole("button", { name: "再送" }));
-    await vi.waitFor(() => expect(mockAsk).toHaveBeenCalled());
+    await vi.waitFor(() => expect(vi.mocked(ask)).toHaveBeenCalled());
     await Promise.resolve();
 
     expect(mockInvoke).not.toHaveBeenCalledWith("send_mail", expect.anything());
@@ -255,25 +255,36 @@ describe("ComposeModal", () => {
     expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
   });
 
-  it("closes when キャンセル is clicked", async () => {
-    mockInvoke.mockResolvedValue({
-      id: "draft-1",
-      account_id: "acc1",
-      to_addr: "a@ex.com",
-      cc_addr: "",
-      bcc_addr: "",
-      subject: "",
-      body_text: "",
-      in_reply_to: null,
-      created_at: "2026-07-13T00:00:00Z",
-      updated_at: "2026-07-13T00:00:00Z",
-    });
+  it("破棄は確認のうえ下書きを保存せずに閉じる", async () => {
+    vi.mocked(ask).mockResolvedValue(true);
     useComposeStore.setState({ isOpen: true, to: "a@ex.com" });
     render(<ComposeModal />);
-    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    fireEvent.click(screen.getByRole("button", { name: "破棄" }));
     await vi.waitFor(() => {
       expect(useComposeStore.getState().isOpen).toBe(false);
     });
     expect(useComposeStore.getState().to).toBe("");
+    expect(mockInvoke).not.toHaveBeenCalledWith("save_draft", expect.anything());
+  });
+
+  it("IME 変換中の Esc では閉じない", async () => {
+    useComposeStore.setState({ isOpen: true, to: "a@ex.com" });
+    render(<ComposeModal />);
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(document, { key: "Escape", keyCode: 229 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(useComposeStore.getState().isOpen).toBe(true);
+  });
+
+  it("下書き保存に失敗したら ✕ で閉じても入力を残す", async () => {
+    mockInvoke.mockRejectedValue("save failed");
+    useComposeStore.setState({ isOpen: true, to: "a@ex.com" });
+    render(<ComposeModal />);
+    fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+    await vi.waitFor(() => expect(mockInvoke).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(useComposeStore.getState().isOpen).toBe(true);
+    expect(useComposeStore.getState().to).toBe("a@ex.com");
   });
 });

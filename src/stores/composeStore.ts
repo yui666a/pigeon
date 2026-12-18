@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { ask } from "@tauri-apps/plugin-dialog";
 import type { Draft, Mail, SendMailRequest } from "../types/mail";
 import type { ComposeAttachment, ComposeMode } from "../types/compose";
 import { mailApi } from "../api/mailApi";
@@ -23,6 +24,8 @@ interface ComposeState {
   subject: string;
   body: string;
   sending: boolean;
+  /** 閉じる処理（確認・下書き保存）の実行中。送信・破棄・再度の閉じるを受け付けない */
+  closing: boolean;
   /** 本文形式。rich のとき body は HTML、plain のときプレーンテキスト */
   format: ComposeFormat;
   /** 添付ファイル（送信時にパスを Rust へ渡す） */
@@ -35,7 +38,10 @@ interface ComposeState {
   draftId: string | null;
   openCompose: (mode: ComposeMode, sourceMail?: Mail | null) => void;
   openComposeFromDraft: (draft: Draft) => void;
+  /** 下書きとして保存して閉じる。保存に失敗したら閉じず入力を保持する */
   closeCompose: () => Promise<void>;
+  /** 下書きを保存せずに閉じる。入力があれば確認する */
+  discardCompose: () => Promise<void>;
   setField: (field: ComposeField, value: string) => void;
   /** 本文形式を切り替える（rich⇔plain で body の表現を相互変換する） */
   setFormat: (format: ComposeFormat) => void;
@@ -74,6 +80,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   ...EMPTY_FIELDS,
   format: getDefaultComposeFormat(),
   sending: false,
+  closing: false,
 
   openCompose: (mode, sourceMail = null) => {
     // 返信・転送は元メールのアカウントから送る。見つからないときに選択中へ
@@ -116,31 +123,74 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
   },
 
   closeCompose: async () => {
-    const account = findAccount(get().accountId);
-    const { to, cc, bcc, subject, body, format, replyToMailId, draftId } = get();
-    const hasInput = [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
+    // Esc 連打などで下書き保存が並走すると、draftId 確定前に二重保存されて下書きが重複する
+    if (get().closing || get().sending) return;
+    set({ closing: true });
+    try {
+      const account = findAccount(get().accountId);
+      const { to, cc, bcc, subject, body, format, replyToMailId, draftId, attachments } = get();
+      const hasInput = [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
 
-    if (account && hasInput) {
-      // v1: 下書きはプレーンで保存する（drafts テーブルは body_text のみ）。
-      // リッチ本文は plain に落として保存する
-      const bodyForDraft = format === "rich" ? htmlToPlain(body) : body;
-      const saved = await useDraftStore.getState().saveDraft({
-        id: draftId,
-        account_id: account.id,
-        to_addr: to,
-        cc_addr: cc,
-        bcc_addr: bcc,
-        subject,
-        body_text: bodyForDraft,
-        in_reply_to: replyToMailId,
-      });
-      // 保存失敗時（saved === null）は draftId を維持し、次回クローズ時に再試行させる
-      if (saved) {
-        set({ draftId: saved.id });
+      // 送信元が解決できないと下書きを保存できない。黙って閉じると入力が消えるため、
+      // 閉じずに知らせる（出口は確認つきの「破棄」）
+      if (!account && hasInput) {
+        useErrorStore
+          .getState()
+          .addError(
+            "送信元アカウントがないため下書きを保存できません。破棄して閉じるか、内容をコピーしてください",
+          );
+        return;
       }
-    }
 
-    set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
+      // 下書きには添付が保存されないため、添付があるまま閉じるときは明示的に確認する
+      if (attachments.length > 0) {
+        const ok = await ask(
+          "添付ファイルは下書きに保存されず、閉じると失われます。閉じますか？",
+          { kind: "warning" },
+        );
+        if (!ok) return;
+      }
+
+      if (account && hasInput) {
+        // v1: 下書きはプレーンで保存する（drafts テーブルは body_text のみ）。
+        // リッチ本文は plain に落として保存する
+        const bodyForDraft = format === "rich" ? htmlToPlain(body) : body;
+        const saved = await useDraftStore.getState().saveDraft({
+          id: draftId,
+          account_id: account.id,
+          to_addr: to,
+          cc_addr: cc,
+          bcc_addr: bcc,
+          subject,
+          body_text: bodyForDraft,
+          in_reply_to: replyToMailId,
+        });
+        // 保存失敗時（saved === null）は閉じない。閉じると入力が失われる（トーストは通知済み）
+        if (!saved) return;
+      }
+
+      set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
+    } finally {
+      set({ closing: false });
+    }
+  },
+
+  discardCompose: async () => {
+    if (get().closing || get().sending) return;
+    set({ closing: true });
+    try {
+      const { to, cc, bcc, subject, body, attachments } = get();
+      const hasInput =
+        attachments.length > 0 ||
+        [to, cc, bcc, subject, body].some((v) => v.trim().length > 0);
+      if (hasInput) {
+        const ok = await ask("入力内容を破棄しますか？", { kind: "warning" });
+        if (!ok) return;
+      }
+      set({ isOpen: false, sending: false, ...EMPTY_FIELDS });
+    } finally {
+      set({ closing: false });
+    }
   },
 
   setField: (field, value) => set({ [field]: value }),
@@ -168,7 +218,7 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
 
   send: async () => {
     const account = findAccount(get().accountId);
-    if (!account || get().sending) return;
+    if (!account || get().sending || get().closing) return;
 
     const { to, cc, bcc, subject, body, format, attachments, replyToMailId, draftId } =
       get();

@@ -25,6 +25,8 @@ pub struct ClassifierParams<'a> {
     pub provider: &'a str,
     pub ollama_endpoint: &'a str,
     pub ollama_model: &'a str,
+    /// None なら `ollama::DEFAULT_NUM_CTX`。
+    pub ollama_num_ctx: Option<u32>,
     pub claude_model: &'a str,
     pub claude_api_key: Option<&'a str>,
     pub vertex_project_id: &'a str,
@@ -33,23 +35,6 @@ pub struct ClassifierParams<'a> {
     pub vertex_sa_json: Option<&'a str>,
     /// Gemini on Vertex 用モデル。project_id/location/SA JSON は Claude Vertex と共通。
     pub gemini_model: &'a str,
-}
-
-/// クラウド送信になるプロバイダかどうかの唯一の判定点。
-///
-/// `allow_cloud_context` 等の送信可否ポリシーを適用するか（= cloud フラグ）は
-/// 必ずこの関数で判定する。プロバイダ名は `build_classifier_from_params` の
-/// match と対で保守すること。未知のプロバイダはクラウド扱い（誤ってローカル
-/// 扱いにして未許可コンテキストを送るより、送らない側に倒すフェイルセーフ）。
-pub fn is_cloud_provider(provider: &str) -> bool {
-    provider != "ollama"
-}
-
-/// 保存済み設定（`llm_provider`）からクラウド送信可否を判定する。
-/// 分類・rescan・起動時スキャンの全経路がこれを使う。
-pub fn is_cloud_provider_configured(conn: &Connection) -> Result<bool, AppError> {
-    let provider = settings::get_or_default(conn, "llm_provider", "ollama")?;
-    Ok(is_cloud_provider(&provider))
 }
 
 /// 保存済み設定からプロバイダを判定し、対応する Classifier を構築する。
@@ -62,6 +47,11 @@ pub fn build_classifier(
     let ollama_endpoint =
         settings::get_or_default(conn, "ollama_endpoint", "http://localhost:11434")?;
     let ollama_model = settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?;
+    let ollama_num_ctx = settings::get_u32_or(
+        conn,
+        "ollama_num_ctx",
+        crate::classifier::ollama::DEFAULT_NUM_CTX,
+    )?;
     let claude_model = settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?;
     let vertex_project_id = settings::get_or_default(conn, "vertex_project_id", "")?;
     let vertex_location =
@@ -74,6 +64,7 @@ pub fn build_classifier(
             provider: &provider,
             ollama_endpoint: &ollama_endpoint,
             ollama_model: &ollama_model,
+            ollama_num_ctx: Some(ollama_num_ctx),
             claude_model: &claude_model,
             claude_api_key: None,
             vertex_project_id: &vertex_project_id,
@@ -100,10 +91,13 @@ pub fn build_classifier_from_params(
     secure_store: &SecureStore,
 ) -> Result<Box<dyn LlmClassifier>, AppError> {
     match params.provider {
-        "ollama" => Ok(Box::new(OllamaClassifier::new(
-            params.ollama_endpoint,
-            params.ollama_model,
-        )?)),
+        "ollama" => Ok(Box::new(
+            OllamaClassifier::new(params.ollama_endpoint, params.ollama_model)?.with_num_ctx(
+                params
+                    .ollama_num_ctx
+                    .unwrap_or(crate::classifier::ollama::DEFAULT_NUM_CTX),
+            ),
+        )),
         "claude" => {
             let key = resolve_secret(params.claude_api_key, secure_store, CLAUDE_API_KEY)
                 .ok_or_else(|| AppError::MissingApiKey("claude".to_string()))?;
@@ -184,44 +178,11 @@ mod tests {
         assert!(build_classifier(&conn, &store).is_ok());
     }
 
-    // --- is_cloud_provider: クラウド送信可否ポリシーの唯一の判定点 ---
-
     #[test]
-    fn test_is_cloud_provider_ollama_is_local() {
-        assert!(!is_cloud_provider("ollama"));
-    }
-
-    #[test]
-    fn test_is_cloud_provider_cloud_providers_are_cloud() {
-        // Anthropic 直 API だけでなく Vertex 系もクラウド送信
-        assert!(is_cloud_provider("claude"));
-        assert!(is_cloud_provider("claude_vertex"));
-        assert!(is_cloud_provider("gemini_vertex"));
-    }
-
-    #[test]
-    fn test_is_cloud_provider_unknown_is_cloud() {
-        // 未知のプロバイダはクラウド扱い（フェイルセーフ: 誤ってローカル扱いに
-        // して未許可コンテキストを送るより、送らない側に倒す）
-        assert!(is_cloud_provider("openai"));
-    }
-
-    #[test]
-    fn test_is_cloud_provider_configured_reads_settings() {
-        let (conn, _store) = setup();
-        // デフォルト（ollama）はローカル
-        assert!(!is_cloud_provider_configured(&conn).unwrap());
-
-        for provider in ["claude", "claude_vertex", "gemini_vertex"] {
-            settings::set(&conn, "llm_provider", provider).unwrap();
-            assert!(
-                is_cloud_provider_configured(&conn).unwrap(),
-                "{provider} はクラウド判定になること"
-            );
-        }
-
-        settings::set(&conn, "llm_provider", "ollama").unwrap();
-        assert!(!is_cloud_provider_configured(&conn).unwrap());
+    fn test_saved_remote_ollama_endpoint_builds_cloud_classifier() {
+        let (conn, store) = setup();
+        settings::set(&conn, "ollama_endpoint", "http://192.168.1.10:11434").unwrap();
+        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
     }
 
     #[test]
@@ -240,7 +201,9 @@ mod tests {
         let (conn, store) = setup();
         settings::set(&conn, "llm_provider", "claude").unwrap();
         store.insert("claude_api_key", b"sk-ant-xxx").unwrap();
-        assert!(build_classifier(&conn, &store).is_ok());
+        let classifier = build_classifier(&conn, &store).unwrap();
+        // ローカル判定を持たない生成器は既定でクラウド（ADR 0002 フェイルクローズ）
+        assert!(classifier.is_cloud());
     }
 
     #[test]
@@ -284,6 +247,7 @@ mod tests {
             provider,
             ollama_endpoint: "http://localhost:11434",
             ollama_model: "llama3.1:8b",
+            ollama_num_ctx: None,
             claude_model: "claude-haiku-4-5",
             claude_api_key,
             vertex_project_id,
@@ -423,7 +387,7 @@ mod tests {
         store
             .insert("vertex_sa_json", test_sa_json().as_bytes())
             .unwrap();
-        assert!(build_classifier(&conn, &store).is_ok());
+        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
     }
 
     // --- gemini_vertex（SA/project/location は claude_vertex と共通、モデルのみ別）---
@@ -476,6 +440,6 @@ mod tests {
         store
             .insert("vertex_sa_json", test_sa_json().as_bytes())
             .unwrap();
-        assert!(build_classifier(&conn, &store).is_ok());
+        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
     }
 }

@@ -92,6 +92,7 @@ build_classifier(conn, secure_store):
 | `llm_provider` | 新規 | `ollama` | `ollama` / `claude` / `openai` |
 | `ollama_endpoint` | 既存 | `http://localhost:11434` | Ollamaエンドポイント |
 | `ollama_model` | 既存 | `llama3.1:8b` | Ollamaモデル |
+| `ollama_num_ctx` | 追加 | `32768` | chat に渡す `options.num_ctx`。Ollama の既定（VRAM 24GiB 未満で 4096）ではプロンプトが黙って切り詰められるため必ず渡す。応答の `prompt_eval_count` が num_ctx に達していれば切り詰めの可能性をログに残す。2048 未満は既定値に戻す。画面には出さない |
 | `claude_model` | 新規 | `claude-haiku-4-5` | Claudeモデル（自由入力で上書き） |
 | `openai_model` | 新規 | `gpt-4o` | 将来用（口だけ） |
 
@@ -173,6 +174,8 @@ claude_api_key_set: bool   // キー本体ではなく登録有無のみ
 - **プロバイダ選択**（ラジオ）: Ollama / Claude / ChatGPT
   - ChatGPT は選択肢として表示するが disabled + 「未対応（今後対応予定）」表示。
 - **Ollama 選択時**: エンドポイント入力・モデル入力（既存デフォルト値をプレースホルダ表示）。
+  - 送信先がこのマシンの外（エンドポイントが loopback 以外、またはクラウドモデル）なら警告バナーを出す。クラウドLLMと同じ送信範囲になり、ローカル以外のエンドポイントでは埋め込み（意味検索）を実行しない（判定は ADR 0002）。
+  - クラウドモデルを `ollama cp` で別名にすると判定できない旨の注意を常に出す。
 - **Claude 選択時**:
   - APIキー入力（`type="password"`）。登録済みなら `••••••••` プレースホルダを表示し、空のまま保存すれば既存キー維持。
   - モデル自由入力欄（placeholder `claude-haiku-4-5`）。

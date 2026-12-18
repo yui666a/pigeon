@@ -272,7 +272,8 @@ pub fn archive_project(conn: &Connection, id: &str) -> Result<(), AppError> {
 /// Build ProjectSummary list for LLM classification context.
 ///
 /// `for_cloud=true` のときは allow_cloud_context が付いた案件のみ context を注入する
-/// （スペック§5不変条件2）。Ollama（ローカル）は false で全案件注入。
+/// （スペック§5不変条件2）。ダイジェストがクラウドで作られていない（未許可ファイルを
+/// 含みうる）案件は、ユーザーのノート（user_md）だけを注入する（ADR 0002 §3）。Ollama（ローカル）は false で全案件注入。
 pub fn build_project_summaries(
     conn: &Connection,
     account_id: &str,
@@ -315,10 +316,29 @@ pub fn build_project_summaries(
     for p in projs {
         let recent_subjects = assignments::get_recent_subjects(conn, &p.id, 10)?;
         let top_senders = assignments::get_top_senders(conn, &p.id, 5)?;
-        let context = crate::db::project_contexts::get_context(conn, &p.id)?
-            .filter(|c| !for_cloud || c.allow_cloud_context)
-            .and_then(|c| c.cached_context)
-            .map(|c| c.chars().take(800).collect::<String>());
+        let context = match crate::db::project_contexts::get_context(conn, &p.id)? {
+            None => None,
+            Some(c) if !for_cloud => c.cached_context,
+            Some(c) if !c.allow_cloud_context => None,
+            Some(c)
+                if crate::db::project_contexts::digest_is_cloud_safe(
+                    c.digest_policy.as_deref(),
+                ) =>
+            {
+                c.cached_context
+            }
+            // ダイジェストがクラウド向けでないときは、ユーザーが書いたノートだけを送る
+            Some(_) => crate::db::project_notes::get_note(conn, &p.id)?
+                .map(|n| n.user_md)
+                .filter(|u| !u.trim().is_empty())
+                .map(|u| {
+                    crate::project_context::context_file::build_cached_context(
+                        &u,
+                        crate::project_context::context_file::MAX_CACHED_CONTEXT_CHARS,
+                    )
+                }),
+        }
+        .map(|c| c.chars().take(800).collect::<String>());
         summaries.push(ProjectSummary {
             path: path_of(&p.id),
             id: p.id,
@@ -459,12 +479,81 @@ pub fn merge_projects(
         params![target_id, source_id],
     )?;
 
+    // 削除すると FK CASCADE で消えるデータのうち、ユーザーが書いた/設定したものは
+    // 統合先へ引き継ぐ。AI 要約・その履歴・コンテキストは派生データで、統合先の
+    // 再生成/再スキャンで作り直せるため引き継がない
+    carry_over_note(&tx, &source.name, source_id, target_id)?;
+    carry_over_directories(&tx, source_id, target_id)?;
+
     // Delete the source project (no cascade issues since assignments and children were moved)
     tx.execute("DELETE FROM projects WHERE id = ?1", params![source_id])?;
 
     tx.commit()?;
 
     Ok(count)
+}
+
+/// 統合元の手書きノートを、統合先ノートの末尾に `## 統合元: <案件名>` 見出し付きで追記する。
+/// 統合元のノートが空なら何もしない（統合先に空ノート行を作らない）。
+fn carry_over_note(
+    conn: &Connection,
+    source_name: &str,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(), AppError> {
+    let source_md = match crate::db::project_notes::get_note(conn, source_id)? {
+        Some(n) if !n.user_md.trim().is_empty() => n.user_md,
+        _ => return Ok(()),
+    };
+    // 改行を含む案件名が見出しを壊さないよう空白にする
+    let heading_name = source_name.replace(['\n', '\r'], " ");
+    let section = format!("## 統合元: {heading_name}\n\n{source_md}");
+    let merged = match crate::db::project_notes::get_note(conn, target_id)? {
+        Some(n) if !n.user_md.trim().is_empty() => format!("{}\n\n{section}", n.user_md),
+        _ => section,
+    };
+    crate::db::project_notes::upsert_user_md(conn, target_id, &merged)
+}
+
+/// 統合元のディレクトリ連携を、統合先に primary が無いときだけ統合先へ付け替える。
+/// 統合先が既に primary を持つなら付け替えず連携を解除する（削除の CASCADE に任せる）。
+/// アプリは primary のみを読む（1 案件 1 ディレクトリ）ため、非 primary で残すと
+/// 画面にも再スキャンにも出ない孤児行になる。
+/// path は UNIQUE なので、統合先と同じパスを持つことは起こらない。
+fn carry_over_directories(
+    conn: &Connection,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(), AppError> {
+    // クラウド送信ルールは統合元のプロジェクト単位ゲート（allow_cloud_context）の下で
+    // 許可されたもの。統合先のゲートが開いていると意図せず有効になるため引き継がず、
+    // 既定の不許可に戻す
+    conn.execute(
+        "DELETE FROM project_cloud_rules WHERE directory_id IN (
+             SELECT id FROM project_directories WHERE project_id = ?1)",
+        params![source_id],
+    )?;
+    let target_has_primary: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_directories WHERE project_id = ?1 AND is_primary = TRUE)",
+        params![target_id],
+        |r| r.get(0),
+    )?;
+    if target_has_primary {
+        return Ok(());
+    }
+    let moved = conn.execute(
+        "UPDATE project_directories SET project_id = ?2 WHERE project_id = ?1",
+        params![source_id, target_id],
+    )?;
+    if moved > 0 {
+        // 統合先に残った過去の同期記録（context_hash）は別ディレクトリのファイルのもの。
+        // 残すと付け替え先の古いファイルが外部編集として取り込まれ、統合後のノートを上書きする
+        conn.execute(
+            "UPDATE project_contexts SET context_hash = NULL WHERE project_id = ?1",
+            params![target_id],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -578,7 +667,7 @@ mod tests {
     fn test_build_project_summaries_includes_cached_context() {
         let conn = setup_db();
         let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
-        crate::db::project_contexts::upsert_generated(&conn, &p.id, "会場: 〇〇ホール", "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "会場: 〇〇ホール", "i")
             .unwrap();
 
         let summaries = build_project_summaries(&conn, "acc1", false).unwrap();
@@ -589,7 +678,7 @@ mod tests {
     fn test_build_project_summaries_cloud_excludes_unallowed_context() {
         let conn = setup_db();
         let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
-        crate::db::project_contexts::upsert_generated(&conn, &p.id, "秘密のコンテキスト", "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "秘密のコンテキスト", "i")
             .unwrap();
         // allow_cloud_context はデフォルト false のまま
 
@@ -603,6 +692,38 @@ mod tests {
         crate::db::project_contexts::set_allow_cloud_context(&conn, &p.id, true).unwrap();
         let summaries = build_project_summaries(&conn, "acc1", true).unwrap();
         assert!(summaries[0].context.is_some());
+    }
+
+    #[test]
+    fn test_build_project_summaries_cloud_injects_only_cloud_generated_digest() {
+        // ローカル LLM で作ったダイジェストは未許可ファイルの内容を含みうるので、
+        // 案件を許可していてもクラウドには注入しない
+        use crate::db::project_contexts::{
+            set_digest_policy, DIGEST_CLOUD, DIGEST_LOCAL, DIGEST_STALE,
+        };
+        let conn = setup_db();
+        let p = insert_project(&conn, &sample_create_req("acc1")).unwrap();
+        crate::db::project_contexts::upsert_generated(&conn, &p.id, "コンテキスト", "i").unwrap();
+        crate::db::project_contexts::set_allow_cloud_context(&conn, &p.id, true).unwrap();
+
+        // ユーザーが書いたノートは許可した案件なら常に注入し、止めるのはダイジェストだけ
+        crate::db::project_notes::upsert_user_md(&conn, &p.id, "手書きメモ").unwrap();
+
+        for (policy, expected) in [
+            (Some(DIGEST_LOCAL), "手書きメモ"),
+            (Some(DIGEST_STALE), "手書きメモ"),
+            (Some(DIGEST_CLOUD), "コンテキスト"),
+            (None, "コンテキスト"),
+        ] {
+            set_digest_policy(&conn, &p.id, policy).unwrap();
+            let cloud = build_project_summaries(&conn, "acc1", true).unwrap();
+            assert_eq!(cloud[0].context.as_deref(), Some(expected), "{policy:?}");
+            let local = build_project_summaries(&conn, "acc1", false).unwrap();
+            assert!(
+                local[0].context.is_some(),
+                "ローカルは常に注入する: {policy:?}"
+            );
+        }
     }
 
     #[test]
@@ -686,6 +807,123 @@ mod tests {
         // Corrections should be logged
         let corrections = assignments::get_recent_corrections(&conn, "acc1", 20).unwrap();
         assert_eq!(corrections.len(), 2);
+    }
+
+    fn two_projects(conn: &Connection) -> (Project, Project) {
+        let mk = |name: &str| {
+            insert_project(
+                conn,
+                &CreateProjectRequest {
+                    account_id: "acc1".into(),
+                    name: name.into(),
+                    description: None,
+                    color: None,
+                    parent_id: None,
+                },
+            )
+            .unwrap()
+        };
+        (mk("Source"), mk("Target"))
+    }
+
+    #[test]
+    fn test_merge_projects_appends_source_note_to_target_with_heading() {
+        use crate::db::project_notes;
+        let conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+        project_notes::upsert_user_md(&conn, &target.id, "統合先のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let note = project_notes::get_note(&conn, &target.id).unwrap().unwrap();
+        assert_eq!(
+            note.user_md,
+            "統合先のメモ\n\n## 統合元: Source\n\n統合元のメモ"
+        );
+    }
+
+    #[test]
+    fn test_merge_projects_creates_target_note_when_missing() {
+        use crate::db::project_notes;
+        let conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let note = project_notes::get_note(&conn, &target.id).unwrap().unwrap();
+        assert_eq!(note.user_md, "## 統合元: Source\n\n統合元のメモ");
+    }
+
+    #[test]
+    fn test_merge_projects_leaves_target_note_untouched_when_source_note_empty() {
+        use crate::db::project_notes;
+        let conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        project_notes::upsert_user_md(&conn, &target.id, "統合先のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let note = project_notes::get_note(&conn, &target.id).unwrap().unwrap();
+        assert_eq!(note.user_md, "統合先のメモ");
+    }
+
+    #[test]
+    fn test_merge_projects_moves_directory_as_primary_when_target_has_none() {
+        use crate::db::directories;
+        let mut conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        directories::link_directory(&mut conn, &source.id, "/tmp/src").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let dir = directories::get_directory_by_project(&conn, &target.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dir.path, "/tmp/src");
+        assert!(dir.is_primary);
+    }
+
+    #[test]
+    fn test_merge_projects_unlinks_source_directory_when_target_has_primary() {
+        use crate::db::directories;
+        let mut conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        directories::link_directory(&mut conn, &target.id, "/tmp/tgt").unwrap();
+        directories::link_directory(&mut conn, &source.id, "/tmp/src").unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let paths: Vec<String> = conn
+            .prepare("SELECT path FROM project_directories ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(paths, vec!["/tmp/tgt".to_string()]);
+    }
+
+    #[test]
+    fn test_merge_projects_drops_cloud_rules_of_moved_directory() {
+        use crate::db::directories;
+        let mut conn = setup_db();
+        let (source, target) = two_projects(&conn);
+        let dir = directories::link_directory(&mut conn, &source.id, "/tmp/src").unwrap();
+        conn.execute(
+            "INSERT INTO project_cloud_rules (directory_id, scope, relative_path, allow)
+             VALUES (?1, 'file', 'a.md', TRUE)",
+            params![dir.id],
+        )
+        .unwrap();
+
+        merge_projects(&conn, &source.id, &target.id).unwrap();
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_cloud_rules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]
@@ -1126,15 +1364,9 @@ mod tests {
         let conn = setup_db();
         insert_child(&conn, "root", "ツアー", None);
         insert_child(&conn, "leaf", "音響", Some("root"));
-        crate::db::project_contexts::upsert_generated(
-            &conn,
-            "root",
-            "ツアー全体の共有情報",
-            "h",
-            "i",
-        )
-        .unwrap();
-        crate::db::project_contexts::upsert_generated(&conn, "leaf", "音響の機材リスト", "h", "i")
+        crate::db::project_contexts::upsert_generated(&conn, "root", "ツアー全体の共有情報", "i")
+            .unwrap();
+        crate::db::project_contexts::upsert_generated(&conn, "leaf", "音響の機材リスト", "i")
             .unwrap();
 
         let entries = build_effective_context(&conn, "leaf").unwrap();

@@ -103,6 +103,17 @@ describe("SearchResults", () => {
     expect(screen.getByText("案件A")).toBeInTheDocument();
   });
 
+  it("shows the date in local time, not the stored UTC date", () => {
+    // 保存は UTC。JST 0:00〜8:59 着のメールを UTC の日付で出すと前日になる
+    const localMidnight = new Date(2026, 3, 13, 0, 30).toISOString();
+    mockSearchStore.query = "x";
+    mockSearchStore.results = [
+      { mail: makeMail({ date: localMidnight }), project_id: null, project_name: null, snippet: "" },
+    ];
+    render(<SearchResults />);
+    expect(screen.getByText("2026/4/13")).toBeInTheDocument();
+  });
+
   it("shows unclassified label when no project", () => {
     const result: SearchResult = {
       mail: makeMail({ subject: "Orphan" }),
@@ -130,6 +141,20 @@ describe("SearchResults", () => {
     expect(container.querySelector("script")).toBeNull();
     // <b> should be preserved
     expect(container.querySelector("b")?.textContent).toBe("safe");
+  });
+
+  it("<b> の style 属性は除去し、エスケープ済みの <x@y> は文字として表示する", () => {
+    const result: SearchResult = {
+      mail: makeMail({ subject: "attr test" }),
+      project_id: null,
+      project_name: null,
+      snippet: '<b style="position:fixed;inset:0">overlay</b> Taro &lt;taro@x&gt;',
+    };
+    mockSearchStore.query = "overlay";
+    mockSearchStore.results = [result];
+    const { container } = render(<SearchResults />);
+    expect(container.querySelector("b")?.hasAttribute("style")).toBe(false);
+    expect(container.textContent).toContain("Taro <taro@x>");
   });
 
   it("clears selectedThread and sets selectedMail when selectedIndex is set", () => {

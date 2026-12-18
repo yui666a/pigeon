@@ -37,7 +37,7 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
             "INSERT INTO mails ({})
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                     (SELECT COALESCE(MAX(uid), 0) + 1 FROM mails WHERE account_id = ?2 AND folder = ?3),
-                    ?16, ?17, ?18, ?19, 0",
+                    ?16, ?17, ?18, ?19, 0, 0",
             *MAIL_COLUMNS
         ),
         params![
@@ -74,23 +74,36 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
     Ok(uid)
 }
 
-/// account_id + folder + uid を占有している行の (id, message_id) を返す（無ければ None）。
-/// UNIQUE(account_id, folder, uid) 衝突の相手を特定するのに使う。
+/// account_id + folder + uid を占有している行の (id, message_id, uid_confirmed) を返す
+/// （無ければ None）。UNIQUE(account_id, folder, uid) 衝突の相手を特定するのに使う。
 fn find_uid_occupant(
     conn: &Connection,
     account_id: &str,
     folder: &str,
     uid: u32,
-) -> Result<Option<(String, String)>, AppError> {
+) -> Result<Option<(String, String, bool)>, AppError> {
     let row = conn
         .query_row(
-            "SELECT id, message_id FROM mails
+            "SELECT id, message_id, uid_confirmed FROM mails
              WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
             params![account_id, folder, uid],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     Ok(row)
+}
+
+/// 未確定行の仮 uid をフォルダ内の max(uid)+1 へ移す。仮 uid はサーバー上のどの
+/// メールも指していないので、実 uid を持つメールに場所を譲ってよい。
+fn relocate_provisional_uid(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE mails
+            SET uid = (SELECT MAX(m.uid) + 1 FROM mails m
+                        WHERE m.account_id = mails.account_id AND m.folder = mails.folder)
+          WHERE id = ?1 AND uid_confirmed = 0",
+        params![mail_id],
+    )?;
+    Ok(())
 }
 
 /// 行を uid=サーバー値・uid_confirmed=1 に確定させる。行は残るため案件割り当ては維持。
@@ -115,7 +128,8 @@ pub fn confirm_uid(conn: &Connection, mail_id: &str, uid: u32) -> Result<(), App
 /// （送信時の推定 uid とサーバー実 uid が同値を取り合うケース。設計書「C2」）、
 /// 衝突を検出して解消する:
 /// - 占有行が同一 message_id（同一メールの重複行）: 案件割り当てを持つ側を残して他方を削除し統合
-/// - 占有行が異なる message_id: この行の取り込みをスキップして警告（バッチは継続させる）
+/// - 占有行が異なる message_id の未確定行（送信時の仮 uid）: 仮 uid を空き番号へ退避して続行
+/// - 占有行が異なる message_id の確定済み行: この行の取り込みをスキップして警告（バッチは継続させる）
 ///
 /// 戻り値は「新規の取り込みが起きたか」（同期件数の集計用。確定・統合・スキップは false）。
 ///
@@ -135,19 +149,28 @@ fn upsert_sent_mail_in_tx(conn: &Connection, mail: &Mail) -> Result<bool, AppErr
         get_mail_id_by_message_id(conn, &mail.account_id, &mail.folder, &mail.message_id)?;
 
     // uid スロットの占有行（自分自身・message_id 一致行は除外して判定する）
-    let occupant = find_uid_occupant(conn, &mail.account_id, &mail.folder, mail.uid)?
-        .filter(|(occ_id, _)| Some(occ_id) != existing_by_mid.as_ref());
+    let mut occupant = find_uid_occupant(conn, &mail.account_id, &mail.folder, mail.uid)?
+        .filter(|(occ_id, _, _)| Some(occ_id) != existing_by_mid.as_ref());
+
+    // 別メールの仮 uid が塞いでいるだけなら、仮 uid を退避して実 uid に場所を空ける。
+    // スキップすると、同期は UID 昇順なので watermark がこの uid を越え、二度と取り込まれない
+    if let Some((occ_id, occ_mid, false)) = &occupant {
+        if *occ_mid != mail.message_id {
+            relocate_provisional_uid(conn, occ_id)?;
+            occupant = None;
+        }
+    }
 
     match existing_by_mid {
         Some(existing_id) => {
             // 送信時ローカル行が既にある → uid をサーバー値へ確定
-            if let Some((occ_id, occ_mid)) = occupant {
+            if let Some((occ_id, occ_mid, _)) = occupant {
                 if occ_mid == mail.message_id {
                     // 同一メールの重複行が uid スロットを占有 → 統合（割り当て保持側を残す）
                     merge_duplicate_sent_rows(conn, &existing_id, &occ_id, mail.uid)?;
                     return Ok(false);
                 }
-                // 異なるメールが占有 → 誤操作防止のためスキップ（バッチは継続）
+                // 確定済みの別メールが占有 → 誤操作防止のためスキップ（バッチは継続）
                 eprintln!(
                     "[warn] Sent uid {} occupied by different message ({}); skipping confirm for {}",
                     mail.uid, occ_mid, mail.message_id
@@ -159,8 +182,8 @@ fn upsert_sent_mail_in_tx(conn: &Connection, mail: &Mail) -> Result<bool, AppErr
         }
         None => {
             // 送信時ローカル行が無い（他クライアント送信）
-            if let Some((_occ_id, occ_mid)) = occupant {
-                // 未知メールなのに uid スロットが別メールで埋まっている → スキップ（バッチ継続）
+            if let Some((_occ_id, occ_mid, _)) = occupant {
+                // 未知メールなのに uid スロットが確定済みの別メールで埋まっている → スキップ（バッチ継続）
                 eprintln!(
                     "[warn] Sent uid {} occupied by different message ({}); skipping import of {}",
                     mail.uid, occ_mid, mail.message_id
@@ -555,6 +578,58 @@ mod tests {
         assert!(!s1.uid_confirmed);
         let foreign_row = get_mail_by_id(&conn, "s_foreign").unwrap();
         assert_eq!(foreign_row.uid, 5000);
+    }
+
+    fn provisional_sent(id: &str, mid: &str, uid: u32) -> Mail {
+        let mut m = make_mail(id, mid, "自分", "2026-07-12T10:00:00");
+        m.folder = "Sent".into();
+        m.uid = uid;
+        m.uid_confirmed = false;
+        m
+    }
+
+    fn server_sent(id: &str, mid: &str, uid: u32) -> Mail {
+        let mut m = make_mail(id, mid, "他端末", "2026-07-12T10:00:00");
+        m.folder = "Sent".into();
+        m.uid = uid;
+        m
+    }
+
+    #[test]
+    fn test_other_device_mail_is_imported_even_if_a_provisional_uid_blocks_it() {
+        // スマートフォンから送ったメールの実 uid を、Pigeon 送信行の仮 uid が塞いでいる。
+        // スキップすると、仮 uid 行の確定で watermark が越えて二度と取り込まれない
+        let conn = setup_db();
+        insert_mail(&conn, &provisional_sent("s1", "<mine@pigeon.local>", 10)).unwrap();
+
+        let inserted = upsert_sent_mail(&conn, &server_sent("srv", "<phone@x>", 10)).unwrap();
+
+        assert!(inserted);
+        assert_eq!(get_mail_by_id(&conn, "srv").unwrap().uid, 10);
+        let moved = get_mail_by_id(&conn, "s1").unwrap();
+        assert_ne!(moved.uid, 10, "仮 uid は空き番号へ退避する");
+        assert!(!moved.uid_confirmed);
+    }
+
+    #[test]
+    fn test_confirm_proceeds_when_target_uid_is_held_by_another_provisional_row() {
+        // 送信 2 通の仮 uid（10, 11）。1 通目の実 uid が 11 だった
+        let conn = setup_db();
+        insert_mail(&conn, &provisional_sent("s1", "<a@pigeon.local>", 10)).unwrap();
+        insert_mail(&conn, &provisional_sent("s2", "<b@pigeon.local>", 11)).unwrap();
+
+        upsert_sent_mail(&conn, &server_sent("srv", "<a@pigeon.local>", 11)).unwrap();
+
+        let s1 = get_mail_by_id(&conn, "s1").unwrap();
+        assert_eq!(s1.uid, 11);
+        assert!(s1.uid_confirmed);
+        let s2 = get_mail_by_id(&conn, "s2").unwrap();
+        assert!(!s2.uid_confirmed);
+        assert!(
+            s2.uid != 10 && s2.uid != 11,
+            "s2 は空き番号へ退避: {}",
+            s2.uid
+        );
     }
 
     #[test]

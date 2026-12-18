@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+/// `mails.date` の保存書式。UTC・秒精度の固定書式にそろえ、SQL の `ORDER BY date` と
+/// 文字列比較がそのまま時系列順になるようにする（マイグレーション v24 の strftime と同じ書式）。
+pub const MAIL_DATE_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+
+pub fn format_mail_date<Tz: chrono::TimeZone>(dt: chrono::DateTime<Tz>) -> String {
+    dt.with_timezone(&chrono::Utc)
+        .format(MAIL_DATE_FORMAT)
+        .to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mail {
     pub id: String,
@@ -35,6 +45,13 @@ pub struct Mail {
     pub assigned_by: Option<String>,
     #[serde(default)]
     pub confidence: Option<f64>,
+    /// 階層案件の集約表示では選択ノードとメールの割り当て先が異なるため、
+    /// 「正しい」の確定先はこれを使う
+    #[serde(default)]
+    pub assigned_project_id: Option<String>,
+    /// サイズ上限を超えてヘッダだけを保存した行か（本文を取得していない。v26）
+    #[serde(default)]
+    pub body_omitted: bool,
 }
 
 /// アカウント内の未読件数の集計（folder='INBOX' のみ対象）
