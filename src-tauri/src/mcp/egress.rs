@@ -375,11 +375,27 @@ mod tests {
             skipped: 0,
         };
 
+        let classified = ClassifyResponse {
+            mail_id: "m1".into(),
+            result: ClassifyResult {
+                action: ClassifyAction::Assign {
+                    project_id: "p1".into(),
+                },
+                confidence: 0.9,
+                reason: "SECRET".into(),
+            },
+        };
+
         let cases = [
             case(GetAccountsUseCase, accounts, None),
             case(BulkMoveMailsUseCase, bulk.clone(), bulk_out.clone()),
             // 提案で止まったときの形は別のテストで固定する
             case(ClassifyBatchUseCase, done, None),
+            case(
+                ClassifyMailUseCase,
+                classified,
+                json!({ "mail_id": "m1", "action": "assign" }),
+            ),
             case(
                 GetUnclassifiedThreadsUseCase,
                 page.clone(),
@@ -448,7 +464,7 @@ mod tests {
             restrict(serde_json::to_value(paused).expect("serialize")),
             json!({ "status": "paused", "proposal": allowed, "done": 1, "total": 2 })
         );
-        // use case が分類結果をそのまま返すようになっても同じ
+        // classify_mail は分類結果をそのまま返す
         assert_eq!(
             restrict(serde_json::to_value(response).expect("serialize")),
             allowed

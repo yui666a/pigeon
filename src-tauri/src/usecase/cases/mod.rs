@@ -1,5 +1,6 @@
 pub mod account;
 pub mod assign;
+pub mod classification_review;
 pub mod classify;
 pub mod draft;
 pub mod flag;
@@ -29,4 +30,5 @@ pub fn register_all(registry: &mut Registry) {
     llm_settings::register_llm_settings_cases(registry);
     sync::register_sync_cases(registry);
     classify::register_classify_cases(registry);
+    classification_review::register_classification_review_cases(registry);
 }

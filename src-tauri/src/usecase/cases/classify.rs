@@ -11,9 +11,11 @@ use crate::classifier::factory::build_classifier;
 use crate::classifier::service;
 use crate::classifier::service::PendingClassifications;
 use crate::context::Ctx;
-use crate::db::assignments;
+use crate::db::{assignments, mails};
 use crate::error::AppError;
-use crate::models::classifier::ClassifyBatchOutcome;
+use crate::models::classifier::{
+    ClassifyBatchOutcome, ClassifyResponse, MailSummary, ProjectSuggestion,
+};
 use crate::models::mail::ThreadPage;
 use crate::usecase::cases::mailbox::resolve_page_window;
 use crate::usecase::{Registry, Risk, UseCase};
@@ -76,6 +78,84 @@ impl UseCase for ClassifyBatchUseCase {
             },
         )
         .await
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ClassifyMailInput {
+    pub mail_id: String,
+}
+
+/// メール 1 通を分類し、結果を反映する。
+///
+/// 対象は一括分類と同じく「INBOX にあり未割り当て」のメールだけ。割り当て済み・
+/// INBOX 外のメールは LLM を呼ばず、反映しない旨の未分類を返す。
+pub struct ClassifyMailUseCase;
+
+#[async_trait::async_trait]
+impl UseCase for ClassifyMailUseCase {
+    type Input = ClassifyMailInput;
+    type Output = ClassifyResponse;
+
+    fn name(&self) -> &'static str {
+        "classify_mail"
+    }
+
+    fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
+        Ok(Risk::Reversible)
+    }
+
+    async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
+        let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
+        classifier.health_check().await?;
+        service::classify_one(
+            &ctx.db().0,
+            classifier.as_ref(),
+            ctx.pending(),
+            &input.mail_id,
+        )
+        .await
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SuggestProjectInput {
+    pub mail_ids: Vec<String>,
+}
+
+/// 選択されたメールから、新規案件の名前と説明を LLM に提案させる。作成と割り当ては
+/// 利用者が提案を直してから、create_project と bulk_move_mails で行う。
+pub struct SuggestProjectUseCase;
+
+#[async_trait::async_trait]
+impl UseCase for SuggestProjectUseCase {
+    type Input = SuggestProjectInput;
+    type Output = ProjectSuggestion;
+
+    fn name(&self) -> &'static str {
+        "suggest_project_from_mails"
+    }
+
+    fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
+        // DB は変えないが、メールを LLM へ送るので監査に残す
+        Ok(Risk::Reversible)
+    }
+
+    fn ui_only(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
+        let summaries = ctx.with_conn(|conn| {
+            input
+                .mail_ids
+                .iter()
+                .map(|id| Ok(MailSummary::from_mail(&mails::get_mail_by_id(conn, id)?)))
+                .collect::<Result<Vec<_>, AppError>>()
+        })?;
+        let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
+        classifier.health_check().await?;
+        service::suggest_project_name(classifier.as_ref(), &summaries).await
     }
 }
 
@@ -169,6 +249,8 @@ pub(crate) fn get_unclassified_thread_page(
 
 pub fn register_classify_cases(registry: &mut Registry) {
     registry.register(ClassifyBatchUseCase);
+    registry.register(ClassifyMailUseCase);
+    registry.register(SuggestProjectUseCase);
     registry.register(GetUnclassifiedThreadsUseCase);
 }
 
@@ -313,6 +395,76 @@ mod tests {
             ClassifyBatchUseCase.risk(&input, &ctx).expect("risk"),
             Risk::Reversible
         );
+    }
+
+    #[tokio::test]
+    async fn test_operations_that_send_mail_to_the_llm_are_audited() {
+        let (db, pending, batches, sync_locks) = build_states();
+        let sink = crate::usecase::InMemoryAuditSink::new();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks).with_audit_sink(&sink);
+        let mut registry = Registry::new();
+        register_classify_cases(&mut registry);
+
+        // SecureStore が無いので LLM には届かないが、監査は実行の前に残る
+        for (name, input) in [
+            ("classify_mail", serde_json::json!({ "mail_id": "m1" })),
+            (
+                "suggest_project_from_mails",
+                serde_json::json!({ "mail_ids": [] }),
+            ),
+        ] {
+            crate::usecase::dispatch(&registry, name, input, &ctx)
+                .await
+                .expect_err("SecureStore が無い");
+        }
+
+        let audited: Vec<_> = sink.entries().into_iter().map(|e| e.use_case).collect();
+        assert_eq!(audited, ["classify_mail", "suggest_project_from_mails"]);
+    }
+
+    #[tokio::test]
+    async fn test_suggestion_fails_before_the_llm_when_a_mail_is_missing() {
+        let (db, pending, batches, sync_locks) = build_states();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
+        let input = SuggestProjectInput {
+            mail_ids: vec!["gone".into()],
+        };
+        let err = SuggestProjectUseCase
+            .run(input, &ctx)
+            .await
+            .expect_err("メールが無い");
+        assert!(matches!(err, AppError::MailNotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn test_classify_response_survives_the_round_trip_through_the_bus() {
+        // command は JSON から型に戻して返す。flatten とタグ付き enum の組なので、
+        // 書き出しと読み込みが対称でないと UI に届かない
+        use crate::models::classifier::{ClassifyAction, ClassifyResult};
+        for action in [
+            ClassifyAction::Assign {
+                project_id: "p1".into(),
+            },
+            ClassifyAction::Create {
+                project_name: "新規".into(),
+                description: "説明".into(),
+                parent_project_id: None,
+            },
+            ClassifyAction::Unclassified,
+        ] {
+            let response = ClassifyResponse {
+                mail_id: "m1".into(),
+                result: ClassifyResult {
+                    action,
+                    confidence: 0.55,
+                    reason: "理由".into(),
+                },
+            };
+            let sent = serde_json::to_value(&response).expect("serialize");
+            let received: ClassifyResponse =
+                serde_json::from_value(sent.clone()).expect("deserialize");
+            assert_eq!(serde_json::to_value(received).expect("serialize"), sent);
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ import { ProjectRenameProvider, useProjectRenameContext } from "./ProjectRenameC
 import { ContextMenu } from "../common/ContextMenu";
 import { MergeProjectDialog } from "./MergeProjectDialog";
 import { MoveProjectDialog } from "./MoveProjectDialog";
+import { ProjectEditDialog } from "./ProjectEditDialog";
 import { CloudSettingsDialog } from "./CloudSettingsDialog";
 import { ProjectDeleteConfirmDialog } from "./ProjectDeleteConfirmDialog";
 import { ProjectForm } from "./ProjectForm";
@@ -117,6 +118,7 @@ function ProjectListInner({
   } | null>(null);
   const [mergeSourceId, setMergeSourceId] = useState<string | null>(null);
   const [moveSourceId, setMoveSourceId] = useState<string | null>(null);
+  const [editProjectId, setEditProjectId] = useState<string | null>(null);
   const [cloudSettingsProjectId, setCloudSettingsProjectId] = useState<string | null>(null);
   const [childFormParentId, setChildFormParentId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -253,6 +255,7 @@ function ProjectListInner({
           ]
         : []),
       { label: "名前変更", onClick: () => startRename(projectId) },
+      { label: "説明と色を編集...", onClick: () => setEditProjectId(projectId) },
       { label: "＋ 子案件を作成", onClick: () => setChildFormParentId(projectId) },
       { label: "親を変更...", onClick: () => setMoveSourceId(projectId) },
       { label: "マージ", onClick: () => setMergeSourceId(projectId) },
@@ -347,6 +350,10 @@ function ProjectListInner({
           />
         );
       })()}
+
+      {editProjectId && (
+        <ProjectEditDialog projectId={editProjectId} onClose={() => setEditProjectId(null)} />
+      )}
 
       {moveSourceId && (
         <MoveProjectDialog projectId={moveSourceId} onClose={() => setMoveSourceId(null)} />

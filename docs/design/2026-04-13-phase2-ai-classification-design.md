@@ -258,7 +258,7 @@ pub struct ClassifyResponse {
 |---------|------|--------|------|
 | `create_project` | account_id, name, description?, color? | Project | 案件を手動作成 |
 | `get_projects` | account_id | Project[] | アカウントの案件一覧取得 |
-| `update_project` | id, name?, description?, color? | Project | 案件を更新 |
+| `update_project` | input: { id, name?, description?, color? } | Project | 案件を更新。省略した項目は変えない。description / color は null で消す（name は消せない） |
 | `archive_project` | id | — | 案件を論理削除（is_archived = true） |
 | `delete_project` | id | — | 案件を物理削除（CASCADE で assignments, correction_log も削除） |
 
