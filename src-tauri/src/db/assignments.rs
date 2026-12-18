@@ -1517,6 +1517,19 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_follow_ignores_people_added_by_rejected_mail() {
+        // 却下したメールはこの案件のやり取りではないので、参加者を広げない
+        let conn = confirmed_thread_with(&[
+            ("m2", "client@example.com", "new@example.com"),
+            ("m3", "new@example.com", "client@example.com"),
+        ]);
+        assign_mail(&conn, "m2", "proj1", "ai", None).unwrap();
+        reject_classification(&conn, "m2").unwrap();
+
+        assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
+    }
+
+    #[test]
     fn test_auto_follow_includes_own_reply_to_mailing_list() {
         // メーリングリスト宛てのメールには自分のアドレスが載らない
         let conn = setup_db();
