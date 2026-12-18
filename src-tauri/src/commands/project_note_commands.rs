@@ -80,5 +80,9 @@ pub async fn restore_project_note_ai(app: AppHandle, history_id: String) -> Resu
 
 /// 保存の command を async にするとコンパイルが通らなくなる（理由は `save_project_note_user`）。
 #[cfg(test)]
-const _: [fn(AppHandle, String, String) -> Result<(), AppError>; 2] =
-    [save_project_note_user, save_project_note_ai];
+mod tests {
+    use super::*;
+
+    type SyncSave = fn(AppHandle, String, String) -> Result<(), AppError>;
+    const _: [SyncSave; 2] = [save_project_note_user, save_project_note_ai];
+}
