@@ -17,6 +17,7 @@ describe("useAppEvents", () => {
     const { unmount } = renderHook(() => useAppEvents(), { wrapper: StrictMode });
     await vi.waitFor(() =>
       expect([...active].sort()).toEqual([
+        "account-requested",
         "backfill-progress",
         "classify-progress",
         "deep-link://new-url",
