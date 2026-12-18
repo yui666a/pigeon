@@ -33,6 +33,7 @@ pub async fn classify_mail(
 ) -> Result<ClassifyResponse, AppError> {
     let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks);
     let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
+    classifier.health_check().await?;
     service::classify_one(&db.0, classifier.as_ref(), ctx.pending(), &mail_id).await
 }
 
