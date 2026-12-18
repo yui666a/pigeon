@@ -2,7 +2,7 @@
 
 - 日付: 2026-07-20
 - 関連 ADR: [0004 AI-Native dispatch アーキテクチャ](../adr/0004-ai-native-dispatch-architecture.md)
-- 関連設計: [2026-07-14 AI-Native MCP アーキテクチャ](2026-07-14-ai-native-mcp-architecture-design.md), [2026-07-14 Phase 4-2 UseCase バス](../superpowers/specs/2026-07-14-phase4-2-usecase-bus-design.md)
+- 関連設計: [2026-07-14 AI-Native MCP アーキテクチャ](2026-07-14-ai-native-mcp-architecture-design.md), [2026-07-14 Phase 4-2 UseCase バス](../archive/specs/2026-07-14-phase4-2-usecase-bus-design.md)
 - BACKLOG: 4-5（一部）, 5-1
 
 ## 背景と目的

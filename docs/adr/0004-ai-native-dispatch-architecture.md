@@ -2,7 +2,9 @@
 
 ## ステータス
 
-進行中（2026-07-14 起草、2026-07-15 更新）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）まで実装済み。4-5 のうち async UseCase 対応は 4-3 の Sensitive 抽出（IMAP/SMTP を伴う）に必要になったため前倒しで導入済み。残りは classify / sync / rescan の bus 載せ替え（4-5）と Phase 5（driver 追加・承認 UI）。
+進行中（2026-07-14 起草）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）と 5-1（MCP server driver）は実装済み。4-5 は async UseCase 対応と、`classify_batch` / `sync_account` の bus 載せ替えまで実装済み。残りは rescan などの載せ替え、5-2（承認キューの UI）、5-3（常駐エージェント）。
+
+`Driver` は `Ui` / `CliInteractive` / `CliAutomated` / `Mcp` / `Agent` の 5 バリアントを持つ。CLI（`pigeon-cli`）は stdin が端末かどうかで `CliInteractive` / `CliAutomated` を選ぶ。Sensitive は `Ui` / `CliInteractive` では実行し、`CliAutomated` / `Mcp` / `Agent` では承認キューに積む。
 
 実装時に確定した設計差分（下記の各決定に追記済み）:
 
@@ -14,7 +16,7 @@
 このドキュメントは、以下の設計群に分散していた決定を 1 本の集約版として恒久保持するために作成する。
 
 - `docs/design/2026-07-14-ai-native-mcp-architecture-design.md`（中核設計）
-- `docs/design/2026-07-14-phase4-2-usecase-bus-design.md`（Phase 4-2 詳細設計）
+- `docs/archive/specs/2026-07-14-phase4-2-usecase-bus-design.md`（Phase 4-2 詳細設計）
 - リファクタリング調査レポート（`Report.md`、2026-07-13）の §2.4 / §2.5
 
 ## コンテキスト
@@ -261,7 +263,7 @@ Phase 4-2 の段階で SQLite の監査テーブル（migration）と承認キ�
 ## 参照
 
 - `docs/design/2026-07-14-ai-native-mcp-architecture-design.md` — AI-Native アーキテクチャ中核設計（現役 design、恒久保持）。
-- `docs/design/2026-07-14-phase4-2-usecase-bus-design.md` — Phase 4-2 UseCase バス詳細設計（現役。4-2 実装完了後に archive）。
+- `docs/archive/specs/2026-07-14-phase4-2-usecase-bus-design.md` — Phase 4-2 UseCase バス詳細設計。
 - `Report.md`（リファクタリング調査レポート、2026-07-13）— §2.4 境界づけられたコンテキスト / §2.5 目標ディレクトリ構成 / §1 アーキテクチャの核心。本アーキテクチャの原資となった診断。
 - `docs/design/2026-04-12-pigeon-design.md` — Pigeon 全体設計書。
 - `src-tauri/src/commands/mail_policy.rs` / `src-tauri/src/project_context/cloud_policy.rs` — Risk ゲートと層の違う既存ポリシー（変更しない）。

@@ -11,11 +11,11 @@ Pigeon は複数種類の秘密情報を扱う。
 - IMAP/SMTP の PLAIN 認証パスワード
 - Gmail の OAuth 2.0 トークン（アクセストークン / リフレッシュトークン）
 - Claude API キー（Anthropic 直）
-- GCP サービスアカウント JSON（Claude on Vertex AI 用）
+- GCP サービスアカウント JSON（Claude / Gemini on Vertex AI 用）
 
 これらと同時に、秘密ではない設定値も存在する。
 
-- 使用する LLM プロバイダ名（`ollama` / `claude` / `claude_vertex` / `openai`）
+- 使用する LLM プロバイダ名（`ollama` / `claude` / `claude_vertex` / `gemini_vertex` / `openai`）
 - Ollama のエンドポイント URL とモデル名
 - Claude / Vertex のモデル名、GCP プロジェクト ID、リージョン
 
@@ -35,7 +35,8 @@ Stronghold のキー命名規約は次のとおりとする。
 
 | キー | 内容 |
 |---|---|
-| `oauth_{account_id}` | OAuth トークン一式（access_token / refresh_token / expires_at / email）を JSON でまとめたもの |
+| `oauth_{account_id}` | OAuth の再取得できない部分（refresh_token / email）の JSON |
+| `access_token_cache_{account_id}` | OAuth の再取得できる部分（access_token / expires_at）の JSON。コミットを遅延してよい（ADR 0006 決定 4） |
 | `password_{account_id}` | PLAIN 認証パスワード |
 | `claude_api_key` | Claude API キー（Anthropic 直） |
 | `vertex_sa_json` | GCP サービスアカウント JSON 全体 |
@@ -49,10 +50,12 @@ Stronghold のキー命名規約は次のとおりとする。
 
 | キー | 説明 |
 |---|---|
-| `llm_provider` | 使用プロバイダ（`ollama` / `claude` / `claude_vertex` / `openai`） |
-| `ollama_endpoint` / `ollama_model` | Ollama 接続設定 |
+| `llm_provider` | 使用プロバイダ（`ollama` / `claude` / `claude_vertex` / `gemini_vertex` / `openai`） |
+| `ollama_endpoint` / `ollama_model` / `ollama_num_ctx` | Ollama 接続設定 |
 | `claude_model` | Claude モデル名 |
 | `vertex_project_id` / `vertex_location` / `vertex_model` | Vertex 接続設定 |
+| `gemini_model` | Gemini モデル名 |
+| `embedding_model` / `embedding_dimensions` / `embedding_document_prefix` | 埋め込み生成の設定 |
 
 ### 平文の DB に秘密を置かない原則
 

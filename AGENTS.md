@@ -15,11 +15,11 @@ PigeonはAIによってメールを案件ごとに自動グルーピングする
 - **パッケージマネージャ**: pnpm
 - **ツールチェーン管理**: mise (`mise.toml` でバージョン固定)
 - **DB**: SQLite + FTS5
-- **LLM**: Ollama（デフォルト）/ Claude API（オプション）
+- **LLM**: Ollama（デフォルト）/ Claude API・Vertex AI（Claude / Gemini）（オプション）
 - **状態管理**: Zustand 5
 - **スタイル**: Tailwind CSS v4
 - **テスト**: Vitest + React Testing Library (フロント) / cargo test (Rust)
-- **D&D**: React DnD (Phase 3 で追加予定)
+- **D&D**: マウスイベントによる自前実装（`src/hooks/useMailDrag.ts`、`src/stores/dragStore.ts`）
 
 ## 開発ルール
 
@@ -57,7 +57,7 @@ Conventional Commits 形式を使用する:
 <body>
 ```
 
-type: feat, fix, docs, style, refactor, test, chore
+type: feat, fix, docs, style, refactor, perf, test, chore
 scope: mail-sync, classifier, search, ui, db 等
 
 例:
@@ -81,7 +81,7 @@ scope: mail-sync, classifier, search, ui, db 等
 
 - `unwrap()` / `expect()` はテストコード以外で使用しない
 - アプリケーションエラーは `thiserror` で定義する
-- Tauri commandsでは `Result<T, String>` を返す
+- Tauri commandsでは `Result<T, AppError>` を返す
 
 ### 命名
 
@@ -94,11 +94,18 @@ scope: mail-sync, classifier, search, ui, db 等
 ```
 src-tauri/src/
 ├── main.rs          # エントリポイント
+├── lib.rs           # Tauri アプリの組み立て
+├── bin/             # pigeon-cli
 ├── commands/        # Tauri commands（UIに公開するAPI）
+├── usecase/         # UseCase・dispatch・Risk ゲート・監査（ADR 0004）
+├── cli/             # CLI の実行環境
+├── mcp/             # MCP サーバー
 ├── mail_sync/       # IMAP/SMTP/MIMEパース
 ├── classifier/      # LLM抽象レイヤー
-├── search/          # 全文検索
-├── db/              # SQLiteスキーマ・CRUD
+├── embedding/       # 埋め込み生成
+├── pca/             # 埋め込みマップ用の次元削減
+├── project_context/ # 案件ディレクトリ連携
+├── db/              # SQLiteスキーマ・CRUD（全文検索・ベクトル検索を含む）
 └── models/          # 共有データ型
 ```
 
