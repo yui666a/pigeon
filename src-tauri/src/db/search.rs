@@ -312,6 +312,25 @@ mod tests {
     }
 
     #[test]
+    fn test_search_uses_only_the_first_20_terms() {
+        let conn = setup_db();
+        insert_estimate_mails(&conn);
+        let hit = "予算 ".repeat(19);
+
+        let ignored = format!("{hit}予算 存在しない語");
+        assert_eq!(
+            search_mails(&conn, "acc1", &ignored, None, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        let used = format!("{hit}存在しない語");
+        assert!(search_mails(&conn, "acc1", &used, None, 50)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn test_search_pasted_long_text_does_not_error() {
         let conn = setup_db();
         let query = "ab abc ".repeat(5_000);
