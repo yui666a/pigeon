@@ -15,7 +15,6 @@ use crate::usecase::{Driver, Registry, Risk, UseCase};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SetFlaggedInput {
-    pub account_id: String,
     pub mail_id: String,
     pub flagged: bool,
 }
@@ -40,7 +39,6 @@ impl UseCase for SetFlaggedUseCase {
         set_flagged_service(
             ctx.db(),
             ctx.secure_store()?,
-            &input.account_id,
             &input.mail_id,
             input.flagged,
             push_in_background(ctx.driver()),
@@ -51,7 +49,6 @@ impl UseCase for SetFlaggedUseCase {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct MarkReadInput {
-    pub account_id: String,
     pub mail_id: String,
 }
 
@@ -75,7 +72,6 @@ impl UseCase for MarkReadUseCase {
         mark_read_service(
             ctx.db(),
             ctx.secure_store()?,
-            &input.account_id,
             &input.mail_id,
             push_in_background(ctx.driver()),
         )
@@ -85,7 +81,6 @@ impl UseCase for MarkReadUseCase {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct MarkUnreadInput {
-    pub account_id: String,
     pub mail_id: String,
 }
 
@@ -109,7 +104,6 @@ impl UseCase for MarkUnreadUseCase {
         mark_unread_service(
             ctx.db(),
             ctx.secure_store()?,
-            &input.account_id,
             &input.mail_id,
             push_in_background(ctx.driver()),
         )
@@ -154,7 +148,6 @@ async fn run_server_push(
 async fn mark_read_service(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
-    account_id: &str,
     mail_id: &str,
     background: bool,
 ) -> Result<(), AppError> {
@@ -164,7 +157,7 @@ async fn mark_read_service(
         return Ok(());
     }
 
-    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let account = state.with_conn(|conn| accounts::get_account_of_mail(conn, mail_id))?;
     let credentials = resolve_imap_credentials(&account, secure_store).await?;
 
     // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
@@ -211,7 +204,6 @@ async fn push_flag_remote(
 async fn set_flagged_service(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
-    account_id: &str,
     mail_id: &str,
     flagged: bool,
     background: bool,
@@ -222,7 +214,7 @@ async fn set_flagged_service(
         return Ok(());
     }
 
-    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let account = state.with_conn(|conn| accounts::get_account_of_mail(conn, mail_id))?;
     let credentials = resolve_imap_credentials(&account, secure_store).await?;
 
     let op = if flagged {
@@ -243,7 +235,6 @@ async fn set_flagged_service(
 async fn mark_unread_service(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
-    account_id: &str,
     mail_id: &str,
     background: bool,
 ) -> Result<(), AppError> {
@@ -253,7 +244,7 @@ async fn mark_unread_service(
         return Ok(());
     }
 
-    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let account = state.with_conn(|conn| accounts::get_account_of_mail(conn, mail_id))?;
     let credentials = resolve_imap_credentials(&account, secure_store).await?;
 
     let label = format!("mark_unread (mail {mail_id}, uid {})", location.uid);
@@ -362,16 +353,13 @@ mod tests {
         let (db, pending, batches, locks) = build_states();
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
         let flag_input = SetFlaggedInput {
-            account_id: "acc1".into(),
             mail_id: "m1".into(),
             flagged: true,
         };
         let read_input = MarkReadInput {
-            account_id: "acc1".into(),
             mail_id: "m1".into(),
         };
         let unread_input = MarkUnreadInput {
-            account_id: "acc1".into(),
             mail_id: "m1".into(),
         };
         assert_eq!(
@@ -398,7 +386,6 @@ mod tests {
         SetFlaggedUseCase
             .run(
                 SetFlaggedInput {
-                    account_id: "acc1".into(),
                     mail_id: "m1".into(),
                     flagged: true,
                 },
@@ -423,7 +410,6 @@ mod tests {
         MarkReadUseCase
             .run(
                 MarkReadInput {
-                    account_id: "acc1".into(),
                     mail_id: "m1".into(),
                 },
                 &ctx,
@@ -438,7 +424,6 @@ mod tests {
         MarkUnreadUseCase
             .run(
                 MarkUnreadInput {
-                    account_id: "acc1".into(),
                     mail_id: "m1".into(),
                 },
                 &ctx,

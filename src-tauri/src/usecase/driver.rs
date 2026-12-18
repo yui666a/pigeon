@@ -3,7 +3,7 @@
 pub enum Driver {
     /// 人間の UI 操作（承認済み扱い）。commands はすべてこれ。
     Ui,
-    /// 対話端末から起動された CLI。人間の明示操作とみなす
+    /// 対話端末から起動された CLI。Sensitive は端末で確認を取る
     CliInteractive,
     /// 非対話（パイプ・エージェント経由）で起動された CLI
     CliAutomated,

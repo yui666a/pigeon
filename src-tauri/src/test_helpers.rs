@@ -101,6 +101,34 @@ pub fn test_sa_json() -> &'static str {
     })
 }
 
+/// どのアカウントのサーバーへ接続したかを数えるための偽の IMAP サーバー。
+/// 接続を受けたらすぐに切るので、操作そのものは失敗する。
+pub struct FakeImapServer {
+    pub port: u16,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FakeImapServer {
+    pub fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                // 切断より先に数える（操作が戻った時点で数え終わっているように）
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        Self { port, connections }
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub fn insert_test_mail(conn: &Connection, id: &str, subject: &str) {
     let mail = make_mail(
         id,
@@ -131,6 +159,32 @@ pub fn get_mails_by_account(
         .query_map(params![account_id, folder], row_to_mail_with_assignment)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(mails)
+}
+
+/// 決まった答えを返し、見せられた文を記録する Confirmer。
+pub struct FakeConfirmer {
+    answer: bool,
+    shown: std::sync::Mutex<Vec<String>>,
+}
+
+impl FakeConfirmer {
+    pub fn answering(answer: bool) -> Self {
+        Self {
+            answer,
+            shown: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn shown(&self) -> Vec<String> {
+        self.shown.lock().unwrap().clone()
+    }
+}
+
+impl crate::usecase::Confirmer for FakeConfirmer {
+    fn confirm(&self, summary: &str) -> Result<bool, AppError> {
+        self.shown.lock().unwrap().push(summary.to_string());
+        Ok(self.answer)
+    }
 }
 
 #[cfg(test)]

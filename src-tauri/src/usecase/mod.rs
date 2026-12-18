@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod bulk_result;
 pub mod cases;
+pub mod confirm;
 pub mod dispatch;
 pub mod driver;
 pub mod gate;
@@ -11,6 +12,7 @@ pub mod traits;
 
 pub use audit::{AuditEntry, AuditSink, InMemoryAuditSink, NoOpAuditSink, SqliteAuditSink};
 pub use bulk_result::BulkResult;
+pub use confirm::{Confirmer, DenyConfirmer};
 pub use dispatch::dispatch;
 pub use driver::Driver;
 pub use gate::GateOutcome;
