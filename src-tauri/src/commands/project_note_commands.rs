@@ -77,3 +77,8 @@ pub async fn restore_project_note_ai(app: AppHandle, history_id: String) -> Resu
     )
     .await
 }
+
+/// 保存の command を async にするとコンパイルが通らなくなる（理由は `save_project_note_user`）。
+#[cfg(test)]
+const _: [fn(AppHandle, String, String) -> Result<(), AppError>; 2] =
+    [save_project_note_user, save_project_note_ai];
