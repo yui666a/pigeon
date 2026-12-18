@@ -5,6 +5,7 @@ pub mod classify;
 pub mod directory;
 pub mod draft;
 pub mod flag;
+pub mod llm_settings;
 pub mod mailbox;
 pub mod project;
 pub mod project_note;
@@ -27,6 +28,7 @@ pub fn register_all(registry: &mut Registry) {
     project_note::register_project_note_cases(registry);
     draft::register_draft_cases(registry);
     saved_search::register_saved_search_cases(registry);
+    llm_settings::register_llm_settings_cases(registry);
     sync::register_sync_cases(registry);
     classify::register_classify_cases(registry);
     classification_review::register_classification_review_cases(registry);

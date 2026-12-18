@@ -119,14 +119,20 @@ pub(crate) fn delete_account_secrets(
     Ok(())
 }
 
+/// パスワードの保管に使う（キー, 値）。
+pub(crate) fn password_entry(account_id: &str, password: &str) -> (String, Vec<u8>) {
+    let value = serde_json::json!({ "password": password }).to_string();
+    (format!("password_{}", account_id), value.into_bytes())
+}
+
+#[cfg(test)]
 pub fn save_password(
     secure_store: &SecureStore,
     account_id: &str,
     password: &str,
 ) -> Result<(), AppError> {
-    let key = format!("password_{}", account_id);
-    let value = serde_json::json!({ "password": password }).to_string();
-    secure_store.insert(&key, value.as_bytes())
+    let (key, value) = password_entry(account_id, password);
+    secure_store.insert(&key, &value)
 }
 
 pub fn load_password(secure_store: &SecureStore, account_id: &str) -> Result<String, AppError> {
