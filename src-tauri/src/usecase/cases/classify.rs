@@ -141,7 +141,7 @@ pub(crate) fn get_unclassified_thread_page(
     limit: usize,
     offset: usize,
 ) -> Result<ThreadPage, AppError> {
-    let followed = assignments::auto_follow_threads(conn, account_id)?;
+    let followed = crate::classifier::thread_follow::auto_follow_threads(conn, account_id)?;
     // スレッド追従で割り当てが確定したメールの提案は不要になる
     for mail_id in &followed {
         pending.remove(mail_id)?;

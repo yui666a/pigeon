@@ -3,7 +3,7 @@ use tauri::{AppHandle, State};
 use crate::classifier::factory::build_classifier;
 use crate::classifier::service::{self, ClassifyBatches, PendingClassifications};
 use crate::context::Ctx;
-use crate::db::{assignments, mails, projects};
+use crate::db::{assignment_review, assignments, mails, projects};
 use crate::error::AppError;
 use crate::models::classifier::{ClassifyBatchOutcome, ClassifyResponse, ProjectSuggestion};
 use crate::models::project::Project;
@@ -99,7 +99,7 @@ fn approve_classification_inner(
     mail_id: &str,
     project_id: &str,
 ) -> Result<(), AppError> {
-    assignments::approve_classification(conn, mail_id, project_id)?;
+    assignment_review::approve_classification(conn, mail_id, project_id)?;
     // 割り当てが確定したので、残っている提案があれば除去する
     pending.remove(mail_id)
 }
@@ -169,7 +169,7 @@ pub fn reject_classification(
     pending.remove(&mail_id)?;
 
     // Also remove from DB assignments if present
-    let result = db.with_conn(|conn| assignments::reject_classification(conn, &mail_id));
+    let result = db.with_conn(|conn| assignment_review::reject_classification(conn, &mail_id));
     match result {
         Ok(()) => Ok(()),
         // MailNotFound means there was no assignment -- that's fine after removing from pending
@@ -274,7 +274,9 @@ mod tests {
     #[test]
     fn test_build_project_summaries_empty() {
         let conn = setup_db();
-        let summaries = projects::build_project_summaries(&conn, "acc1", false).unwrap();
+        let summaries =
+            crate::classifier::project_summaries::build_project_summaries(&conn, "acc1", false)
+                .unwrap();
         assert!(summaries.is_empty());
     }
 
@@ -289,7 +291,9 @@ mod tests {
             parent_id: None,
         };
         projects::insert_project(&conn, &req).unwrap();
-        let summaries = projects::build_project_summaries(&conn, "acc1", false).unwrap();
+        let summaries =
+            crate::classifier::project_summaries::build_project_summaries(&conn, "acc1", false)
+                .unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].name, "Project Alpha");
     }
@@ -464,7 +468,7 @@ mod tests {
         assert_eq!(threads_before.len(), 1, "m2は追従前は未分類一覧に見える");
 
         // get_unclassified_threads相当の処理（auto_follow_threads → 再取得）を直接呼ぶ
-        assignments::auto_follow_threads(&conn, "acc1").unwrap();
+        crate::classifier::thread_follow::auto_follow_threads(&conn, "acc1").unwrap();
         let mails_after = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
         assert!(mails_after.is_empty(), "追従によりm2も未分類一覧から消える");
     }
