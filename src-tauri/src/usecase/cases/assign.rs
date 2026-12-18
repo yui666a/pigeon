@@ -1,14 +1,12 @@
 //! 案件割り当て系の Reversible use case（Phase 4-3）。
-//! 本体は classify_commands::move_mail_inner に委譲する
-//! （保留中の分類提案の掃除も同じ挙動になる）。
 
 use serde::Deserialize;
 
-use crate::commands::bulk_commands::BulkResult;
-use crate::commands::classify_commands::move_mail_inner;
+use crate::classifier::service::PendingClassifications;
 use crate::context::Ctx;
+use crate::db::assignments;
 use crate::error::AppError;
-use crate::usecase::{Registry, Risk, UseCase};
+use crate::usecase::{BulkResult, Registry, Risk, UseCase};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct BulkMoveMailsInput {
@@ -45,6 +43,20 @@ impl UseCase for BulkMoveMailsUseCase {
     }
 }
 
+/// メール1件を案件へ割り当てる本体。`bulk_move_mails` から1件ずつ再利用される。
+/// 単件移動の入口は bulk に一本化しているため、この関数を直接呼ぶ command はない
+/// （設計判断: docs/adr/0004-ai-native-dispatch-architecture.md D12）。
+fn move_mail_inner(
+    conn: &rusqlite::Connection,
+    pending: &PendingClassifications,
+    mail_id: &str,
+    project_id: &str,
+) -> Result<(), AppError> {
+    assignments::move_mail_to_project(conn, mail_id, project_id)?;
+    // 割り当てが確定したので、残っている提案があれば除去する
+    pending.remove(mail_id)
+}
+
 pub fn register_assign_cases(registry: &mut Registry) {
     registry.register(BulkMoveMailsUseCase);
 }
@@ -54,11 +66,13 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::classifier::service::{ClassifyBatches, PendingClassifications};
-    use crate::db::{assignments, projects};
+    use crate::classifier::service::ClassifyBatches;
+    use crate::db::{mails, projects};
+    use crate::models::classifier::{ClassifyAction, ClassifyResult};
     use crate::models::project::CreateProjectRequest;
+    use crate::models::project::Project;
     use crate::state::{DbState, SyncLocks};
-    use crate::test_helpers::{insert_test_mail, setup_db};
+    use crate::test_helpers::{insert_test_mail, make_mail, setup_db};
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
@@ -139,5 +153,199 @@ mod tests {
 
         assert_eq!(result.succeeded, vec!["m1".to_string()]);
         assert_eq!(result.failed.len(), 1);
+    }
+
+    fn pending_create_result() -> ClassifyResult {
+        ClassifyResult {
+            action: ClassifyAction::Create {
+                project_name: "Suggested".into(),
+                description: "desc".into(),
+                parent_project_id: None,
+            },
+            confidence: 0.8,
+            reason: "test".into(),
+        }
+    }
+
+    fn insert_project_for(conn: &rusqlite::Connection, name: &str) -> Project {
+        let req = CreateProjectRequest {
+            account_id: "acc1".into(),
+            name: name.into(),
+            description: None,
+            color: None,
+            parent_id: None,
+        };
+        projects::insert_project(conn, &req).unwrap()
+    }
+
+    #[test]
+    fn test_move_mail_between_projects() {
+        let conn = setup_db();
+        insert_test_mail(&conn, "m1", "Moving Mail");
+
+        let req1 = CreateProjectRequest {
+            account_id: "acc1".into(),
+            name: "Project A".into(),
+            description: None,
+            color: None,
+            parent_id: None,
+        };
+        let req2 = CreateProjectRequest {
+            account_id: "acc1".into(),
+            name: "Project B".into(),
+            description: None,
+            color: None,
+            parent_id: None,
+        };
+        let proj_a = projects::insert_project(&conn, &req1).unwrap();
+        let proj_b = projects::insert_project(&conn, &req2).unwrap();
+
+        assignments::assign_mail(&conn, "m1", &proj_a.id, "ai", Some(0.9)).unwrap();
+        assignments::move_mail_to_project(&conn, "m1", &proj_b.id).unwrap();
+
+        let mails_a = assignments::get_mails_by_project(&conn, &proj_a.id).unwrap();
+        let mails_b = assignments::get_mails_by_project(&conn, &proj_b.id).unwrap();
+        assert!(mails_a.is_empty());
+        assert_eq!(mails_b.len(), 1);
+        assert_eq!(mails_b[0].id, "m1");
+    }
+
+    #[test]
+    fn test_move_mail_removes_pending_entry() {
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+        let proj = insert_project_for(&conn, "Proj");
+        pending
+            .insert("m1".into(), pending_create_result())
+            .unwrap();
+
+        move_mail_inner(&conn, &pending, "m1", &proj.id).unwrap();
+
+        assert!(
+            !pending.contains("m1").unwrap(),
+            "手動割り当てで確定したら提案は残らない"
+        );
+    }
+
+    #[test]
+    fn test_move_mail_failure_keeps_pending_entry() {
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        // メールがDBに無いので move は失敗する
+        pending
+            .insert("ghost".into(), pending_create_result())
+            .unwrap();
+
+        let result = move_mail_inner(&conn, &pending, "ghost", "proj-x");
+
+        assert!(result.is_err());
+        assert!(
+            pending.contains("ghost").unwrap(),
+            "割り当てが確定していないときは提案を保持する"
+        );
+    }
+
+    #[test]
+    fn test_bulk_move_mails_partial_failure_continues() {
+        let conn = setup_db();
+        let m1 = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-13T10:00:00");
+        mails::insert_mail(&conn, &m1).unwrap();
+        // m2 は存在しないメールIDのまま呼ぶ（DBに未挿入）
+
+        let req = CreateProjectRequest {
+            account_id: "acc1".into(),
+            name: "Proj".into(),
+            description: None,
+            color: None,
+            parent_id: None,
+        };
+        let proj = projects::insert_project(&conn, &req).unwrap();
+
+        let mut result = BulkResult::new();
+        for mail_id in ["m1", "m2"] {
+            let outcome = assignments::move_mail_to_project(&conn, mail_id, &proj.id);
+            result.push(mail_id.to_string(), outcome);
+        }
+
+        assert_eq!(result.succeeded, vec!["m1".to_string()]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, "m2");
+
+        let assigned = assignments::get_mails_by_project(&conn, &proj.id).unwrap();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].id, "m1");
+    }
+
+    #[test]
+    fn test_bulk_move_mails_removes_pending_for_succeeded_only() {
+        // 割り当てが確定した m1 の Create 提案は除去され、失敗した m2 の提案は残る
+        use crate::classifier::service::PendingClassifications;
+        use crate::models::classifier::{ClassifyAction, ClassifyResult};
+
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        let m1 = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-13T10:00:00");
+        mails::insert_mail(&conn, &m1).unwrap();
+        // m2 はDBに存在しない → move は失敗する
+
+        let req = CreateProjectRequest {
+            account_id: "acc1".into(),
+            name: "Proj".into(),
+            description: None,
+            color: None,
+            parent_id: None,
+        };
+        let proj = projects::insert_project(&conn, &req).unwrap();
+
+        let suggestion = ClassifyResult {
+            action: ClassifyAction::Create {
+                project_name: "Suggested".into(),
+                description: "desc".into(),
+                parent_project_id: None,
+            },
+            confidence: 0.8,
+            reason: "test".into(),
+        };
+        pending.insert("m1".into(), suggestion.clone()).unwrap();
+        pending.insert("m2".into(), suggestion).unwrap();
+
+        // bulk_move_mails コマンド本体と同じループ
+        let mut result = BulkResult::new();
+        for mail_id in ["m1", "m2"] {
+            let outcome = move_mail_inner(&conn, &pending, mail_id, &proj.id);
+            result.push(mail_id.to_string(), outcome);
+        }
+
+        assert_eq!(result.succeeded, vec!["m1".to_string()]);
+        assert!(!pending.contains("m1").unwrap(), "確定した提案は除去");
+        assert!(pending.contains("m2").unwrap(), "失敗した提案は保持");
+    }
+
+    #[test]
+    fn test_bulk_move_mails_all_succeed() {
+        let conn = setup_db();
+        let m1 = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-13T10:00:00");
+        let m2 = make_mail("m2", "<msg2@ex.com>", "World", "2026-07-13T11:00:00");
+        mails::insert_mail(&conn, &m1).unwrap();
+        mails::insert_mail(&conn, &m2).unwrap();
+
+        let req = CreateProjectRequest {
+            account_id: "acc1".into(),
+            name: "Proj".into(),
+            description: None,
+            color: None,
+            parent_id: None,
+        };
+        let proj = projects::insert_project(&conn, &req).unwrap();
+
+        let mut result = BulkResult::new();
+        for mail_id in ["m1", "m2"] {
+            let outcome = assignments::move_mail_to_project(&conn, mail_id, &proj.id);
+            result.push(mail_id.to_string(), outcome);
+        }
+
+        assert_eq!(result.succeeded.len(), 2);
+        assert!(result.failed.is_empty());
     }
 }

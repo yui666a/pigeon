@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod bulk_result;
 pub mod cases;
 pub mod dispatch;
 pub mod driver;
@@ -9,6 +10,7 @@ pub mod risk;
 pub mod traits;
 
 pub use audit::{AuditEntry, AuditSink, InMemoryAuditSink, NoOpAuditSink, SqliteAuditSink};
+pub use bulk_result::BulkResult;
 pub use dispatch::dispatch;
 pub use driver::Driver;
 pub use gate::GateOutcome;

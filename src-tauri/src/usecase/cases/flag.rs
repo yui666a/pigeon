@@ -1,12 +1,16 @@
 //! フラグ・既読系の Reversible use case（Phase 4-3 Sensitive 抽出）。
-//! 本体は commands 側の service 関数（set_flagged_service 等）に委譲する。
 
 use serde::Deserialize;
 
-use crate::commands::flag_commands::{mark_unread_service, set_flagged_service};
-use crate::commands::mail_commands::mark_read_service;
 use crate::context::Ctx;
+use crate::credentials::resolve_imap_credentials;
+use crate::db::{accounts, mails};
 use crate::error::AppError;
+use crate::mail_sync::imap_client::{self, ImapCredentials};
+use crate::mail_sync::mail_policy::is_local_only;
+use crate::models::account::Account;
+use crate::models::mail::ServerLocation;
+use crate::state::DbState;
 use crate::usecase::{Driver, Registry, Risk, UseCase};
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -120,6 +124,145 @@ fn push_in_background(driver: Driver) -> bool {
     driver == Driver::Ui
 }
 
+/// サーバー反映（既読・未読・スター）を、`background` なら投げっぱなしで、
+/// そうでなければ完了まで待って実行する。投げっぱなしの失敗は返す相手がいないので
+/// ログだけにし、待つ場合は呼び出し側が結果を知るために待っているので Err で返す。
+/// どちらでも DB の更新は戻さない（次回同期のフラグ再同期で収束する）。
+async fn run_server_push(
+    background: bool,
+    label: String,
+    push: impl std::future::Future<Output = Result<(), AppError>> + Send + 'static,
+) -> Result<(), AppError> {
+    if !background {
+        return push.await.map_err(|e| {
+            AppError::Imap(format!(
+                "サーバーへの反映に失敗しました。ローカルの変更は次回の同期でサーバーの状態に戻ります: {e}"
+            ))
+        });
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = push.await {
+            eprintln!("[warn] {label}: failed to update the flag on server: {e}");
+        }
+    });
+    Ok(())
+}
+
+/// mark_read の本体（Ctx 非依存な service 関数。use case と command が共用）。
+/// DB 更新と資格情報の解決は同期的に行い、IMAP への \Seen 反映のみ
+/// ベストエフォートで実行する（`background` は run_server_push を参照）。
+async fn mark_read_service(
+    state: &DbState,
+    secure_store: &crate::secure_store::SecureStore,
+    account_id: &str,
+    mail_id: &str,
+    background: bool,
+) -> Result<(), AppError> {
+    let location = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
+
+    if is_local_only(&location.folder, location.uid_confirmed) {
+        return Ok(());
+    }
+
+    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let credentials = resolve_imap_credentials(&account, secure_store).await?;
+
+    // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
+    let label = format!("mark_read (mail {mail_id}, uid {})", location.uid);
+    run_server_push(background, label, async move {
+        push_flag_remote(&account, &credentials, &location, RemoteFlagOp::SetSeen).await
+    })
+    .await
+}
+
+/// バックグラウンドで反映するフラグ操作の種別。
+#[derive(Clone, Copy)]
+enum RemoteFlagOp {
+    SetSeen,
+    RemoveSeen,
+    SetFlagged,
+    RemoveFlagged,
+}
+
+/// IMAP に接続して指定メールのフラグを更新する（既読・未読・スターの
+/// バックグラウンド処理の共通本体。AppHandle 非依存）。
+async fn push_flag_remote(
+    account: &Account,
+    credentials: &ImapCredentials,
+    location: &ServerLocation,
+    op: RemoteFlagOp,
+) -> Result<(), AppError> {
+    let mut session = imap_client::connect(account, credentials).await?;
+    let store_result = match op {
+        RemoteFlagOp::SetSeen => imap_client::store_seen_flag(&mut session, location).await,
+        RemoteFlagOp::RemoveSeen => imap_client::remove_seen_flag(&mut session, location).await,
+        RemoteFlagOp::SetFlagged => imap_client::store_flagged(&mut session, location, true).await,
+        RemoteFlagOp::RemoveFlagged => {
+            imap_client::store_flagged(&mut session, location, false).await
+        }
+    };
+    imap_client::close(session).await;
+    store_result
+}
+
+/// set_flagged の本体（Ctx 非依存な service 関数。use case と command が共用）。
+/// DB は即時更新し、IMAP への \Flagged 反映はベストエフォートで実行する
+/// （mark_read と同型。`background` は run_server_push を参照）。
+async fn set_flagged_service(
+    state: &DbState,
+    secure_store: &crate::secure_store::SecureStore,
+    account_id: &str,
+    mail_id: &str,
+    flagged: bool,
+    background: bool,
+) -> Result<(), AppError> {
+    let location = state.with_conn(|conn| mails::set_flagged(conn, mail_id, flagged))?;
+
+    if is_local_only(&location.folder, location.uid_confirmed) {
+        return Ok(());
+    }
+
+    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let credentials = resolve_imap_credentials(&account, secure_store).await?;
+
+    let op = if flagged {
+        RemoteFlagOp::SetFlagged
+    } else {
+        RemoteFlagOp::RemoveFlagged
+    };
+    let label = format!("set_flagged (mail {mail_id}, uid {})", location.uid);
+    run_server_push(background, label, async move {
+        push_flag_remote(&account, &credentials, &location, op).await
+    })
+    .await
+}
+
+/// mark_unread の本体（Ctx 非依存な service 関数。use case と command が共用）。
+/// DB は即時更新し、IMAP への \Seen 除去はベストエフォートで実行する
+/// （mark_read の逆。`background` は run_server_push を参照）。
+async fn mark_unread_service(
+    state: &DbState,
+    secure_store: &crate::secure_store::SecureStore,
+    account_id: &str,
+    mail_id: &str,
+    background: bool,
+) -> Result<(), AppError> {
+    let location = state.with_conn(|conn| mails::mark_unread(conn, mail_id))?;
+
+    if is_local_only(&location.folder, location.uid_confirmed) {
+        return Ok(());
+    }
+
+    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
+    let credentials = resolve_imap_credentials(&account, secure_store).await?;
+
+    let label = format!("mark_unread (mail {mail_id}, uid {})", location.uid);
+    run_server_push(background, label, async move {
+        push_flag_remote(&account, &credentials, &location, RemoteFlagOp::RemoveSeen).await
+    })
+    .await
+}
+
 pub fn register_flag_cases(registry: &mut Registry) {
     registry.register(SetFlaggedUseCase);
     registry.register(MarkReadUseCase);
@@ -132,8 +275,7 @@ mod tests {
 
     use super::*;
     use crate::classifier::service::{ClassifyBatches, PendingClassifications};
-    use crate::db::mails;
-    use crate::state::{DbState, SyncLocks};
+    use crate::state::SyncLocks;
     use crate::test_helpers::{make_mail, setup_db};
 
     #[test]
@@ -155,7 +297,7 @@ mod tests {
     async fn test_waiting_push_completes_before_returning() {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = done.clone();
-        crate::commands::mail_commands::run_server_push(false, "t".into(), async move {
+        run_server_push(false, "t".into(), async move {
             tokio::task::yield_now().await;
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -168,7 +310,7 @@ mod tests {
     #[tokio::test]
     async fn test_waiting_push_reports_the_server_failure() {
         // CLI / MCP が成功（終了コード 0）を返すと、次回同期で変更が戻ることに気づけない
-        let result = crate::commands::mail_commands::run_server_push(false, "t".into(), async {
+        let result = run_server_push(false, "t".into(), async {
             Err(AppError::Imap("offline".into()))
         })
         .await;
@@ -179,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_background_push_does_not_fail_the_operation() {
-        let result = crate::commands::mail_commands::run_server_push(true, "t".into(), async {
+        let result = run_server_push(true, "t".into(), async {
             Err(AppError::Imap("offline".into()))
         })
         .await;

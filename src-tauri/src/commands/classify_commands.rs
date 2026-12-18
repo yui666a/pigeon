@@ -218,20 +218,6 @@ pub async fn get_unclassified_threads(
     })
 }
 
-/// メール1件を案件へ割り当てる本体。`bulk_move_mails` から1件ずつ再利用される。
-/// 単件移動の入口は bulk に一本化しているため、この関数を直接呼ぶ command はない
-/// （設計判断: docs/adr/0004-ai-native-dispatch-architecture.md D12）。
-pub(crate) fn move_mail_inner(
-    conn: &rusqlite::Connection,
-    pending: &PendingClassifications,
-    mail_id: &str,
-    project_id: &str,
-) -> Result<(), AppError> {
-    assignments::move_mail_to_project(conn, mail_id, project_id)?;
-    // 割り当てが確定したので、残っている提案があれば除去する
-    pending.remove(mail_id)
-}
-
 /// 選択された複数メールから、新規案件の名前・説明を LLM に提案させる。
 /// 案件作成・メール移動はフロント側で既存の create_project / bulk_move_mails
 /// を合成して行うため、この command は「提案の取得」だけを担う。
@@ -525,40 +511,6 @@ mod tests {
         assert_eq!(unclassified, ["m2"]);
     }
 
-    // --- move_mail flow ---
-
-    #[test]
-    fn test_move_mail_between_projects() {
-        let conn = setup_db();
-        insert_test_mail(&conn, "m1", "Moving Mail");
-
-        let req1 = CreateProjectRequest {
-            account_id: "acc1".into(),
-            name: "Project A".into(),
-            description: None,
-            color: None,
-            parent_id: None,
-        };
-        let req2 = CreateProjectRequest {
-            account_id: "acc1".into(),
-            name: "Project B".into(),
-            description: None,
-            color: None,
-            parent_id: None,
-        };
-        let proj_a = projects::insert_project(&conn, &req1).unwrap();
-        let proj_b = projects::insert_project(&conn, &req2).unwrap();
-
-        assignments::assign_mail(&conn, "m1", &proj_a.id, "ai", Some(0.9)).unwrap();
-        assignments::move_mail_to_project(&conn, "m1", &proj_b.id).unwrap();
-
-        let mails_a = assignments::get_mails_by_project(&conn, &proj_a.id).unwrap();
-        let mails_b = assignments::get_mails_by_project(&conn, &proj_b.id).unwrap();
-        assert!(mails_a.is_empty());
-        assert_eq!(mails_b.len(), 1);
-        assert_eq!(mails_b[0].id, "m1");
-    }
-
     // --- pending リーク防止: 割り当てが確定する全経路で提案が除去される ---
 
     fn pending_create_result() -> ClassifyResult {
@@ -582,42 +534,6 @@ mod tests {
             parent_id: None,
         };
         projects::insert_project(conn, &req).unwrap()
-    }
-
-    #[test]
-    fn test_move_mail_removes_pending_entry() {
-        let conn = setup_db();
-        let pending = PendingClassifications::new();
-        insert_test_mail(&conn, "m1", "Subject");
-        let proj = insert_project_for(&conn, "Proj");
-        pending
-            .insert("m1".into(), pending_create_result())
-            .unwrap();
-
-        move_mail_inner(&conn, &pending, "m1", &proj.id).unwrap();
-
-        assert!(
-            !pending.contains("m1").unwrap(),
-            "手動割り当てで確定したら提案は残らない"
-        );
-    }
-
-    #[test]
-    fn test_move_mail_failure_keeps_pending_entry() {
-        let conn = setup_db();
-        let pending = PendingClassifications::new();
-        // メールがDBに無いので move は失敗する
-        pending
-            .insert("ghost".into(), pending_create_result())
-            .unwrap();
-
-        let result = move_mail_inner(&conn, &pending, "ghost", "proj-x");
-
-        assert!(result.is_err());
-        assert!(
-            pending.contains("ghost").unwrap(),
-            "割り当てが確定していないときは提案を保持する"
-        );
     }
 
     #[test]
