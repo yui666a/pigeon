@@ -22,5 +22,6 @@ pub mod search;
 pub mod sent_sync;
 pub mod settings;
 pub(crate) mod tx;
+pub mod uid_rebind;
 pub mod vec_ext;
 pub mod vec_search;

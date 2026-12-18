@@ -294,6 +294,28 @@ fn build_body_part(mail: &OutgoingMail) -> BodyPart {
     }
 }
 
+/// 送信全体の上限を決めるときに想定する最低の上り速度（約 512kbps）。
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 64 * 1024;
+/// 接続・認証・応答待ちのぶん。
+const SEND_TIMEOUT_BASE: Duration = Duration::from_secs(30);
+
+/// 送信全体の上限。lettre の `timeout` は TCP 接続にしか効かず、応答しないサーバーで
+/// 止まらないよう全体の上限は要る。固定値だと大きな添付が毎回失敗するため、
+/// 本文のサイズに比例させる。
+fn send_timeout(message_bytes: usize) -> Duration {
+    SEND_TIMEOUT_BASE + Duration::from_secs(message_bytes as u64 / MIN_UPLOAD_BYTES_PER_SEC)
+}
+
+/// 全体の上限で打ち切ったときのエラー。どの段階で切れたかは lettre の外から
+/// 分からず、本文を送り終えた後なら届いている。失敗と断定すると再送で二重送信になる。
+fn timeout_error(limit: Duration) -> AppError {
+    AppError::SmtpOutcomeUnknown(format!(
+        "送信が {} 秒で完了しなかったため打ち切りました。相手に届いている可能性があります。\
+         届いていても Pigeon の送信済みには残らないため、宛先に届いたかを確かめてから再送してください",
+        limit.as_secs()
+    ))
+}
+
 /// SMTP送信。ポート465はImplicit TLS、それ以外はSTARTTLS。
 /// 認証は AuthType に応じて PLAIN/LOGIN または XOAUTH2
 pub async fn send(
@@ -326,9 +348,10 @@ pub async fn send(
         .timeout(Some(Duration::from_secs(30)))
         .build();
 
-    tokio::time::timeout(Duration::from_secs(30), transport.send(message))
+    let limit = send_timeout(message.formatted().len());
+    tokio::time::timeout(limit, transport.send(message))
         .await
-        .map_err(|_| AppError::Smtp("SMTP送信がタイムアウトしました (30s)".into()))?
+        .map_err(|_| timeout_error(limit))?
         .map_err(|e| AppError::Smtp(format!("SMTP送信に失敗: {}", e)))?;
     Ok(())
 }
@@ -336,6 +359,29 @@ pub async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_send_timeout_grows_with_message_size() {
+        // 25MB の添付（base64 で約 34MB）を 30 秒で送るには上り 9Mbps 以上が要る
+        let small = send_timeout(10 * 1024);
+        let large = send_timeout(34 * 1024 * 1024);
+        assert!(small >= Duration::from_secs(30));
+        assert!(
+            large
+                >= SEND_TIMEOUT_BASE
+                    + Duration::from_secs(34 * 1024 * 1024 / MIN_UPLOAD_BYTES_PER_SEC),
+            "接続・認証のぶん + 最低想定の上り速度で送り切れる時間: {large:?}"
+        );
+    }
+
+    #[test]
+    fn test_timeout_error_tells_the_result_is_unknown() {
+        // 本文送信後の打ち切りは送れている可能性がある。失敗と言うと再送で二重送信になる
+        let err = timeout_error(Duration::from_secs(60));
+        assert!(matches!(err, AppError::SmtpOutcomeUnknown(_)));
+        // フロントはこの目印で「結果不明」を見分け、ワンクリックの再送を止める
+        assert!(err.to_string().starts_with("Send outcome unknown"), "{err}");
+    }
 
     #[test]
     fn test_parse_mailbox_accepts_quoted_display_name_with_comma() {
