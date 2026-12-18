@@ -79,4 +79,48 @@ describe("Modal", () => {
     expect(dialog.className).toContain("w-80");
     expect(dialog.className).toContain("p-4");
   });
+
+  it("開くとフォーカスを中へ移し、閉じると元の要素へ戻す", () => {
+    const opener = document.body.appendChild(document.createElement("button"));
+    opener.focus();
+    const { unmount } = render(
+      <Modal ariaLabel="テスト" onClose={() => {}}>
+        <button>中</button>
+      </Modal>,
+    );
+    expect(screen.getByRole("dialog")).toHaveFocus();
+    unmount();
+    expect(opener).toHaveFocus();
+    opener.remove();
+  });
+
+  it("Tab は端で折り返して背面へ出ない", () => {
+    render(
+      <Modal ariaLabel="テスト" onClose={() => {}}>
+        <button>最初</button>
+        <button>最後</button>
+      </Modal>,
+    );
+    const first = screen.getByRole("button", { name: "最初" });
+    const last = screen.getByRole("button", { name: "最後" });
+    last.focus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+  });
+
+  it("重なっているときの Escape は最前面だけを閉じる", () => {
+    const back = vi.fn();
+    const front = vi.fn();
+    render(
+      <>
+        <Modal ariaLabel="背面" onClose={back}>a</Modal>
+        <Modal ariaLabel="前面" onClose={front}>b</Modal>
+      </>,
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(front).toHaveBeenCalledTimes(1);
+    expect(back).not.toHaveBeenCalled();
+  });
 });
