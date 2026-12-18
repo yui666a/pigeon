@@ -437,6 +437,37 @@ mod tests {
     }
 
     #[test]
+    fn test_classify_response_survives_the_round_trip_through_the_bus() {
+        // command は JSON から型に戻して返す。flatten とタグ付き enum の組なので、
+        // 書き出しと読み込みが対称でないと UI に届かない
+        use crate::models::classifier::{ClassifyAction, ClassifyResult};
+        for action in [
+            ClassifyAction::Assign {
+                project_id: "p1".into(),
+            },
+            ClassifyAction::Create {
+                project_name: "新規".into(),
+                description: "説明".into(),
+                parent_project_id: None,
+            },
+            ClassifyAction::Unclassified,
+        ] {
+            let response = ClassifyResponse {
+                mail_id: "m1".into(),
+                result: ClassifyResult {
+                    action,
+                    confidence: 0.55,
+                    reason: "理由".into(),
+                },
+            };
+            let sent = serde_json::to_value(&response).expect("serialize");
+            let received: ClassifyResponse =
+                serde_json::from_value(sent.clone()).expect("deserialize");
+            assert_eq!(serde_json::to_value(received).expect("serialize"), sent);
+        }
+    }
+
+    #[test]
     fn test_progress_payload_matches_frontend_contract() {
         // キー名は src/types/classifier.ts の ClassifyProgressEvent と一致させる。
         // 変更すると進捗表示と未分類一覧の即時反映が無言で壊れる
