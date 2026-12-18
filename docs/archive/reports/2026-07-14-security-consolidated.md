@@ -1,9 +1,9 @@
-# Pigeon セキュリティ統合レポート（result-report.md）
+# Pigeon セキュリティ統合レポート
 
-- **対象**: `/Users/h.aiso/Projects/pigeon`（Tauri 2 + Rust + React 19/TypeScript のデスクトップメールクライアント）
+- **対象**: `<リポジトリのルート>`（Tauri 2 + Rust + React 19/TypeScript のデスクトップメールクライアント）
 - **作成日**: 2026-07-14
-- **統合元**: `report.md`（セキュリティ監査レポート、16項目）と `report2.md`（Codex 向け修正指示書、16項目）
-- **統合方針**: 両レポートの指摘を重複排除して18項目に統合した。深刻度が食い違う項目は、後発で再検証済みの `report2.md` の評価を優先し、差異を各項目に注記した。修正方針と受け入れ基準は詳細な `report2.md` を基礎とし、`report.md` にのみある指摘（外部画像、Risk ゲート）を追加した。
+- **統合元**: `2026-07-14-security-audit.md`（セキュリティ監査レポート、16項目）と `2026-07-14-security-fix-instructions.md`（Codex 向け修正指示書、16項目）
+- **統合方針**: 両レポートの指摘を重複排除して18項目に統合した。深刻度が食い違う項目は、後発で再検証済みの `2026-07-14-security-fix-instructions.md` の評価を優先し、差異を各項目に注記した。修正方針と受け入れ基準は詳細な `2026-07-14-security-fix-instructions.md` を基礎とし、`2026-07-14-security-audit.md` にのみある指摘（外部画像、Risk ゲート）を追加した。
 
 ## 前提
 

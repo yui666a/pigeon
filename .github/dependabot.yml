@@ -1,4 +1,4 @@
-# 依存の既知脆弱性・更新の追従（result-report.md #16）。
+# 依存の既知脆弱性・更新の追従（docs/archive/reports/2026-07-14-security-consolidated.md #16）。
 # DOMPurify の脆弱性が放置された構造的原因（依存スキャンの不在）への対処。
 version: 2
 updates:
