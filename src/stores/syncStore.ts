@@ -25,6 +25,7 @@ interface SyncState {
   backfillAccount: (accountId: string, limit: number) => Promise<void>;
   initSyncListener: () => Promise<() => void>;
   initNewMailListener: () => Promise<() => void>;
+  initReauthListener: () => Promise<() => void>;
   initBackfillListener: () => Promise<() => void>;
 }
 
@@ -59,6 +60,18 @@ function refreshListsIfShowing(accountId: string): void {
   void mail.fetchUnclassified(accountId);
 }
 
+/** 再認証が必要な失敗は再ログインの案内に、それ以外はトーストにする */
+function reportFailure(accountId: string, e: unknown): void {
+  if (isReauthError(e)) markReauthRequired(accountId);
+  else useErrorStore.getState().addError(errorMessage(e));
+}
+
+function markReauthRequired(accountId: string): void {
+  useSyncStore.setState((state) => ({
+    reauthAccounts: { ...state.reauthAccounts, [accountId]: true },
+  }));
+}
+
 export const useSyncStore = create<SyncState>((set, get) => ({
   syncingAccounts: {},
   reauthAccounts: {},
@@ -84,17 +97,11 @@ export const useSyncStore = create<SyncState>((set, get) => ({
       void useMailStore.getState().fetchUnreadCounts(accountId);
       return count;
     } catch (e) {
-      const isReauth = isReauthError(e);
       set((state) => ({
         syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
-        reauthAccounts: isReauth
-          ? { ...state.reauthAccounts, [accountId]: true }
-          : state.reauthAccounts,
         syncProgress: null,
       }));
-      if (!isReauth) {
-        useErrorStore.getState().addError(errorMessage(e));
-      }
+      reportFailure(accountId, e);
       return 0;
     }
   },
@@ -116,7 +123,7 @@ export const useSyncStore = create<SyncState>((set, get) => ({
       refreshListsIfShowing(accountId);
     } catch (e) {
       set({ backfilling: false, backfillProgress: null });
-      useErrorStore.getState().addError(errorMessage(e));
+      reportFailure(accountId, e);
     }
   },
 
@@ -138,6 +145,10 @@ export const useSyncStore = create<SyncState>((set, get) => ({
     return unlisten;
   },
 
+  // 新着の監視は再認証が必要になると止まる。知らせないと、新着が来ないことに気づけない
+  initReauthListener: () =>
+    listenTo("reauth-required", (event) => markReauthRequired(event.payload.account_id)),
+
   initNewMailListener: async () => {
     // バックエンドの IMAP IDLE 監視が新着を検知したら、既存の同期経路で取り込む。
     // 表示中アカウントと無関係に同期してよい（一覧への反映可否は sync-progress
@@ -157,10 +168,14 @@ export const useSyncStore = create<SyncState>((set, get) => ({
   },
 }));
 
-// 再認証が済んだアカウントを同期し直す（成功すれば再ログイン表示も下りる）。accountStore から
+// 再認証が済んだアカウントの再ログイン表示を下ろし、同期し直す。同期の完了を待って下ろさないのは、
+// 溜まったメールの取得に何分もかかり、ログインに失敗したように見えるため。accountStore から
 // 呼ばないのは、accountStore が本ストアを import すると循環し、先に accountStore を読み込んだとき
 // 下の subscribe が未初期化の useAccountStore に触れてロードに失敗するため。
 useAccountStore.subscribe((state, prev) => {
   if (state.oauthStatus !== "success" || prev.oauthStatus === "success") return;
-  if (prev.reauthAccountId) void useSyncStore.getState().syncAccount(prev.reauthAccountId);
+  const accountId = prev.reauthAccountId;
+  if (!accountId) return;
+  useSyncStore.setState((s) => ({ reauthAccounts: omitKey(s.reauthAccounts, accountId) }));
+  void useSyncStore.getState().syncAccount(accountId);
 });

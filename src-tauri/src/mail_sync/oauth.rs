@@ -13,6 +13,8 @@ use crate::models::account::OAuthTokenData;
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_SCOPES: &str = "https://mail.google.com/ openid email";
+/// IMAP / SMTP に要る権限。
+const GOOGLE_MAIL_SCOPE: &str = "https://mail.google.com/";
 pub const GOOGLE_IMAP_HOST: &str = "imap.gmail.com";
 pub const GOOGLE_IMAP_PORT: u16 = 993;
 pub const GOOGLE_SMTP_HOST: &str = "smtp.gmail.com";
@@ -232,6 +234,21 @@ pub struct TokenResponse {
     pub expires_in: i64,
     pub id_token: Option<String>,
     pub token_type: String,
+    /// 利用者が実際に許可した権限（空白区切り）。要求した権限より少ないことがある
+    pub scope: Option<String>,
+}
+
+/// メールの権限が許可されたか確かめる。同意画面でチェックを外してもログインは成功し、
+/// IMAP の認証だけが失敗するので、トークンを保存する前に弾く。
+pub fn ensure_mail_scope(response: &TokenResponse) -> Result<(), AppError> {
+    match &response.scope {
+        Some(scope) if !scope.split(' ').any(|s| s == GOOGLE_MAIL_SCOPE) => Err(AppError::OAuth(
+            "メールへのアクセスが許可されていません。もう一度ログインし、Google の確認画面で\
+             メールの項目にチェックを付けてください"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -903,6 +920,7 @@ mod tests {
             expires_in: 3600,
             id_token: None,
             token_type: "Bearer".into(),
+            scope: None,
         };
 
         let data = build_token_data(&response, "user@gmail.com", None).unwrap();
@@ -919,6 +937,7 @@ mod tests {
             expires_in: 3600,
             id_token: None,
             token_type: "Bearer".into(),
+            scope: None,
         };
 
         let data = build_token_data(&response, "user@gmail.com", Some("1//existing")).unwrap();
@@ -933,6 +952,7 @@ mod tests {
             expires_in: 3600,
             id_token: None,
             token_type: "Bearer".into(),
+            scope: None,
         };
 
         let result = build_token_data(&response, "user@gmail.com", None);

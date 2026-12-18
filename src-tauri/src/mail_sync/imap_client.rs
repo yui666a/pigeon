@@ -149,7 +149,7 @@ pub async fn connect_with_io_timeout(
     let (host, port) = (&account.imap_host, account.imap_port);
     match auth_type {
         AuthType::Plain => connect_plain(host, port, username, credential, io_timeout).await,
-        AuthType::Oauth2 => connect_xoauth2(host, port, username, credential, io_timeout).await,
+        AuthType::Oauth2 => connect_xoauth2(account, username, credential, io_timeout).await,
     }
 }
 
@@ -200,13 +200,12 @@ async fn connect_plain(
 }
 
 async fn connect_xoauth2(
-    host: &str,
-    port: u16,
+    account: &Account,
     email: &str,
     access_token: &str,
     io_timeout: Duration,
 ) -> Result<ImapSession, AppError> {
-    let mut client = establish_tls(host, port, io_timeout).await?;
+    let mut client = establish_tls(&account.imap_host, account.imap_port, io_timeout).await?;
 
     // Read the server greeting — this is critical!
     // Without consuming the greeting, authenticate() hangs waiting for it.
@@ -221,8 +220,20 @@ async fn connect_xoauth2(
     let session = tokio::time::timeout(AUTH_TIMEOUT, client.authenticate("XOAUTH2", authenticator))
         .await
         .map_err(|_| AppError::Imap("XOAUTH2 authentication timed out (15s)".into()))?
-        .map_err(|e| AppError::Imap(format!("XOAUTH2 authentication failed: {}", e.0)))?;
+        .map_err(|(e, _)| xoauth2_error(&account.id, e))?;
     Ok(session)
+}
+
+/// トークンが拒否されたら再認証を求める。更新トークンが有効でも、メールの権限が無い・
+/// 取り消された場合はここで初めて分かり、更新を繰り返しても直らない。
+fn xoauth2_error(account_id: &str, e: async_imap::error::Error) -> AppError {
+    match e {
+        async_imap::error::Error::No(detail) if detail.contains("[AUTHENTICATIONFAILED]") => {
+            eprintln!("[warn] XOAUTH2 rejected for account {account_id}: {detail}");
+            AppError::ReauthRequired(account_id.to_string())
+        }
+        other => AppError::Imap(format!("XOAUTH2 authentication failed: {other}")),
+    }
 }
 
 struct XOAuth2Authenticator {
@@ -1103,6 +1114,30 @@ mod tests {
             br#"{"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}"#,
         );
         assert_eq!(response, "");
+    }
+
+    #[test]
+    fn test_only_rejected_credentials_ask_for_reauth() {
+        use async_imap::error::Error;
+        let rejected = Error::No(
+            r#"code: None, info: Some("[AUTHENTICATIONFAILED] Invalid credentials (Failure)")"#
+                .into(),
+        );
+        assert!(matches!(
+            xoauth2_error("acc1", rejected),
+            AppError::ReauthRequired(id) if id == "acc1"
+        ));
+
+        // ログインし直しても直らない失敗では求めない
+        for other in [
+            Error::No(
+                r#"code: None, info: Some("[ALERT] Too many simultaneous connections. (Failure)")"#
+                    .into(),
+            ),
+            Error::ConnectionLost,
+        ] {
+            assert!(matches!(xoauth2_error("acc1", other), AppError::Imap(_)));
+        }
     }
 
     // --- ensure_raw_fetch_size: 添付オンデマンド取得のサイズ上限 ---

@@ -23,6 +23,7 @@ export function useAppEvents() {
       sync.initSyncListener(),
       sync.initBackfillListener(),
       sync.initNewMailListener(),
+      sync.initReauthListener(),
       mail.initMailAssignedListener(),
       useClassifyStore.getState().initProgressListener(),
       useAccountStore.getState().initDeepLinkListener(),
