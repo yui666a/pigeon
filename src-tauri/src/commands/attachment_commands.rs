@@ -68,7 +68,21 @@ pub(crate) fn load_cached_attachments(
 }
 
 /// 元メールのバイト列から添付を抽出し、キャッシュ保存して attachments に全置換で記録する。
+/// 失敗したら書いたファイルを残さない。取得中にメールが削除されると記録が外部キー違反で
+/// 失敗し、残したファイルは以後どの削除からも辿れない。
 pub(crate) fn cache_attachments(
+    conn: &rusqlite::Connection,
+    cache_root: &Path,
+    mail_id: &str,
+    raw: &[u8],
+) -> Result<Vec<Attachment>, AppError> {
+    write_and_record_attachments(conn, cache_root, mail_id, raw)
+        .inspect_err(|_| remove_attachment_cache(cache_root, mail_id))
+}
+
+/// ファイルをすべて書き終えてから、記録を 1 トランザクションで置き換える。1 件ずつ
+/// 記録すると、途中で失敗したときに一部が欠けた一覧が完全なキャッシュに見える。
+fn write_and_record_attachments(
     conn: &rusqlite::Connection,
     cache_root: &Path,
     mail_id: &str,
@@ -80,10 +94,8 @@ pub(crate) fn cache_attachments(
     std::fs::create_dir_all(&dir)
         .map_err(|e| AppError::FileIo(format!("Failed to create cache dir: {}", e)))?;
 
-    attachments::delete_by_mail_id(conn, mail_id)?;
-
     let mut used_names: HashSet<String> = HashSet::new();
-    let mut result = Vec::with_capacity(extracted.len());
+    let mut written = Vec::with_capacity(extracted.len());
     for (i, att) in extracted.iter().enumerate() {
         let mut filename = sanitize_filename(att.filename.as_deref(), i);
         // 同名添付の衝突は連番プレフィックスで回避する
@@ -95,18 +107,26 @@ pub(crate) fn cache_attachments(
         let path = dir.join(&filename);
         std::fs::write(&path, &att.data)
             .map_err(|e| AppError::FileIo(format!("Failed to write cache file: {}", e)))?;
-
-        result.push(attachments::insert_attachment(
-            conn,
-            mail_id,
-            &filename,
-            &att.mime_type,
-            att.data.len() as i64,
-            &path.to_string_lossy(),
-            att.content_id.as_deref(),
-        )?);
+        written.push((att, filename, path));
     }
-    Ok(result)
+
+    crate::db::tx::with_tx(conn, |conn| {
+        attachments::delete_by_mail_id(conn, mail_id)?;
+        written
+            .iter()
+            .map(|(att, filename, path)| {
+                attachments::insert_attachment(
+                    conn,
+                    mail_id,
+                    filename,
+                    &att.mime_type,
+                    att.data.len() as i64,
+                    &path.to_string_lossy(),
+                    att.content_id.as_deref(),
+                )
+            })
+            .collect()
+    })
 }
 
 /// メール削除後に添付キャッシュディレクトリ `{cache_root}/{mail_id}` を
@@ -489,6 +509,52 @@ mod tests {
         // 再取得してもレコードは全置換され重複しない
         let records = attachments::get_by_mail_id(&conn, "m1").unwrap();
         assert_eq!(records.len(), 1);
+    }
+
+    const TWO_ATTACHMENTS_EMAIL: &[u8] = b"From: a@example.com\r\n\
+        To: b@example.com\r\n\
+        Subject: s\r\n\
+        MIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=\"B\"\r\n\
+        \r\n\
+        --B\r\n\
+        Content-Type: application/pdf\r\n\
+        Content-Disposition: attachment; filename=\"a.pdf\"\r\n\
+        \r\n\
+        one\r\n\
+        --B\r\n\
+        Content-Type: application/pdf\r\n\
+        Content-Disposition: attachment; filename=\"b.pdf\"\r\n\
+        \r\n\
+        two\r\n\
+        --B--\r\n";
+
+    #[test]
+    fn test_failed_write_leaves_no_partial_cache() {
+        let conn = setup_db();
+        insert_test_mail(&conn, "m1", "With attachments");
+        let tmp = tempfile::tempdir().unwrap();
+        // 2 つ目の添付と同じ名前のディレクトリで、書き込みだけを失敗させる
+        std::fs::create_dir_all(tmp.path().join("m1/b.pdf")).unwrap();
+
+        assert!(cache_attachments(&conn, tmp.path(), "m1", TWO_ATTACHMENTS_EMAIL).is_err());
+
+        assert!(load_cached_attachments(&conn, "m1").unwrap().is_none());
+        assert!(attachments::get_by_mail_id(&conn, "m1").unwrap().is_empty());
+        assert!(!tmp.path().join("m1").exists());
+        // 次の取得は最初からやり直せる
+        let retried = cache_attachments(&conn, tmp.path(), "m1", TWO_ATTACHMENTS_EMAIL).unwrap();
+        assert_eq!(retried.len(), 2);
+    }
+
+    #[test]
+    fn test_mail_deleted_while_fetching_leaves_no_files() {
+        let conn = setup_db();
+        let tmp = tempfile::tempdir().unwrap();
+
+        assert!(cache_attachments(&conn, tmp.path(), "deleted", MULTIPART_EMAIL).is_err());
+
+        assert!(!tmp.path().join("deleted").exists());
     }
 
     #[test]

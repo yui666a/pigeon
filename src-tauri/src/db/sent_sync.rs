@@ -120,6 +120,25 @@ pub fn confirm_uid(conn: &Connection, mail_id: &str, uid: u32) -> Result<(), App
     Ok(())
 }
 
+/// 同期で取り込んだ 1 通を反映した結果。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// 新規の取り込みが起きたか（同期件数の集計用。確定・統合・スキップは false）
+    pub inserted: bool,
+    /// 重複の統合で削除した行の ID。添付キャッシュは行を消すと辿れなくなるので、
+    /// 呼び出し側がこの ID で消す（DB 層はファイルに触らない）
+    pub removed_mail_id: Option<String>,
+}
+
+impl MergeOutcome {
+    pub fn inserted(inserted: bool) -> Self {
+        Self {
+            inserted,
+            removed_mail_id: None,
+        }
+    }
+}
+
 /// Sent 同期用のマージ挿入。サーバー同期行 `mail`（正しい uid・uid_confirmed=true）を
 /// ローカルへ取り込む。同一 (account_id, 'Sent', message_id) の送信時ローカル行があれば
 /// その行の uid をサーバー値へ確定して二重行を防ぎ、案件割り当てを保持する。
@@ -131,20 +150,18 @@ pub fn confirm_uid(conn: &Connection, mail_id: &str, uid: u32) -> Result<(), App
 /// - 占有行が異なる message_id の未確定行（送信時の仮 uid）: 仮 uid を空き番号へ退避して続行
 /// - 占有行が異なる message_id の確定済み行: この行の取り込みをスキップして警告（バッチは継続させる）
 ///
-/// 戻り値は「新規の取り込みが起きたか」（同期件数の集計用。確定・統合・スキップは false）。
-///
 /// 判定（SELECT）から書き込み（DELETE/UPDATE/INSERT）までを1トランザクションで包む。
 /// 特に `merge_duplicate_sent_rows` は DELETE → UPDATE の複数書き込みのため、
 /// 途中失敗で削除だけが残ると案件割り当ての保持という設計意図が崩れる。
-pub fn upsert_sent_mail(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
+pub fn upsert_sent_mail(conn: &Connection, mail: &Mail) -> Result<MergeOutcome, AppError> {
     let tx = conn.unchecked_transaction()?;
-    let inserted = upsert_sent_mail_in_tx(&tx, mail)?;
+    let outcome = upsert_sent_mail_in_tx(&tx, mail)?;
     tx.commit()?;
-    Ok(inserted)
+    Ok(outcome)
 }
 
 /// `upsert_sent_mail` の本体。呼び出し側でトランザクション境界を張ること。
-fn upsert_sent_mail_in_tx(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
+fn upsert_sent_mail_in_tx(conn: &Connection, mail: &Mail) -> Result<MergeOutcome, AppError> {
     let existing_by_mid =
         get_mail_id_by_message_id(conn, &mail.account_id, &mail.folder, &mail.message_id)?;
 
@@ -167,18 +184,21 @@ fn upsert_sent_mail_in_tx(conn: &Connection, mail: &Mail) -> Result<bool, AppErr
             if let Some((occ_id, occ_mid, _)) = occupant {
                 if occ_mid == mail.message_id {
                     // 同一メールの重複行が uid スロットを占有 → 統合（割り当て保持側を残す）
-                    merge_duplicate_sent_rows(conn, &existing_id, &occ_id, mail.uid)?;
-                    return Ok(false);
+                    let removed = merge_duplicate_sent_rows(conn, &existing_id, &occ_id, mail.uid)?;
+                    return Ok(MergeOutcome {
+                        inserted: false,
+                        removed_mail_id: Some(removed),
+                    });
                 }
                 // 確定済みの別メールが占有 → 誤操作防止のためスキップ（バッチは継続）
                 eprintln!(
                     "[warn] Sent uid {} occupied by different message ({}); skipping confirm for {}",
                     mail.uid, occ_mid, mail.message_id
                 );
-                return Ok(false);
+                return Ok(MergeOutcome::default());
             }
             confirm_uid(conn, &existing_id, mail.uid)?;
-            Ok(false)
+            Ok(MergeOutcome::default())
         }
         None => {
             // 送信時ローカル行が無い（他クライアント送信）
@@ -188,22 +208,22 @@ fn upsert_sent_mail_in_tx(conn: &Connection, mail: &Mail) -> Result<bool, AppErr
                     "[warn] Sent uid {} occupied by different message ({}); skipping import of {}",
                     mail.uid, occ_mid, mail.message_id
                 );
-                return Ok(false);
+                return Ok(MergeOutcome::default());
             }
-            insert_mail(conn, mail)
+            insert_mail(conn, mail).map(MergeOutcome::inserted)
         }
     }
 }
 
 /// 同一メール（同一 message_id）の重複 Sent 行を統合する。案件割り当てを持つ側を残し、
 /// 他方を削除して、残した行を uid=サーバー値・uid_confirmed=1 に確定する。
-/// 両方とも割り当てを持たなければ keep_id を残す。
+/// 両方とも割り当てを持たなければ keep_id を残す。削除した行の ID を返す。
 fn merge_duplicate_sent_rows(
     conn: &Connection,
     keep_candidate: &str,
     other_candidate: &str,
     uid: u32,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     let keep_has = has_project_assignment(conn, keep_candidate)?;
     let other_has = has_project_assignment(conn, other_candidate)?;
     // 割り当てを持つ側を優先して残す（CASCADE で割り当てを失わないため）
@@ -215,7 +235,7 @@ fn merge_duplicate_sent_rows(
     // 先に重複行を消してから uid を確定（UNIQUE 衝突を避ける順序）
     delete_mail(conn, drop)?;
     confirm_uid(conn, keep, uid)?;
-    Ok(())
+    Ok(drop.to_string())
 }
 
 /// 指定メールに案件割り当てが1件以上あるか。
@@ -407,7 +427,7 @@ mod tests {
         let mut server = make_mail("s2", "<mid@pigeon.local>", "件名", "2026-07-12T10:00:00");
         server.folder = "Sent".into();
         server.uid = 5000;
-        let inserted = upsert_sent_mail(&conn, &server).unwrap();
+        let inserted = upsert_sent_mail(&conn, &server).unwrap().inserted;
         assert!(!inserted, "既存 message_id は新規挿入しない");
 
         // 行は1つのまま、uid はサーバー値に確定、案件割り当ては保持
@@ -461,8 +481,14 @@ mod tests {
         let mut server = make_mail("s_srv", "<mid@pigeon.local>", "件名", "2026-07-12T10:00:00");
         server.folder = "Sent".into();
         server.uid = 5000;
-        let inserted = upsert_sent_mail(&conn, &server).unwrap();
-        assert!(!inserted);
+        let outcome = upsert_sent_mail(&conn, &server).unwrap();
+        assert_eq!(
+            outcome,
+            MergeOutcome {
+                inserted: false,
+                removed_mail_id: Some("s_dup".into())
+            }
+        );
 
         // 割り当てを持つ s1 が残り uid=5000 に確定、占有行 s_dup は削除、案件割り当ては生存
         let all = get_mails_by_account(&conn, "acc1", "Sent").unwrap();
@@ -570,7 +596,7 @@ mod tests {
         server.uid = 5000;
         let result = upsert_sent_mail(&conn, &server);
         assert!(result.is_ok(), "衝突でも Err にせずバッチを継続できる");
-        assert!(!result.unwrap());
+        assert!(!result.unwrap().inserted);
 
         // s1 は uid=1・未確定のまま（誤って別メールの uid を奪わない）、占有行も無傷
         let s1 = get_mail_by_id(&conn, "s1").unwrap();
@@ -602,7 +628,9 @@ mod tests {
         let conn = setup_db();
         insert_mail(&conn, &provisional_sent("s1", "<mine@pigeon.local>", 10)).unwrap();
 
-        let inserted = upsert_sent_mail(&conn, &server_sent("srv", "<phone@x>", 10)).unwrap();
+        let inserted = upsert_sent_mail(&conn, &server_sent("srv", "<phone@x>", 10))
+            .unwrap()
+            .inserted;
 
         assert!(inserted);
         assert_eq!(get_mail_by_id(&conn, "srv").unwrap().uid, 10);
@@ -644,7 +672,7 @@ mod tests {
         );
         server.folder = "Sent".into();
         server.uid = 777;
-        let inserted = upsert_sent_mail(&conn, &server).unwrap();
+        let inserted = upsert_sent_mail(&conn, &server).unwrap().inserted;
         assert!(inserted, "未知の message_id は挿入される");
 
         let all = get_mails_by_account(&conn, "acc1", "Sent").unwrap();
