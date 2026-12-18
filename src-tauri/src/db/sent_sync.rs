@@ -76,7 +76,7 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
 
 /// account_id + folder + uid を占有している行の (id, message_id, uid_confirmed) を返す
 /// （無ければ None）。UNIQUE(account_id, folder, uid) 衝突の相手を特定するのに使う。
-fn find_uid_occupant(
+pub(crate) fn find_uid_occupant(
     conn: &Connection,
     account_id: &str,
     folder: &str,
@@ -95,7 +95,7 @@ fn find_uid_occupant(
 
 /// 未確定行の仮 uid をフォルダ内の max(uid)+1 へ移す。仮 uid はサーバー上のどの
 /// メールも指していないので、実 uid を持つメールに場所を譲ってよい。
-fn relocate_provisional_uid(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
+pub(crate) fn relocate_provisional_uid(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     conn.execute(
         "UPDATE mails
             SET uid = (SELECT MAX(m.uid) + 1 FROM mails m

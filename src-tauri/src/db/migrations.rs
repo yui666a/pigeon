@@ -180,6 +180,7 @@ const MIGRATIONS: &[Migration] = &[
     (24, migrate_v24),
     (25, migrate_v25),
     (26, migrate_v26),
+    (27, migrate_v27),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -751,6 +752,25 @@ fn migrate_v25(conn: &Connection) -> Result<(), AppError> {
 /// サイズ不明で全文を取った行や送信行と区別できない。既存行は 0（本文あり）とみなす。
 fn migrate_v26(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch("ALTER TABLE mails ADD COLUMN body_omitted INTEGER NOT NULL DEFAULT 0;")?;
+    Ok(())
+}
+
+/// フォルダごとの UIDVALIDITY（RFC 3501 §2.3.1.1）。変わったらそのフォルダの uid は
+/// 別メールを指しうるため、照合用に保存する。message_id の索引は、UIDVALIDITY が
+/// 変わった後に message_id で uid を付け直す取り込みで 1 通ごとに引くため。
+fn migrate_v27(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE folder_uid_validity (
+            account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            folder       TEXT NOT NULL,
+            uid_validity INTEGER NOT NULL,
+            PRIMARY KEY (account_id, folder)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mails_message_id
+            ON mails(account_id, folder, message_id);
+        ",
+    )?;
     Ok(())
 }
 
@@ -2447,6 +2467,29 @@ mod tests {
             })
             .unwrap();
         assert!(!omitted);
+    }
+
+    #[test]
+    fn test_migration_v27_scopes_uid_validity_to_the_account() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('a1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        crate::db::mails::apply_uid_validity(&conn, "a1", "INBOX", 100).unwrap();
+
+        // 同じ ID でアカウントを作り直しても、前のサーバーの値と照合しない
+        conn.execute("DELETE FROM accounts WHERE id = 'a1'", [])
+            .unwrap();
+        assert_eq!(
+            crate::db::mails::get_uid_validity(&conn, "a1", "INBOX").unwrap(),
+            None
+        );
     }
 
     #[test]
