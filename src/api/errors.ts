@@ -8,7 +8,7 @@
  */
 
 /** 失敗の種別。分岐が必要になったものだけを追加する */
-export type ApiErrorKind = "reauth" | "unknown";
+export type ApiErrorKind = "reauth" | "outcome_unknown" | "unknown";
 
 export class ApiError extends Error {
   readonly kind: ApiErrorKind;
@@ -24,13 +24,19 @@ export class ApiError extends Error {
  * （src-tauri の mail_sync が返す "Reauth required: <account_id>" に対応） */
 const REAUTH_MARKER = "Reauth required";
 
+/** 送信を打ち切り、届いたかが分からないときの目印
+ * （src-tauri の AppError::SmtpOutcomeUnknown の表示文の先頭に対応） */
+const OUTCOME_UNKNOWN_MARKER = "Send outcome unknown";
+
 /** invoke の失敗値（文字列 / Error / その他）を ApiError に正規化する */
 export function toApiError(e: unknown): ApiError {
   if (e instanceof ApiError) return e;
   const message = e instanceof Error ? e.message : String(e);
   const kind: ApiErrorKind = message.includes(REAUTH_MARKER)
     ? "reauth"
-    : "unknown";
+    : message.startsWith(OUTCOME_UNKNOWN_MARKER)
+      ? "outcome_unknown"
+      : "unknown";
   return new ApiError(kind, message);
 }
 
