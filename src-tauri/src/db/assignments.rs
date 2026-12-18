@@ -143,7 +143,7 @@ fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppEr
 }
 
 /// 一括分類の対象のままか（INBOX にあり、どの案件にも未割り当て）。
-/// メールが存在しなければ false。条件は `get_unclassified_mails` と揃える。
+/// メールが存在しなければ false。条件は `get_unclassified_mail_ids` と揃える。
 pub fn is_unclassified(conn: &Connection, mail_id: &str) -> Result<bool, AppError> {
     Ok(conn.query_row(
         "SELECT EXISTS(
@@ -155,21 +155,23 @@ pub fn is_unclassified(conn: &Connection, mail_id: &str) -> Result<bool, AppErro
     )?)
 }
 
-/// Get mails that have no project assignment for a given account.
-/// 分類対象は受信メールのみ（INBOX）。自分の送信済み（Sent）や
-/// アーカイブ済み（Archive）を未分類として扱わない
-pub fn get_unclassified_mails(conn: &Connection, account_id: &str) -> Result<Vec<Mail>, AppError> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {} FROM mails m
-             LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
-             WHERE mpa.mail_id IS NULL AND m.account_id = ?1 AND m.folder = 'INBOX'
-             ORDER BY m.date DESC",
-        *MAIL_COLUMNS_PREFIXED
-    ))?;
-    let mails = stmt
-        .query_map(params![account_id], row_to_mail)?
+/// 未分類メール（INBOX・未割り当て）の ID を返す（date DESC・本文を読まない）。
+/// 分類対象は受信メールのみ。自分の送信済み（Sent）やアーカイブ済み（Archive）を
+/// 未分類として扱わない。
+pub fn get_unclassified_mail_ids(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM mails m
+         LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
+         WHERE mpa.mail_id IS NULL AND m.account_id = ?1 AND m.folder = 'INBOX'
+         ORDER BY m.date DESC",
+    )?;
+    let ids = stmt
+        .query_map(params![account_id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(mails)
+    Ok(ids)
 }
 
 /// 未分類メール（INBOX・未割り当て）の軽量メタを返す（date DESC・本文を読まない）。
@@ -682,15 +684,13 @@ mod tests {
 
         assign_mail(&conn, "m1", "proj1", "ai", Some(0.9)).unwrap();
 
-        let unclassified = get_unclassified_mails(&conn, "acc1").unwrap();
-        assert_eq!(unclassified.len(), 2);
+        let unclassified = get_unclassified_mail_ids(&conn, "acc1").unwrap();
         // Ordered by date DESC
-        assert_eq!(unclassified[0].id, "m3");
-        assert_eq!(unclassified[1].id, "m2");
+        assert_eq!(unclassified, ["m3", "m2"]);
 
         // Different account should return empty
         create_account(&conn, "acc2");
-        let unclassified_acc2 = get_unclassified_mails(&conn, "acc2").unwrap();
+        let unclassified_acc2 = get_unclassified_mail_ids(&conn, "acc2").unwrap();
         assert!(unclassified_acc2.is_empty());
     }
 
@@ -822,9 +822,8 @@ mod tests {
         let info = get_assignment_info(&conn, "m1").unwrap();
         assert!(info.is_none());
 
-        let unclassified = get_unclassified_mails(&conn, "acc1").unwrap();
-        assert_eq!(unclassified.len(), 1);
-        assert_eq!(unclassified[0].id, "m1");
+        let unclassified = get_unclassified_mail_ids(&conn, "acc1").unwrap();
+        assert_eq!(unclassified, ["m1"]);
     }
 
     #[test]

@@ -285,8 +285,7 @@ pub async fn classify_batch(
 ) -> Result<ClassifyBatchOutcome, AppError> {
     let begun = batches.try_begin(account_id, || {
         let conn = db.lock().map_err(AppError::lock_err)?;
-        let mails = assignments::get_unclassified_mails(&conn, account_id)?;
-        Ok(mails.into_iter().map(|m| m.id).collect())
+        assignments::get_unclassified_mail_ids(&conn, account_id)
     })?;
     let Some((queue, start)) = begun else {
         return Ok(ClassifyBatchOutcome::AlreadyRunning);
