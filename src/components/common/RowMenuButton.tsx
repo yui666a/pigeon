@@ -19,7 +19,7 @@ export function RowMenuButton({ label, onOpen }: RowMenuButtonProps) {
         const rect = e.currentTarget.getBoundingClientRect();
         onOpen(rect.left, rect.bottom);
       }}
-      className="absolute right-0 top-1/2 -translate-y-1/2 rounded px-1 text-gray-500 opacity-0 hover:bg-gray-200 focus:opacity-100 group-hover:opacity-100"
+      className="absolute right-0 top-1/2 -translate-y-1/2 rounded px-1 text-gray-500 opacity-0 hover:bg-gray-200 focus-visible:opacity-100 group-hover:opacity-100"
     >
       ⋯
     </button>
