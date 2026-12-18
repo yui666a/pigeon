@@ -166,8 +166,11 @@ pub fn embedding_map_projects(
     db: State<DbState>,
     account_id: String,
 ) -> Result<Vec<MapProject>, AppError> {
-    let mut projects =
-        db.with_conn(|conn| crate::db::projects::list_projects(conn, &account_id))?;
+    map_projects(&db, &account_id)
+}
+
+fn map_projects(db: &DbState, account_id: &str) -> Result<Vec<MapProject>, AppError> {
+    let mut projects = db.with_conn(|conn| crate::db::projects::list_projects(conn, account_id))?;
     projects.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(projects
         .into_iter()
@@ -217,6 +220,28 @@ mod tests {
         let rows = vec![row("m1", vec![1.0, 0.0]), row("m1", vec![0.0, 2.0])];
         let mails = aggregate_by_mail(rows).unwrap();
         assert_eq!(mails[0].project_color.as_deref(), Some("#ff0000"));
+    }
+
+    #[test]
+    fn map_projects_lists_only_the_account_in_name_order() {
+        let conn = crate::test_helpers::setup_db();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('acc2', 'B', 'b@example.com', 'i', 's', 'plain', 'other');
+             INSERT INTO projects (id, account_id, name, created_at) VALUES
+               ('b', 'acc1', 'Bravo', '2026-01-01'),
+               ('a', 'acc1', 'Alpha', '2026-01-02'),
+               ('x', 'acc2', 'Xray', '2026-01-03');",
+        )
+        .unwrap();
+        let db = DbState(std::sync::Mutex::new(conn));
+
+        let projects = map_projects(&db, "acc1").unwrap();
+
+        assert_eq!(
+            projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
     }
 
     #[test]

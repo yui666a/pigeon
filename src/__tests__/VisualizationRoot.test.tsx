@@ -68,6 +68,24 @@ describe("VisualizationRoot", () => {
     expect(mockInvoke).toHaveBeenCalledWith("embedding_map_points", { accountId: "acc2" });
   });
 
+  it("切り替えたあとに届いた前のアカウントの応答は反映しない", async () => {
+    let resolveOld: (points: unknown[]) => void = () => {};
+    mockInvoke.mockImplementation((cmd: unknown, args: unknown) => {
+      if (cmd !== "embedding_map_points") return Promise.resolve([]);
+      return (args as { accountId: string }).accountId === "acc1"
+        ? new Promise((resolve) => (resolveOld = resolve))
+        : Promise.resolve([]);
+    });
+    render(<VisualizationRoot />);
+    await vi.waitFor(() => expect(mockInvoke).toHaveBeenCalled());
+
+    act(() => notify("acc2"));
+    await screen.findByText("埋め込みが未生成です");
+    await act(async () => resolveOld([{ mail_id: "a", x: 0, y: 0 }]));
+
+    expect(screen.getByText("埋め込みが未生成です")).toBeInTheDocument();
+  });
+
   it("アカウントが無ければ取得せず案内を出す", async () => {
     selected = null;
     render(<VisualizationRoot />);
