@@ -297,16 +297,17 @@ pub(crate) async fn send_mail_service(
     let raw = message.formatted();
 
     // 3. 認証情報の解決（IMAPと共通。OAuthリフレッシュ込み）
-    let (auth_type, username, credential) =
+    let credentials =
         crate::commands::mail_commands::resolve_imap_credentials(&account, secure_store).await?;
 
     // 4. SMTP送信
+    let (auth_type, username, credential) = &credentials;
     smtp_client::send(
         &account.smtp_host,
         account.smtp_port,
-        &auth_type,
-        &username,
-        &credential,
+        auth_type,
+        username,
+        credential,
         message,
     )
     .await?;
@@ -315,16 +316,8 @@ pub(crate) async fn send_mail_service(
     //    Google: GmailがSMTP送信時に自動保存するためAPPENDしない（二重保存防止）。
     //    Other:  ベストエフォートでAPPEND（送信自体は完了しているため失敗しても成功扱い）
     if account.provider == AccountProvider::Other {
-        if let Err(e) = imap_client::append_message(
-            &account.imap_host,
-            account.imap_port,
-            &auth_type,
-            &username,
-            &credential,
-            &sent_folder,
-            &raw,
-        )
-        .await
+        if let Err(e) =
+            imap_client::append_message(&account, &credentials, &sent_folder, &raw).await
         {
             eprintln!("[warn] Sent folder append failed: {}", e);
         }

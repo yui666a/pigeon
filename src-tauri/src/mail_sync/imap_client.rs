@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 use crate::error::AppError;
-use crate::models::account::AuthType;
+use crate::models::account::{Account, AuthType};
 use crate::models::mail::ServerLocation;
 
 /// async-imap がストリームに求める境界。メールを操作する関数をこれで受けるのは、
@@ -25,6 +25,9 @@ impl<T: futures::AsyncRead + futures::AsyncWrite + Unpin + std::fmt::Debug + Sen
     for T
 {
 }
+
+/// IMAP 資格情報 (auth_type, username, credential)。
+pub type ImapCredentials = (AuthType, String, String);
 
 pub(crate) type ImapSession = Session<TlsStream<Compat<InactivityTimeout<TcpStream>>>>;
 
@@ -130,28 +133,30 @@ pub(crate) const FETCH_ITEMS_HEADER: &str = "(UID FLAGS BODY.PEEK[HEADER])";
 pub(crate) const MAX_MAIL_FETCH_BYTES: u32 = 25 * 1024 * 1024;
 
 pub async fn connect(
-    host: &str,
-    port: u16,
-    auth_type: &AuthType,
-    username: &str,
-    credential: &str,
+    account: &Account,
+    credentials: &ImapCredentials,
 ) -> Result<ImapSession, AppError> {
-    connect_with_io_timeout(host, port, auth_type, username, credential, IMAP_IO_TIMEOUT).await
+    connect_with_io_timeout(account, credentials, IMAP_IO_TIMEOUT).await
 }
 
 /// `io_timeout` は無通信の上限。IDLE の待機はサーバーが何分も黙るのが正常なので、
 /// IDLE 用の接続だけは待機時間より長い値を渡す。
 pub async fn connect_with_io_timeout(
-    host: &str,
-    port: u16,
-    auth_type: &AuthType,
-    username: &str,
-    credential: &str,
+    account: &Account,
+    (auth_type, username, credential): &ImapCredentials,
     io_timeout: Duration,
 ) -> Result<ImapSession, AppError> {
+    let (host, port) = (&account.imap_host, account.imap_port);
     match auth_type {
         AuthType::Plain => connect_plain(host, port, username, credential, io_timeout).await,
         AuthType::Oauth2 => connect_xoauth2(host, port, username, credential, io_timeout).await,
+    }
+}
+
+/// 使い終わった接続を閉じる。操作の結果は既に出ているので、失敗は警告に留める。
+pub async fn close(mut session: ImapSession) {
+    if let Err(e) = session.logout().await {
+        eprintln!("[warn] IMAP logout failed: {}", e);
     }
 }
 
@@ -727,22 +732,17 @@ pub async fn fetch_mail_raw(
 /// 送信済みメールを指定フォルダへ保存する（IMAP APPEND）。
 /// 接続→APPEND→logout までを行う。呼び出し側でベストエフォート扱いにすること
 pub async fn append_message(
-    host: &str,
-    port: u16,
-    auth_type: &AuthType,
-    username: &str,
-    credential: &str,
+    account: &Account,
+    credentials: &ImapCredentials,
     folder: &str,
     raw_message: &[u8],
 ) -> Result<(), AppError> {
-    let mut session = connect(host, port, auth_type, username, credential).await?;
+    let mut session = connect(account, credentials).await?;
     let result = session
         .append(folder, Some("(\\Seen)"), None, raw_message)
         .await
         .map_err(|e| AppError::Imap(format!("APPEND to {} failed: {}", folder, e)));
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed after append: {}", e);
-    }
+    close(session).await;
     result
 }
 
@@ -846,16 +846,12 @@ pub async fn find_trash_folder(session: &mut ImapSession) -> Result<Option<Strin
 /// ゴミ箱が無いサーバーでは \Deleted + EXPUNGE の完全削除にフォールバックする。
 /// ゴミ箱フォルダ内のメールを削除する場合は COPY せず完全削除する。
 /// 破壊的操作のため呼び出し側は成功を確認してからローカルへ反映すること。
-#[allow(clippy::too_many_arguments)]
 pub async fn delete_message_remote(
-    host: &str,
-    port: u16,
-    auth_type: &AuthType,
-    username: &str,
-    credential: &str,
+    account: &Account,
+    credentials: &ImapCredentials,
     location: &ServerLocation,
 ) -> Result<(), AppError> {
-    let mut session = connect(host, port, auth_type, username, credential).await?;
+    let mut session = connect(account, credentials).await?;
     let result = {
         // LIST 失敗は接続異常の可能性が高く、黙って完全削除に切り替えるのは
         // 危険（ゴミ箱移動のつもりが復元不能になる）ためエラーとして返す
@@ -870,26 +866,20 @@ pub async fn delete_message_remote(
             Ok(_) => delete_message(&mut session, location).await,
         }
     };
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed after delete: {}", e);
-    }
+    close(session).await;
     result
 }
 
 /// メールをサーバー上でアーカイブする（接続 → [COPY →] 削除 → logout）。
 /// copy_dest が Some ならアーカイブフォルダへ COPY してから元を削除し（other）、
 /// None なら削除のみ（Gmail: INBOX ラベル剥がしがアーカイブ相当）。
-#[allow(clippy::too_many_arguments)]
 pub async fn archive_message_remote(
-    host: &str,
-    port: u16,
-    auth_type: &AuthType,
-    username: &str,
-    credential: &str,
+    account: &Account,
+    credentials: &ImapCredentials,
     location: &ServerLocation,
     copy_dest: Option<&str>,
 ) -> Result<(), AppError> {
-    let mut session = connect(host, port, auth_type, username, credential).await?;
+    let mut session = connect(account, credentials).await?;
     let result = {
         let copy_result = match copy_dest {
             Some(dest) => copy_message(&mut session, location, dest).await,
@@ -900,9 +890,7 @@ pub async fn archive_message_remote(
             Err(e) => Err(e),
         }
     };
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed after archive: {}", e);
-    }
+    close(session).await;
     result
 }
 

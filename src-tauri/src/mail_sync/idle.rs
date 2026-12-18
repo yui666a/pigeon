@@ -165,32 +165,28 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
             return SessionOutcome::ConnectFailed;
         }
     };
-    let (auth_type, username, credential) =
-        match resolve_imap_credentials(&account, secure_store).await {
-            Ok(creds) => creds,
-            Err(AppError::ReauthRequired(_)) => {
-                // 再認証が必要。OAuth 完了時に start_watching で再スタートされる
-                eprintln!(
-                    "[info] idle: reauth required for {}, stopping watch until re-auth",
-                    account_id
-                );
-                return SessionOutcome::Stop;
-            }
-            Err(e) => {
-                eprintln!(
-                    "[warn] idle: credential resolution failed for {}: {}",
-                    account_id, e
-                );
-                return SessionOutcome::ConnectFailed;
-            }
-        };
+    let credentials = match resolve_imap_credentials(&account, secure_store).await {
+        Ok(creds) => creds,
+        Err(AppError::ReauthRequired(_)) => {
+            // 再認証が必要。OAuth 完了時に start_watching で再スタートされる
+            eprintln!(
+                "[info] idle: reauth required for {}, stopping watch until re-auth",
+                account_id
+            );
+            return SessionOutcome::Stop;
+        }
+        Err(e) => {
+            eprintln!(
+                "[warn] idle: credential resolution failed for {}: {}",
+                account_id, e
+            );
+            return SessionOutcome::ConnectFailed;
+        }
+    };
 
     let mut session = match imap_client::connect_with_io_timeout(
-        &account.imap_host,
-        account.imap_port,
-        &auth_type,
-        &username,
-        &credential,
+        &account,
+        &credentials,
         IDLE_REFRESH_INTERVAL + imap_client::IMAP_IO_TIMEOUT,
     )
     .await
