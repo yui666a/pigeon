@@ -1,7 +1,11 @@
 use crate::db::mails::{row_to_mail, MAIL_COLUMNS_PREFIXED, MAIL_COLUMN_COUNT};
 use crate::error::AppError;
 use crate::models::mail::SearchResult;
-use rusqlite::{params, Connection};
+use rusqlite::{types::Value, Connection};
+
+/// 1 回の検索で使う語の最大数。文章を丸ごと貼り付けたときに SQL の式が SQLite の
+/// 上限を超えてエラーにならないようにする。超えた語は無視する（結果は広がる側）。
+const MAX_TERMS: usize = 20;
 
 /// Sanitize user input for FTS5 trigram queries.
 /// Wraps the input in double quotes to treat it as a literal substring match,
@@ -34,8 +38,9 @@ fn escape_like(query: &str) -> String {
     escaped
 }
 
-/// Search mails using FTS5 trigram for queries >= 3 chars,
-/// or LIKE fallback for shorter queries (e.g. 2-char Japanese words).
+/// 空白で区切った語をすべて含むメールを返す（語ごとに件名・本文・差出人・宛先の
+/// どこにあってもよい）。3 文字以上の語は FTS5 trigram、それより短い語
+/// （2 文字の日本語など）は LIKE で照合する。
 /// `account_id` scopes the search to a single account.
 /// Returns up to `limit` results.
 pub fn search_mails(
@@ -45,16 +50,74 @@ pub fn search_mails(
     project_id: Option<&str>,
     limit: u32,
 ) -> Result<Vec<SearchResult>, AppError> {
-    let norm_query = crate::search_normalize::normalize_for_search(query.trim());
-    if norm_query.is_empty() {
+    let norm_query = crate::search_normalize::normalize_for_search(query);
+    let terms: Vec<&str> = norm_query.split_whitespace().take(MAX_TERMS).collect();
+    if terms.is_empty() {
         return Ok(Vec::new());
     }
+    let (fts_terms, like_terms): (Vec<&str>, Vec<&str>) =
+        terms.iter().partition(|term| is_fts_eligible(term));
 
-    if is_fts_eligible(&norm_query) {
-        search_fts(conn, account_id, &norm_query, project_id, limit)
-    } else {
-        search_like(conn, account_id, &norm_query, project_id, limit)
+    let mut values: Vec<Value> = vec![
+        account_id.to_string().into(),
+        project_id.map(str::to_string).into(),
+        i64::from(limit).into(),
+    ];
+    let mut conditions = vec!["m.account_id = ?1".to_string(), scope_predicate(2)];
+    if !fts_terms.is_empty() {
+        let phrases: Vec<String> = fts_terms.iter().map(|t| sanitize_fts_query(t)).collect();
+        values.push(phrases.join(" AND ").into());
+        conditions.push(format!("fts_mails MATCH ?{}", values.len()));
     }
+    for term in like_terms {
+        values.push(format!("%{}%", escape_like(term)).into());
+        let n = values.len();
+        conditions.push(format!(
+            "(fts.subject LIKE ?{n} ESCAPE '\\' OR fts.body_text LIKE ?{n} ESCAPE '\\'
+              OR fts.from_addr LIKE ?{n} ESCAPE '\\' OR fts.to_addr LIKE ?{n} ESCAPE '\\')"
+        ));
+    }
+    // rank は MATCH があるときだけ使える
+    let order = if fts_terms.is_empty() {
+        "m.date DESC"
+    } else {
+        "rank"
+    };
+
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {}, p.id, p.name
+         FROM fts_mails fts
+         JOIN mails m ON fts.mail_id = m.id
+         LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
+         LEFT JOIN projects p ON mpa.project_id = p.id
+         WHERE {}
+         ORDER BY {order}
+         LIMIT ?3",
+        *MAIL_COLUMNS_PREFIXED,
+        conditions.join(" AND ")
+    ))?;
+
+    let results = stmt
+        .query_map(rusqlite::params_from_iter(values), |row| {
+            let mail = row_to_mail(row)?;
+            let project_id: Option<String> = row.get(MAIL_COLUMN_COUNT)?;
+            let project_name: Option<String> = row.get(MAIL_COLUMN_COUNT + 1)?;
+            Ok((mail, project_id, project_name))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(results
+        .into_iter()
+        .map(|(mail, project_id, project_name)| {
+            let snippet = snippet_for_mail(&mail, &terms);
+            SearchResult {
+                mail,
+                project_id,
+                project_name,
+                snippet,
+            }
+        })
+        .collect())
 }
 
 /// 案件サブツリースコープの共通 WHERE 述語。`?N` は呼び出し側の
@@ -74,119 +137,17 @@ fn scope_predicate(param_num: usize) -> String {
     )
 }
 
-/// FTS5 trigram search for queries with 3+ characters (post-normalization).
-/// `norm_query` must already be normalized via `search_normalize::normalize_for_search`.
-fn search_fts(
-    conn: &Connection,
-    account_id: &str,
-    norm_query: &str,
-    project_id: Option<&str>,
-    limit: u32,
-) -> Result<Vec<SearchResult>, AppError> {
-    let safe_query = sanitize_fts_query(norm_query);
-
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {}, p.id, p.name
-         FROM fts_mails fts
-         JOIN mails m ON fts.mail_id = m.id
-         LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
-         LEFT JOIN projects p ON mpa.project_id = p.id
-         WHERE fts_mails MATCH ?1
-           AND m.account_id = ?2
-           AND {}
-         ORDER BY rank
-         LIMIT ?4",
-        *MAIL_COLUMNS_PREFIXED,
-        scope_predicate(3)
-    ))?;
-
-    let results = stmt
-        .query_map(params![safe_query, account_id, project_id, limit], |row| {
-            let mail = row_to_mail(row)?;
-            let project_id: Option<String> = row.get(MAIL_COLUMN_COUNT)?;
-            let project_name: Option<String> = row.get(MAIL_COLUMN_COUNT + 1)?;
-            Ok((mail, project_id, project_name))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    Ok(results
-        .into_iter()
-        .map(|(mail, project_id, project_name)| {
-            let snippet = snippet_for_mail(&mail, norm_query);
-            SearchResult {
-                mail,
-                project_id,
-                project_name,
-                snippet,
-            }
-        })
-        .collect())
-}
-
 /// 件名→本文の順でスニペットを試み、どちらにも無ければ件名をそのまま使う
 /// （from/to だけにマッチした場合等のフォールバック）
-fn snippet_for_mail(mail: &crate::models::mail::Mail, norm_query: &str) -> String {
-    crate::search_snippet::make_snippet(&mail.subject, norm_query)
-        .or_else(|| {
-            mail.body_text
-                .as_deref()
-                .and_then(|body| crate::search_snippet::make_snippet(body, norm_query))
-        })
+fn snippet_for_mail(mail: &crate::models::mail::Mail, terms: &[&str]) -> String {
+    let snippet_in = |text: &str| {
+        terms
+            .iter()
+            .find_map(|term| crate::search_snippet::make_snippet(text, term))
+    };
+    snippet_in(&mail.subject)
+        .or_else(|| mail.body_text.as_deref().and_then(snippet_in))
         .unwrap_or_else(|| crate::search_snippet::escape_html(&mail.subject))
-}
-
-/// LIKE fallback for queries with < 3 characters (e.g. 2-char Japanese words).
-/// Matches against the normalized fts_mails columns so query-side normalization
-/// (hiragana/katakana folding, fullwidth/halfwidth, casing) applies here too.
-/// `norm_query` must already be normalized via `search_normalize::normalize_for_search`.
-fn search_like(
-    conn: &Connection,
-    account_id: &str,
-    norm_query: &str,
-    project_id: Option<&str>,
-    limit: u32,
-) -> Result<Vec<SearchResult>, AppError> {
-    let like_pattern = format!("%{}%", escape_like(norm_query));
-
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {}, p.id, p.name
-         FROM fts_mails fts
-         JOIN mails m ON fts.mail_id = m.id
-         LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
-         LEFT JOIN projects p ON mpa.project_id = p.id
-         WHERE m.account_id = ?1
-           AND (fts.subject LIKE ?2 ESCAPE '\\' OR fts.body_text LIKE ?2 ESCAPE '\\' OR fts.from_addr LIKE ?2 ESCAPE '\\' OR fts.to_addr LIKE ?2 ESCAPE '\\')
-           AND {}
-         ORDER BY m.date DESC
-         LIMIT ?4",
-        *MAIL_COLUMNS_PREFIXED,
-        scope_predicate(3)
-    ))?;
-
-    let results = stmt
-        .query_map(
-            params![account_id, like_pattern, project_id, limit],
-            |row| {
-                let mail = row_to_mail(row)?;
-                let project_id: Option<String> = row.get(MAIL_COLUMN_COUNT)?;
-                let project_name: Option<String> = row.get(MAIL_COLUMN_COUNT + 1)?;
-                Ok((mail, project_id, project_name))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    Ok(results
-        .into_iter()
-        .map(|(mail, project_id, project_name)| {
-            let snippet = snippet_for_mail(&mail, norm_query);
-            SearchResult {
-                mail,
-                project_id,
-                project_name,
-                snippet,
-            }
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -304,6 +265,57 @@ mod tests {
 
         let results = search_mails(&conn, "acc1", "tanaka", None, 50).unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    /// 件名に「見積もり」、差出人に「佐藤」を持つ m1 と、件名だけ一致する m2
+    fn insert_estimate_mails(conn: &Connection) {
+        let mut m1 = make_mail("m1", "<m1@ex.com>", "見積もりの件", "2026-04-13T10:00:00");
+        m1.from_addr = "佐藤 <sato@example.com>".into();
+        m1.body_text = Some("会場の予算を送ります".into());
+        let m2 = make_mail("m2", "<m2@ex.com>", "見積もりの件", "2026-04-13T11:00:00");
+        mails::insert_mail(conn, &m1).unwrap();
+        mails::insert_mail(conn, &m2).unwrap();
+    }
+
+    #[test]
+    fn test_search_space_separated_terms_must_all_match() {
+        let conn = setup_db();
+        insert_estimate_mails(&conn);
+
+        for query in [
+            "見積もり 佐藤",          // FTS と LIKE
+            "佐藤\u{3000}見積もり",   // 全角空白・逆順
+            "見積もり  sato@example", // FTS 同士・連続する空白
+            "佐藤 予算",              // LIKE 同士
+        ] {
+            let results = search_mails(&conn, "acc1", query, None, 50).unwrap();
+            let ids: Vec<&str> = results.iter().map(|r| r.mail.id.as_str()).collect();
+            assert_eq!(ids, ["m1"], "{query}");
+        }
+        assert!(search_mails(&conn, "acc1", "見積もり 鈴木", None, 50)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_search_multi_term_snippet_highlights_a_matched_term() {
+        let conn = setup_db();
+        insert_estimate_mails(&conn);
+
+        let results = search_mails(&conn, "acc1", "佐藤 予算", None, 50).unwrap();
+
+        assert!(
+            results[0].snippet.contains("<b>予算</b>"),
+            "{}",
+            results[0].snippet
+        );
+    }
+
+    #[test]
+    fn test_search_pasted_long_text_does_not_error() {
+        let conn = setup_db();
+        let query = "ab abc ".repeat(5_000);
+        assert!(search_mails(&conn, "acc1", &query, None, 50).is_ok());
     }
 
     #[test]
@@ -656,6 +668,6 @@ mod tests {
             crate::test_helpers::make_mail("m1", "<m1@ex>", "Taro <taro@x>", "2026-04-13T10:00:00");
         mail.body_text = Some("本文".into());
         // 件名にも本文にもマッチしない（from/to だけに一致した場合）
-        assert_eq!(snippet_for_mail(&mail, "zzz"), "Taro &lt;taro@x&gt;");
+        assert_eq!(snippet_for_mail(&mail, &["zzz"]), "Taro &lt;taro@x&gt;");
     }
 }
