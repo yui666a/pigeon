@@ -84,6 +84,10 @@ pub enum AppError {
     #[error("SMTP error: {0}")]
     Smtp(String),
 
+    /// ブロッキング用スレッドの処理が panic などで結果を返さずに終わった
+    #[error("Background task failed: {0}")]
+    BackgroundTask(String),
+
     #[error("Validation error: {0}")]
     Validation(String),
 

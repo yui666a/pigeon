@@ -32,7 +32,7 @@ pub async fn classify_mail(
     mail_id: String,
 ) -> Result<ClassifyResponse, AppError> {
     let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks);
-    let classifier = ctx.with_conn(|conn| build_classifier(conn, ctx.secure_store()?))?;
+    let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
     service::classify_one(&db.0, classifier.as_ref(), ctx.pending(), &mail_id).await
 }
 
@@ -251,9 +251,7 @@ pub async fn suggest_project_from_mails(
     })?;
 
     // --- LLM 実行（ロック外） ---
-    // SecureStore の解決は DB ロックを取る前に済ませる（ADR 0006 決定 3）
-    let secure_store = secure_store.get()?;
-    let classifier = db.with_conn(|conn| build_classifier(conn, secure_store))?;
+    let classifier = build_classifier(&db, secure_store.get()?)?;
     classifier.health_check().await?;
     service::suggest_project_name(classifier.as_ref(), &summaries).await
 }

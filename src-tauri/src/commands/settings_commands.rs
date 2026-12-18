@@ -1,12 +1,12 @@
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::classifier::factory::{build_classifier_from_params, ClassifierParams};
+use crate::commands::blocking::run_blocking;
 use crate::db::settings;
 use crate::error::AppError;
 use crate::models::settings::LlmSettings;
 use crate::secure_store::SecureStore;
 use crate::state::{DbState, SecureStoreState};
-use rusqlite::Connection;
 
 const CLAUDE_API_KEY: &str = "claude_api_key";
 const VERTEX_SA_JSON: &str = "vertex_sa_json";
@@ -25,39 +25,44 @@ fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
 }
 
 pub(crate) fn load_llm_settings(
-    conn: &Connection,
+    db: &DbState,
     store: &SecureStore,
 ) -> Result<LlmSettings, AppError> {
-    Ok(LlmSettings {
-        provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
-        ollama_endpoint: settings::get_or_default(
-            conn,
-            "ollama_endpoint",
-            "http://localhost:11434",
-        )?,
-        ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
-        claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
-        claude_api_key_set: secret_is_set(store, CLAUDE_API_KEY)?,
-        vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
-        vertex_location: settings::get_or_default(
-            conn,
-            "vertex_location",
-            DEFAULT_VERTEX_LOCATION,
-        )?,
-        vertex_model: settings::get_or_default(conn, "vertex_model", DEFAULT_VERTEX_MODEL)?,
-        vertex_sa_json_set: secret_is_set(store, VERTEX_SA_JSON)?,
-        gemini_model: settings::get_or_default(conn, "gemini_model", DEFAULT_GEMINI_MODEL)?,
-        embedding_model: settings::get_or_default(
-            conn,
-            "embedding_model",
-            DEFAULT_EMBEDDING_MODEL,
-        )?,
+    // SecureStore の読み出しは DB ロックの外で済ませる（ADR 0006 決定 3）
+    let claude_api_key_set = secret_is_set(store, CLAUDE_API_KEY)?;
+    let vertex_sa_json_set = secret_is_set(store, VERTEX_SA_JSON)?;
+    db.with_conn(|conn| {
+        Ok(LlmSettings {
+            provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
+            ollama_endpoint: settings::get_or_default(
+                conn,
+                "ollama_endpoint",
+                "http://localhost:11434",
+            )?,
+            ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
+            claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
+            claude_api_key_set,
+            vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
+            vertex_location: settings::get_or_default(
+                conn,
+                "vertex_location",
+                DEFAULT_VERTEX_LOCATION,
+            )?,
+            vertex_model: settings::get_or_default(conn, "vertex_model", DEFAULT_VERTEX_MODEL)?,
+            vertex_sa_json_set,
+            gemini_model: settings::get_or_default(conn, "gemini_model", DEFAULT_GEMINI_MODEL)?,
+            embedding_model: settings::get_or_default(
+                conn,
+                "embedding_model",
+                DEFAULT_EMBEDDING_MODEL,
+            )?,
+        })
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_llm_settings(
-    conn: &Connection,
+    db: &DbState,
     store: &SecureStore,
     provider: &str,
     ollama_endpoint: &str,
@@ -71,19 +76,22 @@ pub(crate) fn store_llm_settings(
     gemini_model: &str,
     embedding_model: &str,
 ) -> Result<(), AppError> {
-    settings::set(conn, "llm_provider", provider)?;
-    settings::set(conn, "ollama_endpoint", ollama_endpoint)?;
-    settings::set(conn, "ollama_model", ollama_model)?;
-    settings::set(conn, "claude_model", claude_model)?;
-    settings::set(conn, "vertex_project_id", vertex_project_id)?;
-    settings::set(conn, "vertex_location", vertex_location)?;
-    settings::set(conn, "vertex_model", vertex_model)?;
-    settings::set(conn, "gemini_model", gemini_model)?;
-    settings::set(conn, "embedding_model", embedding_model)?;
+    // 秘密の書き込みは Stronghold の再暗号化を待つので DB ロックの外で行う（ADR 0006 決定 3）。
+    // 先に書くのは、失敗したときにキーの無いプロバイダへ切り替わった設定を残さないため。
     // 空文字は「変更しない」。既存の秘密情報を保持する。
     store_secret_if_present(store, CLAUDE_API_KEY, claude_api_key)?;
     store_secret_if_present(store, VERTEX_SA_JSON, vertex_sa_json)?;
-    Ok(())
+    db.with_conn(|conn| {
+        settings::set(conn, "llm_provider", provider)?;
+        settings::set(conn, "ollama_endpoint", ollama_endpoint)?;
+        settings::set(conn, "ollama_model", ollama_model)?;
+        settings::set(conn, "claude_model", claude_model)?;
+        settings::set(conn, "vertex_project_id", vertex_project_id)?;
+        settings::set(conn, "vertex_location", vertex_location)?;
+        settings::set(conn, "vertex_model", vertex_model)?;
+        settings::set(conn, "gemini_model", gemini_model)?;
+        settings::set(conn, "embedding_model", embedding_model)
+    })
 }
 
 /// 値が Some かつ非空のときのみ SecureStore に保存する（空は既存維持）。
@@ -101,21 +109,18 @@ fn store_secret_if_present(
 }
 
 #[tauri::command]
-pub fn get_llm_settings(
-    db: State<'_, DbState>,
-    secure_store: State<'_, SecureStoreState>,
-) -> Result<LlmSettings, AppError> {
-    // SecureStore の解決は DB ロックを取る前に済ませる
-    // （ADR 0006 決定 3: DB ロックを保持したまま他のロックを待たない）
-    let secure_store = secure_store.get()?;
-    db.with_conn(|conn| load_llm_settings(conn, secure_store))
+pub async fn get_llm_settings(app: AppHandle) -> Result<LlmSettings, AppError> {
+    run_blocking(app, |app| {
+        let secure_store = app.state::<SecureStoreState>();
+        load_llm_settings(&app.state::<DbState>(), secure_store.get()?)
+    })
+    .await
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn set_llm_settings(
-    db: State<'_, DbState>,
-    secure_store: State<'_, SecureStoreState>,
+pub async fn set_llm_settings(
+    app: AppHandle,
     provider: String,
     ollama_endpoint: String,
     ollama_model: String,
@@ -128,12 +133,11 @@ pub fn set_llm_settings(
     gemini_model: String,
     embedding_model: String,
 ) -> Result<(), AppError> {
-    // SecureStore の解決は DB ロックを取る前に済ませる（ADR 0006 決定 3）
-    let secure_store = secure_store.get()?;
-    db.with_conn(|conn| {
+    run_blocking(app, move |app| {
+        let secure_store = app.state::<SecureStoreState>();
         store_llm_settings(
-            conn,
-            secure_store,
+            &app.state::<DbState>(),
+            secure_store.get()?,
             &provider,
             &ollama_endpoint,
             &ollama_model,
@@ -147,6 +151,7 @@ pub fn set_llm_settings(
             &embedding_model,
         )
     })
+    .await
 }
 
 /// 画面上の（まだ保存していない）設定で接続を検証する。
@@ -193,20 +198,20 @@ mod tests {
     use super::*;
     use crate::db::migrations::run_migrations;
 
-    fn setup() -> (Connection, SecureStore) {
+    fn setup() -> (DbState, SecureStore) {
         crate::db::vec_ext::register();
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
         // InMemory SecureStore は実 Stronghold のスナップショット I/O（1 回 55 秒）を
         // 回避する。秘密の保存/取得のみを検証するテストでは実 Stronghold は不要。
         let store = SecureStore::in_memory();
-        (conn, store)
+        (DbState(std::sync::Mutex::new(conn)), store)
     }
 
     #[test]
     fn test_defaults_when_unset() {
-        let (conn, store) = setup();
-        let s = load_llm_settings(&conn, &store).unwrap();
+        let (db, store) = setup();
+        let s = load_llm_settings(&db, &store).unwrap();
         assert_eq!(s.provider, "ollama");
         assert_eq!(s.claude_model, "claude-haiku-4-5");
         assert!(!s.claude_api_key_set);
@@ -215,8 +220,8 @@ mod tests {
 
     #[test]
     fn test_defaults_include_vertex() {
-        let (conn, store) = setup();
-        let s = load_llm_settings(&conn, &store).unwrap();
+        let (db, store) = setup();
+        let s = load_llm_settings(&db, &store).unwrap();
         assert_eq!(s.vertex_location, "global");
         assert_eq!(s.vertex_model, "claude-haiku-4-5@20251001");
         assert_eq!(s.vertex_project_id, "");
@@ -226,9 +231,9 @@ mod tests {
 
     #[test]
     fn test_store_then_load_roundtrip() {
-        let (conn, store) = setup();
+        let (db, store) = setup();
         store_llm_settings(
-            &conn,
+            &db,
             &store,
             "claude",
             "http://x:11434",
@@ -243,7 +248,7 @@ mod tests {
             "nomic-embed-text",
         )
         .unwrap();
-        let s = load_llm_settings(&conn, &store).unwrap();
+        let s = load_llm_settings(&db, &store).unwrap();
         assert_eq!(s.provider, "claude");
         assert_eq!(s.claude_model, "claude-sonnet-5");
         assert!(s.claude_api_key_set);
@@ -252,10 +257,10 @@ mod tests {
 
     #[test]
     fn test_empty_key_preserves_existing() {
-        let (conn, store) = setup();
+        let (db, store) = setup();
         store.insert(CLAUDE_API_KEY, b"existing-key").unwrap();
         store_llm_settings(
-            &conn,
+            &db,
             &store,
             "claude",
             "http://localhost:11434",
@@ -271,15 +276,15 @@ mod tests {
         )
         .unwrap();
         // 空文字入力では既存キーが保持される
-        let s = load_llm_settings(&conn, &store).unwrap();
+        let s = load_llm_settings(&db, &store).unwrap();
         assert!(s.claude_api_key_set);
     }
 
     #[test]
     fn test_vertex_store_then_load_roundtrip() {
-        let (conn, store) = setup();
+        let (db, store) = setup();
         store_llm_settings(
-            &conn,
+            &db,
             &store,
             "claude_vertex",
             "http://localhost:11434",
@@ -294,7 +299,7 @@ mod tests {
             "bge-m3",
         )
         .unwrap();
-        let s = load_llm_settings(&conn, &store).unwrap();
+        let s = load_llm_settings(&db, &store).unwrap();
         assert_eq!(s.provider, "claude_vertex");
         assert_eq!(s.vertex_project_id, "my-gcp-project");
         assert_eq!(s.vertex_model, "claude-sonnet-5");
@@ -303,10 +308,10 @@ mod tests {
 
     #[test]
     fn test_empty_sa_json_preserves_existing() {
-        let (conn, store) = setup();
+        let (db, store) = setup();
         store.insert(VERTEX_SA_JSON, b"existing-sa").unwrap();
         store_llm_settings(
-            &conn,
+            &db,
             &store,
             "claude_vertex",
             "http://localhost:11434",
@@ -322,7 +327,7 @@ mod tests {
         )
         .unwrap();
         // 空文字入力では既存 SA JSON が保持される
-        let s = load_llm_settings(&conn, &store).unwrap();
+        let s = load_llm_settings(&db, &store).unwrap();
         assert!(s.vertex_sa_json_set);
     }
 }
