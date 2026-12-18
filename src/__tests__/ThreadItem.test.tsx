@@ -159,4 +159,17 @@ describe("ThreadItem の要確認マーク", () => {
       screen.queryByLabelText("要確認のAI分類あり"),
     ).not.toBeInTheDocument();
   });
+
+  it("キーボードでフォーカスでき、Enter と Space で開く", () => {
+    const onClick = vi.fn();
+    render(<ThreadItem thread={makeThread()} selected={false} onClick={onClick} />);
+    const row = screen.getByRole("button", { name: /テストスレッド/ });
+    expect(row).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(row, { key: "Enter" });
+    fireEvent.keyDown(row, { key: " " });
+    expect(onClick).toHaveBeenCalledTimes(2);
+    // チェックボックス上のキーは行を開かない
+    fireEvent.keyDown(screen.getByRole("checkbox"), { key: " " });
+    expect(onClick).toHaveBeenCalledTimes(2);
+  });
 });

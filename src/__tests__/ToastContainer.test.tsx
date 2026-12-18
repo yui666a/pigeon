@@ -8,9 +8,19 @@ describe("ToastContainer", () => {
     useErrorStore.setState({ toasts: [] });
   });
 
-  it("renders nothing when there are no toasts", () => {
+  it("トーストが無くても読み上げ領域は置いたままにする", () => {
     const { container } = render(<ToastContainer />);
-    expect(container.firstChild).toBeNull();
+    expect(container.firstChild).toHaveAttribute("aria-live", "polite");
+    expect(container.firstChild).toBeEmptyDOMElement();
+  });
+
+  it("エラーは alert で伝え、閉じるボタンに名前がある", () => {
+    useErrorStore.setState({
+      toasts: [{ id: "1", kind: "error", message: "送信に失敗", timestamp: Date.now() }],
+    });
+    render(<ToastContainer />);
+    expect(screen.getByRole("alert")).toHaveTextContent("送信に失敗");
+    expect(screen.getByRole("button", { name: "通知を閉じる" })).toBeInTheDocument();
   });
 
   it("renders toast messages when they exist", () => {

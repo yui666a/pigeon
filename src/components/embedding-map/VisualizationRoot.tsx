@@ -16,7 +16,8 @@ import type { MapPoint, MapProject, MailPreview } from "../../types/embeddingMap
  * 点を案件パネルへ D&D して片付ける（Phase B, 設計書 §4.4・§4.5）。
  */
 export function VisualizationRoot() {
-  const [points, setPoints] = useState<MapPoint[]>([]);
+  // null は読み込み中（0 件の案内を一瞬出さないため）
+  const [points, setPoints] = useState<MapPoint[] | null>(null);
   const [projects, setProjects] = useState<MapProject[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [assignError, setAssignError] = useState<string | null>(null);
@@ -48,7 +49,7 @@ export function VisualizationRoot() {
       emit,
     });
     if (outcome === "assigned") {
-      setPoints((prev) => applyAssignment(prev, mailId, project));
+      setPoints((prev) => prev && applyAssignment(prev, mailId, project));
     } else {
       setAssignError("割り当てに失敗しました");
     }
@@ -59,7 +60,17 @@ export function VisualizationRoot() {
   return (
     <div className="flex h-screen">
       <div className="flex-1 flex items-center justify-center overflow-hidden">
-        <EmbeddingMapCanvas points={points} onPointMouseDown={startPress} />
+        {points === null ? (
+          <p className="text-sm text-gray-500">読み込み中…</p>
+        ) : points.length < 2 ? (
+          <p className="px-4 text-sm text-gray-500">
+            {points.length === 0
+              ? "埋め込みが未生成です"
+              : "地図を描くには埋め込みのあるメールが 2 件以上必要です"}
+          </p>
+        ) : (
+          <EmbeddingMapCanvas points={points} onPointMouseDown={startPress} />
+        )}
       </div>
       <div className="w-80 border-l overflow-y-auto">
         <ProjectPanel projects={projects} dropActive={!!drag} onDrop={handleDrop} />

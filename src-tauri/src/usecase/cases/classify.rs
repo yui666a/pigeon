@@ -59,8 +59,7 @@ impl UseCase for ClassifyBatchUseCase {
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        let secure_store = ctx.secure_store()?;
-        let classifier = ctx.with_conn(|conn| build_classifier(conn, secure_store))?;
+        let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
         service::classify_batch(
             &ctx.db().0,

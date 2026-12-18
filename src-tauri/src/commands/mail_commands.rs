@@ -251,14 +251,39 @@ pub async fn mark_read(
     Ok(())
 }
 
+/// サーバー反映（既読・未読・スター）を、`background` なら投げっぱなしで、
+/// そうでなければ完了まで待って実行する。投げっぱなしの失敗は返す相手がいないので
+/// ログだけにし、待つ場合は呼び出し側が結果を知るために待っているので Err で返す。
+/// どちらでも DB の更新は戻さない（次回同期のフラグ再同期で収束する）。
+pub(crate) async fn run_server_push(
+    background: bool,
+    label: String,
+    push: impl std::future::Future<Output = Result<(), AppError>> + Send + 'static,
+) -> Result<(), AppError> {
+    if !background {
+        return push.await.map_err(|e| {
+            AppError::Imap(format!(
+                "サーバーへの反映に失敗しました。ローカルの変更は次回の同期でサーバーの状態に戻ります: {e}"
+            ))
+        });
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = push.await {
+            eprintln!("[warn] {label}: failed to update the flag on server: {e}");
+        }
+    });
+    Ok(())
+}
+
 /// mark_read の本体（Ctx 非依存な service 関数。use case と command が共用）。
 /// DB 更新と資格情報の解決は同期的に行い、IMAP への \Seen 反映のみ
-/// バックグラウンドでベストエフォート実行する。
+/// ベストエフォートで実行する（`background` は run_server_push を参照）。
 pub(crate) async fn mark_read_service(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
     account_id: &str,
     mail_id: &str,
+    background: bool,
 ) -> Result<(), AppError> {
     let location = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
 
@@ -271,9 +296,9 @@ pub(crate) async fn mark_read_service(
         resolve_imap_credentials(&account, secure_store).await?;
 
     // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
-    let mail_id = mail_id.to_string();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = push_flag_remote(
+    let label = format!("mark_read (mail {mail_id}, uid {})", location.uid);
+    run_server_push(background, label, async move {
+        push_flag_remote(
             &account,
             &auth_type,
             &username,
@@ -282,14 +307,8 @@ pub(crate) async fn mark_read_service(
             RemoteFlagOp::SetSeen,
         )
         .await
-        {
-            eprintln!(
-                "[warn] mark_read: failed to set \\Seen on server (mail {}, uid {}): {}",
-                mail_id, location.uid, e
-            );
-        }
-    });
-    Ok(())
+    })
+    .await
 }
 
 /// バックグラウンドで反映するフラグ操作の種別。

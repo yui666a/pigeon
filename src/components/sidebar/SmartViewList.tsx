@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ContextMenu } from "../common/ContextMenu";
+import { RowMenuButton } from "../common/RowMenuButton";
 import { useSavedSearchStore } from "../../stores/savedSearchStore";
 import { useSearchStore } from "../../stores/searchStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -7,7 +8,7 @@ import { useUiStore } from "../../stores/uiStore";
 /**
  * サイドバーの「スマートビュー」（保存検索）セクション。
  * 行クリックで保存されたモード・クエリで検索を再実行し検索ビューへ切り替える。
- * 右クリックで名前変更（インライン入力）・削除ができる。0件時は非表示。
+ * 右クリックか「⋯」で名前変更（インライン入力）・削除ができる。0件時は非表示。
  */
 export function SmartViewList() {
   const savedSearches = useSavedSearchStore((s) => s.savedSearches);
@@ -43,7 +44,7 @@ export function SmartViewList() {
       </div>
       <ul className="flex flex-col">
         {savedSearches.map((s) => (
-          <li key={s.id}>
+          <li key={s.id} className="group relative">
             {renaming?.id === s.id ? (
               <input
                 autoFocus
@@ -60,20 +61,27 @@ export function SmartViewList() {
                 onBlur={() => setRenaming(null)}
               />
             ) : (
-              <button
-                type="button"
-                className="w-full px-4 py-2 text-left text-sm hover:bg-gray-100"
-                onClick={() => run(s.id)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setMenu({ x: e.clientX, y: e.clientY, id: s.id });
-                }}
-              >
-                <span className="flex items-center gap-2">
-                  <span className="text-gray-400">🔎</span>
-                  <span className="truncate">{s.name}</span>
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  tabIndex={0}
+                  className="w-full py-2 pl-4 pr-6 text-left text-sm hover:bg-gray-100"
+                  onClick={() => run(s.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setMenu({ x: e.clientX, y: e.clientY, id: s.id });
+                  }}
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="text-gray-400">🔎</span>
+                    <span className="truncate">{s.name}</span>
+                  </span>
+                </button>
+                <RowMenuButton
+                  label={`${s.name}のメニュー`}
+                  onOpen={(x, y) => setMenu({ x, y, id: s.id })}
+                />
+              </>
             )}
           </li>
         ))}

@@ -65,6 +65,7 @@ export function ProjectTree({ onSelectUnclassified, onSelectProject }: ProjectTr
       </ProjectRenameProvider>
       {projects.length > 0 && <hr className="mx-4 my-1 border-gray-200" />}
       <button
+        tabIndex={0}
         onClick={onSelectUnclassified}
         className="w-full px-4 py-2 text-left text-sm hover:bg-gray-100"
       >
@@ -253,6 +254,7 @@ function ProjectListInner({
         <div className="flex items-center" style={{ paddingLeft: depth * 16 }}>
           {hasChildren ? (
             <button
+              tabIndex={0}
               onClick={() => toggleExpanded(node.project.id)}
               aria-label={`${node.project.name}を${expanded ? "折りたたむ" : "展開する"}`}
               className="flex h-6 w-4 flex-shrink-0 items-center justify-center text-xs text-gray-400 hover:text-gray-600"
@@ -270,10 +272,7 @@ function ProjectListInner({
                 selectProject(node.project.id);
                 onSelectProject();
               }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                setContextMenu({ x: e.clientX, y: e.clientY, projectId: node.project.id });
-              }}
+              onOpenMenu={(x, y) => setContextMenu({ x, y, projectId: node.project.id })}
               onDrop={handleDropOnProject}
               directory={directories[node.project.id] ?? null}
               scanning={!!scanningProjects[node.project.id]}
