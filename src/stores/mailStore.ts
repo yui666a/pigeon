@@ -59,6 +59,8 @@ interface MailState {
   initNewMailListener: () => Promise<() => void>;
   /** 埋め込みマップでの手動割り当て（mail-assigned）を表示へ反映する */
   handleMailAssigned: (payload: MailAssignedEvent) => void;
+  /** メールが案件へ移った後の表示反映の唯一の入口（一覧からの除去・未読の取り直し・移動先の再取得） */
+  onMailsMoved: (mailIds: string[], projectId: string) => void;
   initMailAssignedListener: () => Promise<() => void>;
   initBackfillListener: () => Promise<() => void>;
   bulkDeleteMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
@@ -577,6 +579,9 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   applyAssignmentApproved: (mailId, projectId) => {
+    // 別案件へ修正すると案件別の未読数が変わる
+    const accountId = useAccountStore.getState().selectedAccountId;
+    if (accountId) void get().fetchUnreadCounts(accountId);
     const viewing = getViewingProjectId();
     // 確定先が今見ている案件のサブツリーの外へ出た場合だけ取り除く
     // （一括移動と同じ楽観更新の挙動に揃える）。集約表示では子案件も表示対象
@@ -636,14 +641,37 @@ export const useMailStore = create<MailState>((set, get) => ({
     return unlisten;
   },
 
-  handleMailAssigned: (payload) => {
-    // 割り当て済みになったメールを未分類リストから除去する
-    get().removeUnclassifiedMail(payload.mail_id);
-    // 割り当て先の案件を表示中なら一覧を取り直して新着行を反映する
+  onMailsMoved: (mailIds, projectId) => {
+    if (mailIds.length === 0) return;
     const viewing = getViewingProjectId();
-    if (viewing === payload.project_id) {
-      void get().fetchThreadsByProject(payload.project_id);
+    if (viewing !== null && !isInProjectSubtree(viewing, projectId)) {
+      set((state) => {
+        let next: MailState = state;
+        for (const mailId of mailIds) {
+          next = { ...next, ...removeMailFromState(next, mailId) };
+        }
+        return next;
+      });
+    } else {
+      // INBOX・検索は割り当てに関係なくメールを出し続け、移動先の案件ビューにも残るので、
+      // threads と開いているメールには触らない（未分類ビューの選択だけは外す）
+      for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
+      if (viewing !== null) {
+        void get().fetchThreadsByProject(viewing);
+      } else if (useUiStore.getState().viewMode === "unclassified") {
+        const { selectedMail } = get();
+        if (selectedMail && mailIds.includes(selectedMail.id)) {
+          set({ selectedMail: null, selectedThread: null });
+        }
+      }
     }
+    const accountId = useAccountStore.getState().selectedAccountId;
+    if (accountId) void get().fetchUnreadCounts(accountId);
+  },
+
+  handleMailAssigned: (payload) => {
+    // 分類済みメールの移動も含め、全状態からの除去・未読・移動先の再取得は onMailsMoved が担う
+    get().onMailsMoved([payload.mail_id], payload.project_id);
   },
 
   initMailAssignedListener: async () => {
@@ -697,13 +725,7 @@ export const useMailStore = create<MailState>((set, get) => ({
       // 移動が確定したメールは表示中のリスト（案件ビュー・未分類ビュー）から
       // 除去し、移動したことが一目で分かるようにする。失敗分は残して再操作
       // できるようにする（削除フローと同じ removeMailFromState を再利用）
-      set((state) => {
-        let next: MailState = state;
-        for (const mailId of result.succeeded) {
-          next = { ...next, ...removeMailFromState(next, mailId) };
-        }
-        return next;
-      });
+      get().onMailsMoved(result.succeeded, projectId);
       reportBulkResult(result, "案件への移動");
       return result;
     } catch (e) {
@@ -712,6 +734,15 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
   },
 }));
+
+/** projectId が viewing 自身またはその配下か（集約表示の対象か） */
+function isInProjectSubtree(viewing: string, projectId: string): boolean {
+  if (viewing === projectId) return true;
+  return collectSubtreeIds(
+    buildProjectTree(useProjectStore.getState().projects),
+    viewing,
+  ).has(projectId);
+}
 
 /** 一括操作の結果をトーストで要約表示する。失敗が1件でも混在する場合は
  * 成功件数を含めてもエラートーストにする（一部失敗を成功扱いに見せない） */
