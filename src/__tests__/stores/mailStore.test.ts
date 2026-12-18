@@ -539,6 +539,26 @@ describe("mailStore", () => {
     });
   });
 
+  describe("markMailRead の未読数の再取得（#339）", () => {
+    it("続けて既読にしても、未読数の取り直しは落ち着いてから1回", async () => {
+      vi.useFakeTimers();
+      try {
+        useAccountStore.setState({ selectedAccountId: "acc1" });
+        mockInvoke.mockResolvedValue(null);
+        for (const id of ["m1", "m2", "m3"]) {
+          useMailStore.getState().markMailRead(makeMail(id));
+          await vi.advanceTimersByTimeAsync(50);
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        const calls = mockInvoke.mock.calls.map((c) => c[0]);
+        expect(calls.filter((c) => c === "mark_read")).toHaveLength(3);
+        expect(calls.filter((c) => c === "get_unread_counts")).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe("fetchUnreadCounts", () => {
     it("stores unread counts on success", async () => {
       const counts = { by_project: { p1: 3 }, unclassified: 2 };

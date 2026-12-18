@@ -252,6 +252,10 @@ function releaseMailIds(ids: string[]): void {
 let threadsSeq = 0;
 let unclassifiedSeq = 0;
 
+// j/k の連打で未読数の取り直しが DB ロックを奪い合わないよう、落ち着いてから1回にする
+const UNREAD_REFRESH_DELAY_MS = 300;
+let unreadRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
 export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
@@ -434,7 +438,13 @@ export const useMailStore = create<MailState>((set, get) => ({
     }));
     mailApi
       .markRead(mail.account_id, mail.id)
-      .then(() => get().fetchUnreadCounts(mail.account_id))
+      .then(() => {
+        clearTimeout(unreadRefreshTimer);
+        unreadRefreshTimer = setTimeout(
+          () => void get().fetchUnreadCounts(mail.account_id),
+          UNREAD_REFRESH_DELAY_MS,
+        );
+      })
       .catch((e) => {
         console.error("mark_read failed:", e);
       });
