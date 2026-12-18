@@ -249,6 +249,17 @@ mod tests {
     }
 
     #[test]
+    fn test_password_of_an_oauth_account_is_not_saved() {
+        let state = store_with_acc1();
+        let request = CreateAccountRequest {
+            auth_type: AuthType::Oauth2,
+            ..plain_request()
+        };
+        create(Driver::Ui, &db(), &state, request).0.unwrap();
+        assert_only_acc1_is_stored(&state);
+    }
+
+    #[test]
     fn test_password_account_without_a_password_is_not_created() {
         for password in [None, Some(String::new())] {
             let state = store_with_acc1();
