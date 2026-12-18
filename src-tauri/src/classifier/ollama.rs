@@ -93,13 +93,18 @@ impl OllamaClassifier {
             .json(&request_body)
             .send()
             .await
-            .map_err(|e| AppError::OllamaConnection(e.to_string()))?;
+            .map_err(|e| {
+                // 生成中のタイムアウトは一時的な失敗。接続できないのはサーバーが止まっている
+                if e.is_timeout() {
+                    AppError::LlmTransient(e.to_string())
+                } else {
+                    AppError::OllamaConnection(e.to_string())
+                }
+            })?;
 
         if !response.status().is_success() {
-            return Err(AppError::OllamaConnection(format!(
-                "Ollama returned status {}",
-                response.status()
-            )));
+            // 5xx（モデルの読み込み中・混雑）は一時的な失敗として再試行する
+            return Err(crate::classifier::status_error("Ollama", response.status()));
         }
 
         let chat_response: OllamaChatResponse = response

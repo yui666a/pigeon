@@ -97,8 +97,12 @@ pub struct ClassifyResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ClassifyBatchOutcome {
-    /// キューを最後まで処理した
-    Completed { done: usize, total: usize },
+    /// キューを最後まで処理した。`skipped` は LLM の失敗で分類できずに飛ばした件数
+    Completed {
+        done: usize,
+        total: usize,
+        skipped: usize,
+    },
     /// 新規案件提案（create）で停止。承認/却下後に再 invoke で続きから再開する
     Paused {
         proposal: ClassifyResponse,

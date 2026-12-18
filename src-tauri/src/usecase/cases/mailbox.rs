@@ -207,15 +207,20 @@ impl UseCase for BulkArchiveMailsUseCase {
     }
 
     fn risk(&self, input: &Self::Input, ctx: &Ctx) -> Result<Risk, AppError> {
-        for mail_id in &input.mail_ids {
-            if matches!(
+        // 判定できないメールも Sensitive とみなす。無視すると、判定時だけの一時的な DB エラーで
+        // サーバー反映を伴う操作が承認を通らずに実行される。エラーで全体を止めないのは、
+        // 見つからないメールが混ざっても残りを処理し、結果に失敗として載せるため
+        let all_reversible = input.mail_ids.iter().all(|mail_id| {
+            matches!(
                 archive_risk(ctx, &input.account_id, mail_id),
-                Ok(Risk::Sensitive)
-            ) {
-                return Ok(Risk::Sensitive);
-            }
-        }
-        Ok(Risk::Reversible)
+                Ok(Risk::Reversible)
+            )
+        });
+        Ok(if all_reversible {
+            Risk::Reversible
+        } else {
+            Risk::Sensitive
+        })
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
@@ -469,6 +474,44 @@ mod tests {
         assert_eq!(
             ArchiveMailUseCase.risk(&input, &ctx).unwrap(),
             Risk::Reversible
+        );
+    }
+
+    #[test]
+    fn test_bulk_archive_is_reversible_only_when_every_mail_is_local_only() {
+        let (db, pending, batches, locks) = build_states();
+        insert_mail_in_folder(&db, "inbox1", "INBOX");
+        insert_mail_in_folder(&db, "sent1", "Sent");
+        insert_mail_in_folder(&db, "sent2", "Sent");
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+        let risk = |ids: &[&str]| {
+            let input = BulkArchiveMailsInput {
+                account_id: "acc1".into(),
+                mail_ids: ids.iter().map(|id| id.to_string()).collect(),
+            };
+            BulkArchiveMailsUseCase.risk(&input, &ctx).unwrap()
+        };
+
+        assert_eq!(risk(&["sent1", "sent2"]), Risk::Reversible);
+        assert_eq!(risk(&["sent1", "inbox1"]), Risk::Sensitive);
+    }
+
+    #[test]
+    fn test_bulk_archive_is_sensitive_when_the_risk_cannot_be_determined() {
+        let (db, pending, batches, locks) = build_states();
+        insert_mail_in_folder(&db, "sent1", "Sent");
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+        let input = BulkArchiveMailsInput {
+            account_id: "acc1".into(),
+            mail_ids: vec!["sent1".into()],
+        };
+        // 判定に使う設定を読めない状態（別プロセスの書き込みによる SQLITE_BUSY などの代わり）
+        db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE settings;")?))
+            .unwrap();
+
+        assert_eq!(
+            BulkArchiveMailsUseCase.risk(&input, &ctx).unwrap(),
+            Risk::Sensitive
         );
     }
 
