@@ -51,7 +51,6 @@ describe("ThreadList hierarchy display", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},

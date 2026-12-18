@@ -34,7 +34,6 @@ describe("ThreadList fetch triggers", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},

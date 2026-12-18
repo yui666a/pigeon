@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { useMailStore, selectUnclassifiedCount } from "../../stores/mailStore";
-import { useSyncStore } from "../../stores/syncStore";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -69,15 +68,6 @@ describe("mailStore", () => {
       selectedMail: null,
       unclassifiedThreads: [],
       unreadCounts: { by_project: {}, unclassified: 0 },
-    
-    });
-    useSyncStore.setState({
-      syncingAccounts: {},
-      reauthAccounts: {},
-      syncProgress: null,
-      backfilling: false,
-      backfillProgress: null,
-      backfillExhausted: {},
     });
     useAccountStore.setState({ selectedAccountId: "acc1" });
     useProjectStore.setState({ selectedProjectId: null });

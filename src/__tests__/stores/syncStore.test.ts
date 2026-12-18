@@ -40,7 +40,6 @@ describe("syncStore", () => {
       selectedMail: null,
       unclassifiedThreads: [],
       unreadCounts: { by_project: {}, unclassified: 0 },
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},
@@ -285,9 +284,6 @@ describe("syncStore", () => {
 
     it("clears syncProgress when syncAccount finishes", async () => {
       mockInvoke.mockResolvedValue(3);
-      useMailStore.setState({
-      
-      });
       useSyncStore.setState({
         syncProgress: { account_id: "acc1", done: 100, total: 200 },
       });
@@ -480,9 +476,6 @@ describe("syncStore", () => {
           ? Promise.resolve({ fetched: 1, exhausted: false })
           : Promise.resolve([]),
       );
-      useMailStore.setState({
-      
-      });
       useSyncStore.setState({
         backfillProgress: { account_id: "acc1", done: 100, total: 200 },
       });

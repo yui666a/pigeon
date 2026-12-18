@@ -1,7 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { SyncIndicator } from "../components/sidebar/SyncIndicator";
-import { useMailStore } from "../stores/mailStore";
 import { useSyncStore } from "../stores/syncStore";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -20,9 +19,6 @@ describe("SyncIndicator", () => {
   });
 
   it("shows progress with thousands separators while syncing", () => {
-    useMailStore.setState({
-    
-    });
     useSyncStore.setState({
       syncProgress: { account_id: "acc1", done: 1200, total: 5000 },
     });
@@ -31,9 +27,6 @@ describe("SyncIndicator", () => {
   });
 
   it("shows backfill progress while backfilling", () => {
-    useMailStore.setState({
-    
-    });
     useSyncStore.setState({
       backfillProgress: { account_id: "acc1", done: 300, total: 5000 },
     });
@@ -44,9 +37,6 @@ describe("SyncIndicator", () => {
   });
 
   it("shows both rows when sync and backfill are somehow both in progress", () => {
-    useMailStore.setState({
-    
-    });
     useSyncStore.setState({
       syncProgress: { account_id: "acc1", done: 10, total: 20 },
       backfillProgress: { account_id: "acc2", done: 300, total: 5000 },

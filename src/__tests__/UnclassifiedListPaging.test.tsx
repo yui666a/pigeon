@@ -63,7 +63,6 @@ describe("UnclassifiedList paging", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},

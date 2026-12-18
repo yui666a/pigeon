@@ -28,7 +28,6 @@ describe("UnclassifiedList fetch triggers", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},

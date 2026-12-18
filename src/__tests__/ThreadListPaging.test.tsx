@@ -38,7 +38,6 @@ describe("ThreadList paging", () => {
       threads: Array.from({ length: 200 }, (_, i) => thread(i)),
       hasMoreThreads: true,
       selectedThread: null,
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},

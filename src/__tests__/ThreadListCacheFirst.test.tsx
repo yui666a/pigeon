@@ -65,7 +65,6 @@ describe("ThreadList renders cache before sync completes", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
-    
     });
     useSyncStore.setState({
       syncingAccounts: {},
