@@ -1,4 +1,4 @@
-//! 添付ファイルのディスク上のキャッシュ（`{data_dir}/Pigeon/attachments/{mail_id}/`）。
+//! 添付ファイルのディスク上のキャッシュ（`{アプリのデータディレクトリ}/attachments/{mail_id}/`）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,9 @@ use crate::error::AppError;
 use crate::mail_sync::mime_parser;
 use crate::models::attachment::{strip_invisible_chars, Attachment};
 
-/// 添付キャッシュのルート: {data_dir}/Pigeon/attachments
+/// 添付キャッシュのルート: {アプリのデータディレクトリ}/attachments
 pub(crate) fn attachments_cache_root() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Pigeon")
-        .join("attachments")
+    crate::bootstrap::data_dir_path().join("attachments")
 }
 
 /// 添付ファイル名をキャッシュ保存用に正規化する。
