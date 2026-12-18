@@ -11,7 +11,7 @@
 - `UseCase::risk(&self, input, ctx) -> Result<Risk, AppError>` — プラン依存 Risk（archive/delete）は mail_policy の実効プランを DB から引くため ctx が要る
 - `gate::check(risk, driver) -> GateOutcome { Allow, RequireConfirmation, RequireApproval }` — 確認とキュー投入は use case 名と input を持つ dispatch 側が行う
 - `AuditSink::record(&self, conn, &AuditEntry)` — SQLite シンクが接続を借りる形。監査は fail-open（書き込み失敗で操作を止めない。警告ログ）
-- 監査は実行「前」に記録する（実行失敗も試行として残る）。承認キューへ積んだ操作は audit_log ではなくキュー自体が記録
+- 監査は実行「前」に記録する（実行失敗も試行として残る）。承認キューへ積んだ操作は audit_log ではなくキュー自体が記録。端末での確認で拒否された操作は記録しない（audit_log は結果の列を持たず、残すと実行された操作と見分けられないため）
 
 このドキュメントは、以下の設計群に分散していた決定を 1 本の集約版として恒久保持するために作成する。
 

@@ -5,10 +5,10 @@ use crate::error::AppError;
 use crate::usecase::Confirmer;
 
 /// 制御端末（/dev/tty）から確認を取る。stdin を使わないのは、
-/// `yes | pigeon-cli ...` のようにパイプで答えを流し込めてしまうため。
+/// 起動した側が別の端末に差し替えられ、答えを流し込めてしまうため。
 ///
-/// 完全な防御ではない。同じユーザー権限で疑似端末を作り、そこへ答えを書き込む
-/// 相手は防げない（docs/design/2026-07-20-cli-mcp-driver-design.md）。
+/// 完全な防御ではない。同じユーザー権限で疑似端末を作る、または人の端末へ
+/// キー入力を送る相手は防げない（docs/design/2026-07-20-cli-mcp-driver-design.md）。
 pub struct TtyConfirmer;
 
 impl Confirmer for TtyConfirmer {
