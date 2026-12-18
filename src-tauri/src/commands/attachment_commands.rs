@@ -229,8 +229,7 @@ async fn fetch_raw_mail(
     account: &Account,
     mut location: ServerLocation,
 ) -> Result<Vec<u8>, AppError> {
-    let credentials =
-        crate::commands::mail_commands::resolve_imap_credentials(account, secure_store).await?;
+    let credentials = crate::credentials::resolve_imap_credentials(account, secure_store).await?;
     let mut session = imap_client::connect(account, &credentials).await?;
     let raw = match server_folder_for(state, &mut session, &location.folder).await {
         Ok(folder) => {
@@ -265,7 +264,7 @@ pub(crate) async fn load_or_fetch_attachments(
 
     let (location, account) = state.with_conn(|conn| {
         let location = mails::get_server_location(conn, mail_id)?;
-        crate::commands::mail_policy::ensure_raw_fetchable(
+        crate::mail_sync::mail_policy::ensure_raw_fetchable(
             &location.folder,
             location.uid_confirmed,
         )?;

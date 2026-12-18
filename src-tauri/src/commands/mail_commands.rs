@@ -4,13 +4,14 @@ use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::context::Ctx;
 use crate::usecase::{dispatch, Registry};
 
-use crate::commands::mail_policy::{plan_archive, plan_delete, ArchivePlan, DeletePlan};
+use crate::credentials::resolve_imap_credentials;
 use crate::db::{accounts, mails};
 use crate::error::AppError;
+use crate::mail_sync::imap_client;
 use crate::mail_sync::imap_client::ImapCredentials;
+use crate::mail_sync::mail_policy::{plan_archive, plan_delete, ArchivePlan, DeletePlan};
 use crate::mail_sync::sync_service;
-use crate::mail_sync::{imap_client, oauth};
-use crate::models::account::{Account, AccountProvider, AuthType};
+use crate::models::account::Account;
 use crate::models::mail::{Mail, ServerLocation, ThreadPage, UnreadCounts};
 use crate::state::{DbState, SecureStoreState, SyncLocks};
 
@@ -159,73 +160,6 @@ async fn backfill_account_locked(
     })
 }
 
-/// Resolve credentials for the given account (IMAP / SMTP 共用).
-/// For Google accounts, handles OAuth token refresh if needed.
-/// Returns (auth_type, username, credential) suitable for
-/// `imap_client::connect` and `smtp_client::send`.
-/// IDLE 監視タスク（mail_sync::idle）も専用接続の認証に再利用する。
-pub(crate) async fn resolve_imap_credentials(
-    account: &Account,
-    secure_store: &crate::secure_store::SecureStore,
-) -> Result<ImapCredentials, AppError> {
-    match account.provider {
-        AccountProvider::Google => {
-            let mut token_data =
-                match crate::credentials::load_oauth_token(secure_store, &account.id) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        eprintln!(
-                            "[warn] OAuth token not found for account {}: {}",
-                            account.id, e
-                        );
-                        return Err(AppError::ReauthRequired(account.id.clone()));
-                    }
-                };
-
-            if oauth::token_needs_refresh(&token_data) {
-                let config = oauth::OAuthConfig::google()?;
-                match oauth::refresh_token(&config, &token_data.refresh_token).await {
-                    Ok(response) => {
-                        token_data = oauth::build_token_data(
-                            &response,
-                            &token_data.email,
-                            Some(&token_data.refresh_token),
-                        )?;
-                        crate::credentials::save_oauth_token(
-                            secure_store,
-                            &account.id,
-                            &token_data,
-                        )?;
-                    }
-                    Err(e) => return Err(refresh_failure_to_app_error(&account.id, e)),
-                }
-            }
-
-            Ok((AuthType::Oauth2, token_data.email, token_data.access_token))
-        }
-        AccountProvider::Other => {
-            let password = crate::credentials::load_password(secure_store, &account.id)?;
-            Ok((AuthType::Plain, account.email.clone(), password))
-        }
-    }
-}
-
-/// トークン更新の失敗を呼び出し側へ返すエラーにする。リフレッシュトークンが拒否された
-/// ときだけ再認証を求め、オフライン・タイムアウト・5xx などは再認証では直らないので
-/// そのまま返す（同期はエラー表示、IDLE は backoff で再試行）。
-fn refresh_failure_to_app_error(account_id: &str, e: AppError) -> AppError {
-    match e {
-        AppError::TokenRefreshFailed(detail) => {
-            eprintln!(
-                "[warn] Refresh token rejected for account {}: {}",
-                account_id, detail
-            );
-            AppError::ReauthRequired(account_id.to_string())
-        }
-        other => other,
-    }
-}
-
 /// メールを既読にする。DB は即時更新し、IMAP への \Seen 反映は
 /// バックグラウンドでベストエフォート実行する（失敗してもエラーにしない。
 /// サーバー側の状態は次回同期のフラグ再同期で収束する）。
@@ -287,7 +221,7 @@ pub(crate) async fn mark_read_service(
 ) -> Result<(), AppError> {
     let location = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
 
-    if crate::commands::mail_policy::is_local_only(&location.folder, location.uid_confirmed) {
+    if crate::mail_sync::mail_policy::is_local_only(&location.folder, location.uid_confirmed) {
         return Ok(());
     }
 
@@ -601,21 +535,6 @@ mod tests {
     use crate::db::{assignments, projects};
     use crate::models::project::CreateProjectRequest;
     use crate::test_helpers::{make_mail, setup_db};
-
-    #[test]
-    fn test_rejected_refresh_token_requires_reauth() {
-        let e = refresh_failure_to_app_error("acc1", AppError::TokenRefreshFailed("400".into()));
-        assert!(matches!(e, AppError::ReauthRequired(id) if id == "acc1"));
-    }
-
-    #[test]
-    fn test_transient_refresh_failure_is_returned_as_is() {
-        // 再認証を案内すると、オフライン復帰を待つだけで直るものに偽の再ログインが出る
-        let e = refresh_failure_to_app_error("acc1", AppError::HttpRequest("offline".into()));
-        assert!(matches!(e, AppError::HttpRequest(_)));
-        let e = refresh_failure_to_app_error("acc1", AppError::OAuth("invalid_client".into()));
-        assert!(matches!(e, AppError::OAuth(_)));
-    }
 
     #[test]
     fn test_load_mail_context_returns_account_and_mail() {

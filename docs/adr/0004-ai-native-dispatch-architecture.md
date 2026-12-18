@@ -195,7 +195,7 @@ Pigeon には Risk ゲート導入前から 2 つの純関数ポリシーモジ�
 
 | ポリシー | 場所 | 問い | 層 |
 |----------|------|------|----|
-| `mail_policy` | `src-tauri/src/commands/mail_policy.rs` | どう実行するか（`plan_delete` / `plan_archive` / `is_local_only_folder`。サーバー反映の要否） | 実行方法（ドメインポリシー） |
+| `mail_policy` | `src-tauri/src/mail_sync/mail_policy.rs` | どう実行するか（`plan_delete` / `plan_archive` / `is_local_only_folder`。サーバー反映の要否） | 実行方法（ドメインポリシー） |
 | `cloud_policy` | `src-tauri/src/project_context/cloud_policy.rs` | 送ってよいか（`is_cloud_allowed`。ファイル由来データのクラウド LLM 送信可否のフェイルクローズ判定） | データ送信可否 |
 | Risk ゲート（新設） | `usecase/gate.rs` | 実行してよいか・誰が（driver × Risk の認可） | 認可 |
 
@@ -266,5 +266,5 @@ Phase 4-2 の段階で SQLite の監査テーブル（migration）と承認キ�
 - `docs/archive/specs/2026-07-14-phase4-2-usecase-bus-design.md` — Phase 4-2 UseCase バス詳細設計。
 - `Report.md`（リファクタリング調査レポート、2026-07-13）— §2.4 境界づけられたコンテキスト / §2.5 目標ディレクトリ構成 / §1 アーキテクチャの核心。本アーキテクチャの原資となった診断。
 - `docs/design/2026-04-12-pigeon-design.md` — Pigeon 全体設計書。
-- `src-tauri/src/commands/mail_policy.rs` / `src-tauri/src/project_context/cloud_policy.rs` — Risk ゲートと層の違う既存ポリシー（変更しない）。
+- `src-tauri/src/mail_sync/mail_policy.rs` / `src-tauri/src/project_context/cloud_policy.rs` — Risk ゲートと層の違う既存ポリシー（変更しない）。
 - `src-tauri/src/context.rs` — Phase 4-1 で導入済みの `Ctx`。4-2 で driver / audit を追加する。

@@ -6,13 +6,12 @@
 use serde::Deserialize;
 
 use crate::commands::bulk_commands::BulkResult;
-use crate::commands::mail_commands::{
-    archive_mail_inner, delete_mail_inner, resolve_imap_credentials, unarchive_mail_inner,
-};
-use crate::commands::mail_policy::{plan_archive, ArchivePlan};
+use crate::commands::mail_commands::{archive_mail_inner, delete_mail_inner, unarchive_mail_inner};
 use crate::context::Ctx;
+use crate::credentials::resolve_imap_credentials;
 use crate::db::{accounts, mails, settings};
 use crate::error::AppError;
+use crate::mail_sync::mail_policy::{plan_archive, ArchivePlan};
 use crate::models::mail::{ThreadPage, UnreadCounts};
 use crate::usecase::{Registry, Risk, UseCase};
 

@@ -103,7 +103,7 @@
 ### 5. 判定ロジックは1箇所に集約する
 
 - 「サーバー反映するか / どの方式か」および「サーバー UID を信頼できるか（LocalOnly か）」の
-  判定は、単一のポリシーモジュール（`commands/mail_policy.rs`）に集約する。削除・アーカイブ・
+  判定は、単一のポリシーモジュール（`mail_sync/mail_policy.rs`）に集約する。削除・アーカイブ・
   一括操作・スター・未読戻しの各コマンドは、この1箇所を経由して判定する。機能ごとに同じ判定を
   再実装しない。
 
@@ -166,7 +166,7 @@ Gmail ではアーカイブ済みメールの実体は All Mail にあり、そ�
 - **新しいメール操作を追加するときは本規約に従う。** 破壊的操作はサーバー成功 → ローカル反映の
   順序厳守、可逆操作は DB 即時 + ベストエフォート、Sent は LocalOnly、本文取得は BODY.PEEK[]、
   UID 信頼性は `uid_confirmed` で判断する。
-- **判定は `commands/mail_policy.rs`（`plan_delete` / `plan_archive` / `is_local_only`）
+- **判定は `mail_sync/mail_policy.rs`（`plan_delete` / `plan_archive` / `is_local_only`）
   1箇所を経由する。** 個別コマンドで同じ判定を再実装しない。`bulk_commands.rs` は
   `mail_commands` の共通内部関数（`delete_mail_inner` / `archive_mail_inner`）へ委譲し、
   `flag_commands.rs` は `mail_policy::is_local_only` を直接参照する形へ統合済みである。
@@ -188,6 +188,6 @@ Gmail ではアーカイブ済みメールの実体は All Mail にあり、そ�
 - `docs/archive/specs/2026-07-12-sent-sync-uidplus-design.md`（Sent 同期 + UIDPLUS / APPENDUID / COPYUID）
 - `docs/archive/specs/2026-07-12-star-flag-unread-design.md`（スター/フラグ・手動で未読に戻す）
 - `docs/archive/specs/2026-07-13-bulk-actions-design.md`（複数選択・一括操作 / `plan_*` 複製メモ）
-- 実装: `src-tauri/src/commands/mail_policy.rs`、`mail_commands.rs`、`bulk_commands.rs`、
+- 実装: `src-tauri/src/mail_sync/mail_policy.rs`、`mail_commands.rs`、`bulk_commands.rs`、
   `flag_commands.rs`、`src-tauri/src/mail_sync/`（`imap_client.rs` / `sync_service.rs`）、
   `src-tauri/src/db/`（`mails.rs` / `sent_sync.rs`）
