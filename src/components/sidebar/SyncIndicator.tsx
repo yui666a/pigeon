@@ -1,8 +1,8 @@
-import { useMailStore } from "../../stores/mailStore";
+import { useSyncStore } from "../../stores/syncStore";
 
 export function SyncIndicator() {
-  const syncProgress = useMailStore((s) => s.syncProgress);
-  const backfillProgress = useMailStore((s) => s.backfillProgress);
+  const syncProgress = useSyncStore((s) => s.syncProgress);
+  const backfillProgress = useSyncStore((s) => s.backfillProgress);
 
   if (!syncProgress && !backfillProgress) return null;
 
