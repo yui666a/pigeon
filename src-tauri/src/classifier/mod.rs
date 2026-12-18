@@ -5,8 +5,10 @@ pub mod factory;
 pub mod gemini_vertex;
 pub mod ollama;
 pub mod parse;
+pub mod project_summaries;
 pub mod prompt;
 pub mod service;
+pub mod thread_follow;
 pub mod vertex_common;
 
 use crate::error::AppError;
