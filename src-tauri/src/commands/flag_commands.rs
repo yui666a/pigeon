@@ -1,13 +1,12 @@
 use tauri::State;
 
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
-use crate::commands::mail_commands::{
-    push_flag_remote, resolve_imap_credentials, run_server_push, RemoteFlagOp,
-};
-use crate::commands::mail_policy::is_local_only;
+use crate::commands::mail_commands::{push_flag_remote, run_server_push, RemoteFlagOp};
 use crate::context::Ctx;
+use crate::credentials::resolve_imap_credentials;
 use crate::db::{accounts, mails};
 use crate::error::AppError;
+use crate::mail_sync::mail_policy::is_local_only;
 use crate::state::{DbState, SecureStoreState, SyncLocks};
 use crate::usecase::{dispatch, Registry};
 

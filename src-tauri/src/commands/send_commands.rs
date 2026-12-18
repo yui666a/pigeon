@@ -297,8 +297,7 @@ pub(crate) async fn send_mail_service(
     let raw = message.formatted();
 
     // 3. 認証情報の解決（IMAPと共通。OAuthリフレッシュ込み）
-    let credentials =
-        crate::commands::mail_commands::resolve_imap_credentials(&account, secure_store).await?;
+    let credentials = crate::credentials::resolve_imap_credentials(&account, secure_store).await?;
 
     // 4. SMTP送信
     let (auth_type, username, credential) = &credentials;

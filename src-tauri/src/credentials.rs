@@ -1,9 +1,11 @@
-//! アカウントの秘密（OAuth トークン・パスワード）の保管形式。
+//! アカウントの秘密（OAuth トークン・パスワード）の保管形式と、接続に使う資格情報の解決。
 //!
 //! SecureStore のキーの付け方と耐久性の分け方（ADR 0003 / ADR 0006 決定 4）をここに閉じる。
 
 use crate::error::AppError;
-use crate::models::account::OAuthTokenData;
+use crate::mail_sync::imap_client::ImapCredentials;
+use crate::mail_sync::oauth;
+use crate::models::account::{Account, AccountProvider, AuthType, OAuthTokenData};
 use crate::secure_store::SecureStore;
 
 /// 再取得不能な部分（リフレッシュトークン・メールアドレス）。
@@ -142,6 +144,68 @@ pub fn load_password(secure_store: &SecureStore, account_id: &str) -> Result<Str
     Ok(data.password)
 }
 
+/// Resolve credentials for the given account (IMAP / SMTP 共用).
+/// For Google accounts, handles OAuth token refresh if needed.
+/// Returns (auth_type, username, credential) suitable for
+/// `imap_client::connect` and `smtp_client::send`.
+/// IDLE 監視タスク（mail_sync::idle）も専用接続の認証に再利用する。
+pub(crate) async fn resolve_imap_credentials(
+    account: &Account,
+    secure_store: &SecureStore,
+) -> Result<ImapCredentials, AppError> {
+    match account.provider {
+        AccountProvider::Google => {
+            let mut token_data = match load_oauth_token(secure_store, &account.id) {
+                Ok(data) => data,
+                Err(e) => {
+                    eprintln!(
+                        "[warn] OAuth token not found for account {}: {}",
+                        account.id, e
+                    );
+                    return Err(AppError::ReauthRequired(account.id.clone()));
+                }
+            };
+
+            if oauth::token_needs_refresh(&token_data) {
+                let config = oauth::OAuthConfig::google()?;
+                match oauth::refresh_token(&config, &token_data.refresh_token).await {
+                    Ok(response) => {
+                        token_data = oauth::build_token_data(
+                            &response,
+                            &token_data.email,
+                            Some(&token_data.refresh_token),
+                        )?;
+                        save_oauth_token(secure_store, &account.id, &token_data)?;
+                    }
+                    Err(e) => return Err(refresh_failure_to_app_error(&account.id, e)),
+                }
+            }
+
+            Ok((AuthType::Oauth2, token_data.email, token_data.access_token))
+        }
+        AccountProvider::Other => {
+            let password = load_password(secure_store, &account.id)?;
+            Ok((AuthType::Plain, account.email.clone(), password))
+        }
+    }
+}
+
+/// トークン更新の失敗を呼び出し側へ返すエラーにする。リフレッシュトークンが拒否された
+/// ときだけ再認証を求め、オフライン・タイムアウト・5xx などは再認証では直らないので
+/// そのまま返す（同期はエラー表示、IDLE は backoff で再試行）。
+fn refresh_failure_to_app_error(account_id: &str, e: AppError) -> AppError {
+    match e {
+        AppError::TokenRefreshFailed(detail) => {
+            eprintln!(
+                "[warn] Refresh token rejected for account {}: {}",
+                account_id, detail
+            );
+            AppError::ReauthRequired(account_id.to_string())
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +320,20 @@ mod tests {
         // リフレッシュトークンが無ければ回復不能（再認証が要る）
         let store = SecureStore::in_memory();
         assert!(load_oauth_token(&store, "acc1").is_err());
+    }
+
+    #[test]
+    fn test_rejected_refresh_token_requires_reauth() {
+        let e = refresh_failure_to_app_error("acc1", AppError::TokenRefreshFailed("400".into()));
+        assert!(matches!(e, AppError::ReauthRequired(id) if id == "acc1"));
+    }
+
+    #[test]
+    fn test_transient_refresh_failure_is_returned_as_is() {
+        // 再認証を案内すると、オフライン復帰を待つだけで直るものに偽の再ログインが出る
+        let e = refresh_failure_to_app_error("acc1", AppError::HttpRequest("offline".into()));
+        assert!(matches!(e, AppError::HttpRequest(_)));
+        let e = refresh_failure_to_app_error("acc1", AppError::OAuth("invalid_client".into()));
+        assert!(matches!(e, AppError::OAuth(_)));
     }
 }
