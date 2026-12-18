@@ -70,7 +70,6 @@ const PENDING: &[&str] = &[
     "list_attachments",
     "get_inline_images",
     "fetch_external_images",
-    "set_llm_settings",
 ];
 
 fn read_source(relative: &str) -> String {

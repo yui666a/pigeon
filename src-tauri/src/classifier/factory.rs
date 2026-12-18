@@ -83,7 +83,7 @@ fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
 }
 
 /// 保存済みの LLM 設定を既定値込みで読む。設定画面の表示と分類器の構築が
-/// 同じ値を使うよう、既定値はここだけに書く。キー名は `store_llm_settings` の書き込みと
+/// 同じ値を使うよう、既定値はここだけに書く。キー名は use case `set_llm_settings` の書き込みと
 /// 対になり、往復のテストが全項目の一致を確かめる。
 ///
 /// DB ロックの中で呼ぶので SecureStore は読まず、`*_set` は false のまま返す

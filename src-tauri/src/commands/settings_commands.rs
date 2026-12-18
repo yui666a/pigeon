@@ -1,3 +1,6 @@
+//! LLM の設定の command。保存の本体は usecase::cases::llm_settings。
+
+use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::classifier::factory::{
@@ -5,58 +8,33 @@ use crate::classifier::factory::{
     VERTEX_SA_JSON,
 };
 use crate::commands::blocking::run_blocking;
-use crate::db::settings;
+use crate::commands::bus;
 use crate::error::AppError;
 use crate::models::settings::LlmSettings;
 use crate::secure_store::SecureStore;
 use crate::state::{DbState, SecureStoreState};
+use crate::usecase::cases::llm_settings::SetLlmSettingsInput;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn store_llm_settings(
-    db: &DbState,
+/// 画面で入力された秘密を保存してから、残りの設定で `save` を呼ぶ。先に書くのは、
+/// 失敗したときにキーの無いプロバイダへ切り替わった設定を残さないため。`save` が失敗したら
+/// 秘密も元の値に戻す。空文字は「変更しない」。
+fn save_secrets_then_settings(
     store: &SecureStore,
-    provider: &str,
-    ollama_endpoint: &str,
-    ollama_model: &str,
-    claude_model: &str,
     claude_api_key: Option<String>,
-    vertex_project_id: &str,
-    vertex_location: &str,
-    vertex_model: &str,
     vertex_sa_json: Option<String>,
-    gemini_model: &str,
-    embedding_model: &str,
+    settings: SetLlmSettingsInput,
+    save: impl FnOnce(Value) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    // 秘密の書き込みは Stronghold の再暗号化を待つので DB ロックの外で行う（ADR 0006 決定 3）。
-    // 先に書くのは、失敗したときにキーの無いプロバイダへ切り替わった設定を残さないため。
-    // 空文字は「変更しない」。既存の秘密情報を保持する。
-    store_secret_if_present(store, CLAUDE_API_KEY, claude_api_key)?;
-    store_secret_if_present(store, VERTEX_SA_JSON, vertex_sa_json)?;
-    db.with_conn(|conn| {
-        settings::set(conn, "llm_provider", provider)?;
-        settings::set(conn, "ollama_endpoint", ollama_endpoint)?;
-        settings::set(conn, "ollama_model", ollama_model)?;
-        settings::set(conn, "claude_model", claude_model)?;
-        settings::set(conn, "vertex_project_id", vertex_project_id)?;
-        settings::set(conn, "vertex_location", vertex_location)?;
-        settings::set(conn, "vertex_model", vertex_model)?;
-        settings::set(conn, "gemini_model", gemini_model)?;
-        settings::set(conn, "embedding_model", embedding_model)
-    })
-}
-
-/// 値が Some かつ非空のときのみ SecureStore に保存する（空は既存維持）。
-fn store_secret_if_present(
-    store: &SecureStore,
-    key: &str,
-    value: Option<String>,
-) -> Result<(), AppError> {
-    if let Some(v) = value {
-        if !v.trim().is_empty() {
-            store.insert(key, v.as_bytes())?;
-        }
-    }
-    Ok(())
+    let input = serde_json::to_value(settings)
+        .map_err(|e| AppError::Validation(format!("failed to serialize settings: {e}")))?;
+    let secrets: Vec<_> = [
+        (CLAUDE_API_KEY, claude_api_key),
+        (VERTEX_SA_JSON, vertex_sa_json),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key, value.filter(|v| !v.trim().is_empty())?.into_bytes())))
+    .collect();
+    store.insert_then(&secrets, || save(input))
 }
 
 #[tauri::command]
@@ -84,22 +62,24 @@ pub async fn set_llm_settings(
     gemini_model: String,
     embedding_model: String,
 ) -> Result<(), AppError> {
+    let settings = SetLlmSettingsInput {
+        provider,
+        ollama_endpoint,
+        ollama_model,
+        claude_model,
+        vertex_project_id,
+        vertex_location,
+        vertex_model,
+        gemini_model,
+        embedding_model,
+    };
     run_blocking(app, move |app| {
-        let secure_store = app.state::<SecureStoreState>();
-        store_llm_settings(
-            &app.state::<DbState>(),
-            secure_store.get()?,
-            &provider,
-            &ollama_endpoint,
-            &ollama_model,
-            &claude_model,
+        save_secrets_then_settings(
+            app.state::<SecureStoreState>().get()?,
             claude_api_key,
-            &vertex_project_id,
-            &vertex_location,
-            &vertex_model,
             vertex_sa_json,
-            &gemini_model,
-            &embedding_model,
+            settings,
+            |input| tauri::async_runtime::block_on(bus::dispatch(app, "set_llm_settings", input)),
         )
     })
     .await
@@ -147,16 +127,56 @@ pub async fn test_llm_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::migrations::run_migrations;
+    use crate::test_helpers::{dispatch_as, setup_db};
+    use crate::usecase::{AuditEntry, Driver, Risk};
 
     fn setup() -> (DbState, SecureStore) {
-        crate::db::vec_ext::register();
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        run_migrations(&conn).unwrap();
-        // InMemory SecureStore は実 Stronghold のスナップショット I/O（1 回 55 秒）を
-        // 回避する。秘密の保存/取得のみを検証するテストでは実 Stronghold は不要。
-        let store = SecureStore::in_memory();
-        (DbState(std::sync::Mutex::new(conn)), store)
+        (
+            DbState(std::sync::Mutex::new(setup_db())),
+            SecureStore::in_memory(),
+        )
+    }
+
+    /// 全項目が既定値と違う設定。
+    fn claude_settings() -> SetLlmSettingsInput {
+        SetLlmSettingsInput {
+            provider: "claude".into(),
+            ollama_endpoint: "http://x:11434".into(),
+            ollama_model: "ollama-x".into(),
+            claude_model: "claude-x".into(),
+            vertex_project_id: "proj-x".into(),
+            vertex_location: "region-x".into(),
+            vertex_model: "vertex-x".into(),
+            gemini_model: "gemini-x".into(),
+            embedding_model: "embed-x".into(),
+        }
+    }
+
+    /// command と同じ手順で保存する。バスを `driver` として呼ぶところだけが違う。
+    fn save(
+        driver: Driver,
+        (db, store): &(DbState, SecureStore),
+        claude_api_key: Option<&str>,
+        vertex_sa_json: Option<&str>,
+    ) -> (Result<(), AppError>, Vec<AuditEntry>) {
+        let mut audit = Vec::new();
+        let out = save_secrets_then_settings(
+            store,
+            claude_api_key.map(Into::into),
+            vertex_sa_json.map(Into::into),
+            claude_settings(),
+            |input| {
+                let (out, entries) = dispatch_as(driver, db, store, "set_llm_settings", input);
+                audit = entries;
+                out.map(|_| ())
+            },
+        );
+        (out, audit)
+    }
+
+    fn secret(store: &SecureStore, key: &str) -> Option<String> {
+        let value = store.get(key).unwrap()?;
+        Some(String::from_utf8(value).unwrap())
     }
 
     #[test]
@@ -182,26 +202,21 @@ mod tests {
 
     #[test]
     fn test_store_then_load_roundtrip() {
-        let (db, store) = setup();
-        store_llm_settings(
-            &db,
-            &store,
-            "claude",
-            "http://x:11434",
-            "ollama-x",
-            "claude-x",
-            Some("sk-ant-xxx".to_string()),
-            "proj-x",
-            "region-x",
-            "vertex-x",
-            Some("{}".to_string()),
-            "gemini-x",
-            "embed-x",
-        )
-        .unwrap();
+        let states = setup();
+        let (out, audit) = save(
+            Driver::Ui,
+            &states,
+            Some("SECRET-key"),
+            Some("{\"k\":\"SECRET\"}"),
+        );
+        out.unwrap();
+
+        let (db, store) = &states;
+        assert_eq!(secret(store, CLAUDE_API_KEY).unwrap(), "SECRET-key");
+        assert_eq!(secret(store, VERTEX_SA_JSON).unwrap(), r#"{"k":"SECRET"}"#);
         // 読み書きのキー名が食い違うと既定値が返るので、全項目を既定値と違う値で比べる
         assert_eq!(
-            load_llm_settings(&db, &store).unwrap(),
+            load_llm_settings(db, store).unwrap(),
             LlmSettings {
                 provider: "claude".into(),
                 ollama_endpoint: "http://x:11434".into(),
@@ -216,81 +231,72 @@ mod tests {
                 embedding_model: "embed-x".into(),
             }
         );
+
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].risk, Risk::Sensitive);
+        let summary = &audit[0].input_summary;
+        assert!(summary.contains("http://x:11434"), "{summary}");
+        assert!(!summary.contains("SECRET"), "{summary}");
     }
 
     #[test]
-    fn test_empty_key_preserves_existing() {
-        let (db, store) = setup();
-        store.insert(CLAUDE_API_KEY, b"existing-key").unwrap();
-        store_llm_settings(
-            &db,
-            &store,
-            "claude",
-            "http://localhost:11434",
-            "llama3.1:8b",
-            "claude-haiku-4-5",
-            Some("".to_string()),
-            "",
-            "us-east5",
-            "claude-haiku-4-5@20251001",
-            None,
-            "gemini-3.5-flash",
-            "bge-m3",
-        )
-        .unwrap();
-        // 空文字入力では既存キーが保持される
-        let s = load_llm_settings(&db, &store).unwrap();
-        assert!(s.claude_api_key_set);
+    fn test_empty_secrets_preserve_the_existing_ones() {
+        for empty in [None, Some(""), Some("  ")] {
+            let states = setup();
+            states.1.insert(CLAUDE_API_KEY, b"old-key").unwrap();
+            states.1.insert(VERTEX_SA_JSON, b"old-sa").unwrap();
+
+            save(Driver::Ui, &states, empty, empty).0.unwrap();
+
+            assert_eq!(secret(&states.1, CLAUDE_API_KEY).unwrap(), "old-key");
+            assert_eq!(secret(&states.1, VERTEX_SA_JSON).unwrap(), "old-sa");
+        }
+    }
+
+    /// 保存に失敗しても、登録済みの API キーと設定は元のまま、未登録の SA JSON は
+    /// 未登録のままであることを確かめる。
+    fn assert_nothing_changes(driver: Driver, break_it: impl FnOnce(&DbState, &SecureStore)) {
+        let states = setup();
+        let (db, store) = &states;
+        store.insert(CLAUDE_API_KEY, b"old-key").unwrap();
+        let before = load_llm_settings(db, store).unwrap();
+        break_it(db, store);
+
+        let (out, _) = save(driver, &states, Some("new-key"), Some("new-sa"));
+
+        assert!(out.is_err());
+        assert_eq!(secret(store, CLAUDE_API_KEY).unwrap(), "old-key");
+        assert_eq!(secret(store, VERTEX_SA_JSON), None);
+        assert_eq!(load_llm_settings(db, store).unwrap(), before);
     }
 
     #[test]
-    fn test_vertex_store_then_load_roundtrip() {
-        let (db, store) = setup();
-        store_llm_settings(
-            &db,
-            &store,
-            "claude_vertex",
-            "http://localhost:11434",
-            "llama3.1:8b",
-            "claude-haiku-4-5",
-            None,
-            "my-gcp-project",
-            "us-east5",
-            "claude-sonnet-5",
-            Some("{\"type\":\"service_account\"}".to_string()),
-            "gemini-3.5-flash",
-            "bge-m3",
-        )
-        .unwrap();
-        let s = load_llm_settings(&db, &store).unwrap();
-        assert_eq!(s.provider, "claude_vertex");
-        assert_eq!(s.vertex_project_id, "my-gcp-project");
-        assert_eq!(s.vertex_model, "claude-sonnet-5");
-        assert!(s.vertex_sa_json_set);
+    fn test_nothing_changes_when_the_settings_cannot_be_written() {
+        // 途中の項目で失敗させ、先に書いたプロバイダも元に戻ることを見る
+        assert_nothing_changes(Driver::Ui, |db, _| {
+            db.with_conn(|conn| {
+                Ok(conn.execute_batch(
+                    "CREATE TRIGGER fail_model BEFORE INSERT ON settings
+                     WHEN NEW.key = 'claude_model'
+                     BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+                )?)
+            })
+            .unwrap();
+        });
     }
 
     #[test]
-    fn test_empty_sa_json_preserves_existing() {
-        let (db, store) = setup();
-        store.insert(VERTEX_SA_JSON, b"existing-sa").unwrap();
-        store_llm_settings(
-            &db,
-            &store,
-            "claude_vertex",
-            "http://localhost:11434",
-            "llama3.1:8b",
-            "claude-haiku-4-5",
-            None,
-            "my-gcp-project",
-            "us-east5",
-            "claude-haiku-4-5@20251001",
-            Some("".to_string()),
-            "gemini-3.5-flash",
-            "bge-m3",
-        )
-        .unwrap();
-        // 空文字入力では既存 SA JSON が保持される
-        let s = load_llm_settings(&db, &store).unwrap();
-        assert!(s.vertex_sa_json_set);
+    fn test_nothing_changes_when_the_bus_refuses() {
+        assert_nothing_changes(Driver::Mcp, |_, _| {});
+    }
+
+    #[test]
+    fn test_nothing_changes_when_the_second_secret_cannot_be_saved() {
+        assert_nothing_changes(Driver::Ui, |_, store| {
+            store
+                .as_in_memory()
+                .unwrap()
+                .fail_next_insert_of(VERTEX_SA_JSON);
+        });
     }
 }
