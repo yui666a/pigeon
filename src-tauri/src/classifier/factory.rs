@@ -219,10 +219,12 @@ mod tests {
         std::thread::scope(|scope| {
             let building = scope.spawn(|| build_classifier(&db, &store).map(|_| ()));
             std::thread::sleep(std::time::Duration::from_millis(50));
-            assert!(!building.is_finished(), "秘密の読み出しで待っている");
+            let waiting = !building.is_finished();
             let db_is_free = db.0.try_lock().is_ok();
+            // 先に放さないと、assert の失敗時に scope が待機中のスレッドの終了を待ち続ける
             drop(busy_store);
             building.join().unwrap().unwrap();
+            assert!(waiting, "秘密の読み出しで待っている");
             assert!(db_is_free, "待っているあいだ DB ロックを保持しない");
         });
     }
