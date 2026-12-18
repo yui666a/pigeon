@@ -37,7 +37,7 @@ interface ClassifyState {
   /** AI分類を確定する。projectId が現在と違えば「修正」として訂正が記録される */
   approveClassification: (mailId: string, projectId: string) => Promise<void>;
   rejectClassification: (mailId: string) => Promise<void>;
-  /** classify-progress イベントの購読を張る（ClassifyButton がマウント時に呼ぶ） */
+  /** classify-progress イベントの購読を張る */
   initProgressListener: () => Promise<() => void>;
 }
 
