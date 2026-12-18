@@ -253,12 +253,15 @@ impl<'a> CredentialCache<'a> {
         result
     }
 
-    /// 覚えた失敗をもう一度返すための複製。AppError は Clone できない。再認証の要求だけは
-    /// 呼び出し側が種別で見分けるので保つ。
+    /// 覚えた失敗をもう一度返すための複製（AppError は Clone できない）。資格情報の解決が
+    /// 返す種別は保ち、同じ失敗の文言がメールによって変わらないようにする。
     fn repeat(error: &AppError) -> AppError {
         match error {
             AppError::ReauthRequired(id) => AppError::ReauthRequired(id.clone()),
-            AppError::Imap(message) => AppError::Imap(message.clone()),
+            AppError::Stronghold(message) => AppError::Stronghold(message.clone()),
+            AppError::OAuth(message) => AppError::OAuth(message.clone()),
+            AppError::HttpRequest(message) => AppError::HttpRequest(message.clone()),
+            AppError::LockError(message) => AppError::LockError(message.clone()),
             other => AppError::Imap(other.to_string()),
         }
     }
@@ -1048,24 +1051,50 @@ mod tests {
 
     #[tokio::test]
     async fn test_bulk_operations_use_each_mails_own_account() {
-        let (db, store, [server1, server2]) = two_accounts();
-        let (pending, batches, locks) = (
-            PendingClassifications::new(),
-            ClassifyBatches::new(),
-            SyncLocks::new(),
-        );
-        // acc1 は認証できない。acc2 のメールの処理は続ける
-        crate::credentials::delete_account_secrets(&store, "acc1").unwrap();
-        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
+        for delete in [true, false] {
+            let (db, store, [server1, server2]) = two_accounts();
+            let (pending, batches, locks) = (
+                PendingClassifications::new(),
+                ClassifyBatches::new(),
+                SyncLocks::new(),
+            );
+            // ローカルだけで済む Sent のメールは、アカウントが認証できなくても成功する
+            insert_mail_in_folder(&db, "sent1", "Sent");
+            // acc1 は認証できない。acc2 のメールの処理は続ける
+            crate::credentials::delete_account_secrets(&store, "acc1").unwrap();
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
 
-        let input = BulkDeleteMailsInput {
-            mail_ids: vec!["m1".into(), "m2".into(), "ghost".into()],
-        };
-        let result = BulkDeleteMailsUseCase.run(input, &ctx).await.unwrap();
+            let mail_ids = ["m1", "m1", "sent1", "m2", "ghost"]
+                .map(String::from)
+                .into();
+            let result = if delete {
+                let input = BulkDeleteMailsInput { mail_ids };
+                BulkDeleteMailsUseCase.run(input, &ctx).await.unwrap()
+            } else {
+                let input = BulkArchiveMailsInput { mail_ids };
+                BulkArchiveMailsUseCase.run(input, &ctx).await.unwrap()
+            };
 
-        let failed: Vec<&str> = result.failed.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(failed, ["m1", "m2", "ghost"]);
-        assert_eq!((server1.connections(), server2.connections()), (0, 1));
+            assert_eq!(result.succeeded, ["sent1"]);
+            let failed: Vec<&str> = result.failed.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(failed, ["m1", "m1", "m2", "ghost"]);
+            assert_eq!(
+                result.failed[0].1, result.failed[1].1,
+                "同じ失敗は同じ文言で返す"
+            );
+            assert_eq!((server1.connections(), server2.connections()), (0, 1));
+
+            // サーバーで失敗したメールは、ローカルでも元のまま残す
+            let folder_of = |id: &str| {
+                db.with_conn(|conn| mails::get_mail_by_id(conn, id))
+                    .ok()
+                    .map(|mail| mail.folder)
+            };
+            assert_eq!(folder_of("m1").as_deref(), Some("INBOX"));
+            assert_eq!(folder_of("m2").as_deref(), Some("INBOX"));
+            let expected = if delete { None } else { Some("Archive") };
+            assert_eq!(folder_of("sent1").as_deref(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1118,8 +1147,7 @@ mod tests {
     #[test]
     fn test_mail_operations_do_not_accept_an_account() {
         let mut registry = Registry::new();
-        register_mailbox_cases(&mut registry);
-        crate::usecase::cases::flag::register_flag_cases(&mut registry);
+        crate::usecase::cases::register_all(&mut registry);
         for name in registry.names() {
             let schema = registry.lookup(name).unwrap().input_schema();
             let props = &schema["properties"];

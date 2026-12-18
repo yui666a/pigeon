@@ -3,7 +3,7 @@ import { listenTo } from "../api/events";
 import type { BulkResult, Mail, Thread, ThreadPage, UnreadCounts } from "../types/mail";
 import type { MailAssignedEvent } from "../types/events";
 import { mailApi } from "../api/mailApi";
-import { errorMessage } from "../api/errors";
+import { errorMessage, isReauthError } from "../api/errors";
 import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
 import { useProjectStore } from "./projectStore";
@@ -473,18 +473,20 @@ function reportBulkResult(result: BulkResult, actionLabel: string): void {
     return;
   }
   console.error(`bulk ${actionLabel} partial failure:`, failed);
-  if (succeeded.length > 0) {
-    useErrorStore
-      .getState()
-      .addError(`${actionLabel}しました（${succeeded.length}件、失敗 ${failed.length}件）`);
-  } else {
-    useErrorStore.getState().addError(`${actionLabel}に失敗しました（${failed.length}件）`);
-  }
+  const summary =
+    succeeded.length > 0
+      ? `${actionLabel}しました（${succeeded.length}件、失敗 ${failed.length}件）`
+      : `${actionLabel}に失敗しました（${failed.length}件）`;
+  // 件数だけでは、やり直しても直らないこと（再認証が要ること）が伝わらない
+  const needsReauth = failed.some(([, message]) => isReauthError(message));
+  useErrorStore
+    .getState()
+    .addError(needsReauth ? `${summary}。アカウントの再認証が必要です` : summary);
 }
 
 // アカウントを切り替えたら前アカウントの一覧を即座に空にする。応答待ちの間や取得失敗時に
-// 前アカウントのメールが残ると、そのまま一括操作が「新アカウント × 前アカウントのメール」で
-// 実行されてしまう。進行中の取得も世代を進めて捨てる。
+// 前アカウントのメールが残ると、新しいアカウントのメールに見え、気づかずに削除や
+// アーカイブをしてしまう。進行中の取得も世代を進めて捨てる。
 useAccountStore.subscribe((state, prev) => {
   if (state.selectedAccountId === prev.selectedAccountId) return;
   threadsSeq++;

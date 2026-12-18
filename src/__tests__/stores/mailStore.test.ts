@@ -1043,6 +1043,19 @@ describe("mailStore", () => {
       expect(toasts.some((t) => t.kind === "success")).toBe(false);
     });
 
+    it.each([
+      { error: "Reauth required: acc1", tellsReauth: true },
+      { error: "IMAP error: offline", tellsReauth: false },
+    ])("tells that reauth is needed only when a mail failed for it ($error)", async ({ error, tellsReauth }) => {
+      mockInvoke.mockResolvedValue({ succeeded: ["sent1"], failed: [["m1", error]] });
+
+      await useMailStore.getState().bulkDeleteMails("acc1", ["sent1", "m1"]);
+
+      const message = useErrorStore.getState().toasts.find((t) => t.kind === "error")?.message;
+      expect(message).toContain("失敗 1件");
+      expect(message?.includes("再認証が必要")).toBe(tellsReauth);
+    });
+
     it("returns null and shows error toast when invoke rejects", async () => {
       mockInvoke.mockRejectedValue("bulk delete error");
 
