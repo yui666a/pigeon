@@ -79,6 +79,14 @@ pub enum AppError {
     #[error("LLM temporarily unavailable: {0}")]
     LlmTransient(String),
 
+    /// 一括分類が続けて失敗したための中断。画面にはこの文がそのまま出る。
+    #[error("{processed}通を処理し、{skipped}通は分類できませんでした。連続して失敗したため中断しました: {reason}")]
+    ClassificationAborted {
+        processed: usize,
+        skipped: usize,
+        reason: String,
+    },
+
     #[error("API key not configured for provider: {0}")]
     MissingApiKey(String),
 

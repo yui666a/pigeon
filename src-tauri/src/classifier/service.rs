@@ -182,6 +182,19 @@ impl ClassifyBatches {
         Ok(())
     }
 
+    /// 分類できたメールを、後ろへ回す対象から外す。
+    fn forget_skip(&self, account_id: &str, mail_id: &str) -> Result<(), AppError> {
+        if let Some(skipped) = self
+            .skipped_mails
+            .lock()
+            .map_err(AppError::lock_err)?
+            .get_mut(account_id)
+        {
+            skipped.remove(mail_id);
+        }
+        Ok(())
+    }
+
     /// create 提案で停止する（再開位置を保存し running を下ろす）。
     /// キャンセル済みなら停止せずにバッチを破棄して false を返す。確認と停止を
     /// 同じロックで行わないと、間に入ったキャンセルが停止に上書きされ、
@@ -310,12 +323,16 @@ pub async fn classify_batch(
             Err(e @ (AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_))) => {
                 consecutive_skips += 1;
                 batches.record_skip(account_id, &queue[index])?;
-                if consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
-                    let _ = batches.finish(account_id);
-                    return Err(e);
-                }
                 eprintln!("[warn] メール {} の分類を飛ばします: {e}", queue[index]);
                 index += 1;
+                if consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
+                    let skipped = batches.finish(account_id)?;
+                    return Err(AppError::ClassificationAborted {
+                        processed: index - skipped,
+                        skipped,
+                        reason: e.to_string(),
+                    });
+                }
                 on_progress(index, total, None);
                 continue;
             }
@@ -333,6 +350,7 @@ pub async fn classify_batch(
             }
         };
         consecutive_skips = 0;
+        batches.forget_skip(account_id, &queue[index])?;
         index += 1;
         // 案件へ確定割り当て（Assign）されたメールのみ、未分類一覧から消せるよう
         // ID を渡す。確信度不足で Unclassified に落ちた場合や Create 提案は None
@@ -1807,18 +1825,31 @@ mod tests {
                 crate::db::mails::insert_mail(&conn, &mail).unwrap();
             }
         }
-        let llm = FlakyLlm::new(
-            (0..MAX_CONSECUTIVE_SKIPS + 2)
-                .map(|_| Err(AppError::InvalidLlmResponse("途中切れ".into())))
-                .collect(),
+        let mut responses = vec![Ok(unclassified_result())];
+        responses.extend(
+            (0..MAX_CONSECUTIVE_SKIPS + 1)
+                .map(|_| Err(AppError::InvalidLlmResponse("途中切れ".into()))),
         );
+        let llm = FlakyLlm::new(responses);
 
-        let res = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}).await;
+        let err = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap_err();
 
-        assert!(matches!(res, Err(AppError::InvalidLlmResponse(_))));
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "1通を処理し、3通は分類できませんでした。連続して失敗したため中断しました"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("途中切れ"),
+            "中断の理由も伝える: {message}"
+        );
         assert_eq!(
             llm.remaining(),
-            2,
+            1,
             "続けて {MAX_CONSECUTIVE_SKIPS} 通失敗したら止める"
         );
     }
@@ -1858,6 +1889,27 @@ mod tests {
         let _ = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}).await;
 
         assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m4".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_restores_order_of_mail_that_succeeded_after_skip() {
+        // 一度飛ばしたメールも、分類できたら後ろへ回し続けない
+        let db = Mutex::new(setup_db());
+        insert_batch_mails(&db.lock().unwrap()); // m1 → m2 → m3
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        batches.record_skip("acc1", "m1").unwrap();
+        let llm = SeqLlm::new(vec![unclassified_result(); 3]);
+
+        classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        let (queue, _) = batches
+            .try_begin("acc1", || Ok(vec!["m1".into(), "m2".into(), "m3".into()]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue, ["m1", "m2", "m3"]);
     }
 
     #[tokio::test]
