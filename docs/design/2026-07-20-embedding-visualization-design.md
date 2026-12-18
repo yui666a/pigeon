@@ -4,6 +4,8 @@
 - 関連 issue: #208（当初は Python スクリプト単体の提案。本設計はそれを PoC と位置づけ、アプリ内ビューまでを射程に入れて再定義する）
 - 関連設計: `docs/design/2026-07-17-search-enhancement-design.md`（埋め込み・ベクトル検索の導入）、`docs/design/2026-07-20-classification-observability-design.md`（`classification_log`）
 
+> アプリ内のマップが扱うのは選択中アカウントのメールと案件だけである（`2026-07-22-embedding-map-window-design.md` §4.3）。本書の PoC（開発者向けの検証ツール）はアカウントで絞らない。
+
 ## 1. 背景と目的
 
 `vec_chunks`（sqlite-vec, `float[1024]`）には bge-m3 によるメールチャンクの埋め込みが既に蓄積されている。この高次元ベクトルを 2 次元に落として散布図に描き、**案件ごとにメールがクラスタとして分離しているか**を目視で確認したい。

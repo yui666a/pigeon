@@ -33,9 +33,9 @@ pub fn decode_embedding(blob: &[u8]) -> Result<Vec<f32>, AppError> {
         .collect())
 }
 
-/// 全チャンクの生ベクトルとラベルを読む。JOIN 構造は vec_search を踏襲。
+/// 指定アカウントの全チャンクの生ベクトルとラベルを読む。JOIN 構造は vec_search を踏襲。
 /// 次元が EMBEDDING_DIM でない行はスキップする（再埋め込み途中など）。
-pub fn load_map_chunks(conn: &Connection) -> Result<Vec<MapChunkRow>, AppError> {
+pub fn load_map_chunks(conn: &Connection, account_id: &str) -> Result<Vec<MapChunkRow>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT v.embedding, c.mail_id, m.subject, mpa.project_id, p.name, p.color
          FROM vec_chunks v
@@ -43,9 +43,10 @@ pub fn load_map_chunks(conn: &Connection) -> Result<Vec<MapChunkRow>, AppError> 
          JOIN mails m ON m.id = c.mail_id
          LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          LEFT JOIN projects p ON p.id = mpa.project_id
+         WHERE m.account_id = ?1
          ORDER BY c.mail_id, c.chunk_index",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([account_id], |row| {
         let blob: Vec<u8> = row.get(0)?;
         Ok((
             blob,
@@ -84,6 +85,9 @@ pub fn load_map_chunks(conn: &Connection) -> Result<Vec<MapChunkRow>, AppError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::chunks::{insert_chunks, store_embedding};
+    use crate::db::mails::insert_mail;
+    use crate::test_helpers::{make_mail, setup_db};
 
     #[test]
     fn decode_embedding_roundtrips_le_f32() {
@@ -93,6 +97,45 @@ mod tests {
             blob.extend_from_slice(&f.to_le_bytes());
         }
         assert_eq!(decode_embedding(&blob).unwrap(), original);
+    }
+
+    #[test]
+    fn load_map_chunks_reads_only_the_given_account() {
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('acc2', 'B', 'b@example.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        for (mail_id, account_id) in [("m1", "acc1"), ("m2", "acc2")] {
+            let mut mail = make_mail(
+                mail_id,
+                &format!("<{mail_id}@x>"),
+                "s",
+                "2026-04-13T10:00:00",
+            );
+            mail.account_id = account_id.into();
+            insert_mail(&conn, &mail).unwrap();
+            insert_chunks(&conn, mail_id, &["本文".to_string()]).unwrap();
+        }
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM mail_chunks")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for id in ids {
+            store_embedding(&conn, id, &vec![1.0; EMBEDDING_DIM]).unwrap();
+        }
+
+        let rows = load_map_chunks(&conn, "acc2").unwrap();
+
+        assert_eq!(
+            rows.iter().map(|r| r.mail_id.as_str()).collect::<Vec<_>>(),
+            vec!["m2"]
+        );
     }
 
     #[test]
