@@ -1,6 +1,7 @@
 import { emit, listen, type EventCallback } from "@tauri-apps/api/event";
 import type { ClassifyProgressEvent } from "../types/classifier";
 import type {
+  AccountSelectedEvent,
   MailAssignedEvent,
   NewMailEvent,
   NewMailImportedEvent,
@@ -16,6 +17,9 @@ export interface AppEvents {
   "mail-assigned": MailAssignedEvent;
   "classify-progress": ClassifyProgressEvent;
   "deep-link://new-url": string[];
+  /** 別ウィンドウが開いたときに、選択中アカウントを問い合わせる */
+  "account-requested": null;
+  "account-selected": AccountSelectedEvent;
 }
 
 export function listenTo<K extends keyof AppEvents>(

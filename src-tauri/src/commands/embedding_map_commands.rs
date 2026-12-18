@@ -89,13 +89,19 @@ fn map_coords(vectors: &[Vec<f32>]) -> Result<Vec<(f32, f32)>, AppError> {
 }
 
 #[tauri::command]
-pub async fn embedding_map_points(app: AppHandle) -> Result<Vec<MapPoint>, AppError> {
+pub async fn embedding_map_points(
+    app: AppHandle,
+    account_id: String,
+) -> Result<Vec<MapPoint>, AppError> {
     // 全チャンクの読み込みと PCA
-    run_blocking(app, |app| map_points(&app.state::<DbState>())).await
+    run_blocking(app, move |app| {
+        map_points(&app.state::<DbState>(), &account_id)
+    })
+    .await
 }
 
-fn map_points(db: &DbState) -> Result<Vec<MapPoint>, AppError> {
-    let rows = db.with_conn(load_map_chunks)?;
+fn map_points(db: &DbState, account_id: &str) -> Result<Vec<MapPoint>, AppError> {
+    let rows = db.with_conn(|conn| load_map_chunks(conn, account_id))?;
     let mails = aggregate_by_mail(rows)?;
     let vectors: Vec<Vec<f32>> = mails.iter().map(|m| m.vector.clone()).collect();
     let coords = map_coords(&vectors)?;
@@ -156,8 +162,13 @@ pub struct MapProject {
 }
 
 #[tauri::command]
-pub fn embedding_map_projects(db: State<DbState>) -> Result<Vec<MapProject>, AppError> {
-    let projects = db.with_conn(crate::db::projects::list_all_active_projects)?;
+pub fn embedding_map_projects(
+    db: State<DbState>,
+    account_id: String,
+) -> Result<Vec<MapProject>, AppError> {
+    let mut projects =
+        db.with_conn(|conn| crate::db::projects::list_projects(conn, &account_id))?;
+    projects.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(projects
         .into_iter()
         .map(|p| MapProject {
