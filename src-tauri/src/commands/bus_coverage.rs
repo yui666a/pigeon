@@ -56,11 +56,6 @@ const OFF_BUS: &[(&str, &[&str])] = &[
 
 /// 基準ではバスに載せるが、まだ載せていない command（#275）。減らすだけで、足さない。
 const PENDING: &[&str] = &[
-    "classify_mail",
-    "approve_classification",
-    "approve_new_project",
-    "reject_classification",
-    "suggest_project_from_mails",
     "set_cloud_rule",
     "set_allow_cloud_context",
     "link_project_directory",
