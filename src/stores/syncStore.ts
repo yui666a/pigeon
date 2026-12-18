@@ -5,7 +5,7 @@ import { mailApi } from "../api/mailApi";
 import { errorMessage, isReauthError } from "../api/errors";
 import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
-import { useUiStore } from "./uiStore";
+import { getViewContext } from "../utils/viewingProject";
 import { useMailStore } from "./mailStore";
 import { notifyNewMail } from "../utils/notifyNewMail";
 import { INBOX_FOLDER } from "../constants/folders";
@@ -50,9 +50,10 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
  * 別アカウント・案件ビュー・検索を見ているときに INBOX で上書きしない
  */
 function refreshListsIfShowing(accountId: string): void {
-  if (useAccountStore.getState().selectedAccountId !== accountId) return;
+  const view = getViewContext();
+  if (view.accountId !== accountId) return;
   const mail = useMailStore.getState();
-  if (useUiStore.getState().viewMode === "threads") {
+  if (view.viewMode === "threads") {
     void mail.fetchThreads(accountId, INBOX_FOLDER);
   }
   void mail.fetchUnclassified(accountId);

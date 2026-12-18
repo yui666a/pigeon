@@ -1,3 +1,4 @@
+import { useAccountStore } from "../stores/accountStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useUiStore } from "../stores/uiStore";
 
@@ -16,4 +17,13 @@ export function useViewingProjectId(): string | null {
   const viewMode = useUiStore((s) => s.viewMode);
   const selected = useProjectStore((s) => s.selectedProjectId);
   return viewMode === "project" ? selected : null;
+}
+
+/** ストアの外側の「いま何を表示しているか」。再取得や除去の判断はこれを見て行う */
+export function getViewContext() {
+  return {
+    accountId: useAccountStore.getState().selectedAccountId,
+    viewMode: useUiStore.getState().viewMode,
+    viewingProjectId: getViewingProjectId(),
+  };
 }

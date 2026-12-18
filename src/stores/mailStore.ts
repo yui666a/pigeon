@@ -7,9 +7,9 @@ import { errorMessage } from "../api/errors";
 import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
 import { useProjectStore } from "./projectStore";
-import { useUiStore } from "./uiStore";
+import { patchMail, removeFromThreads, removeMail } from "./mailTree";
 import { buildProjectTree, collectSubtreeIds } from "./projectTree";
-import { getViewingProjectId } from "../utils/viewingProject";
+import { getViewContext } from "../utils/viewingProject";
 import { INBOX_FOLDER } from "../constants/folders";
 import { THREAD_PAGE_SIZE } from "../constants/paging";
 
@@ -52,55 +52,6 @@ interface MailState {
   bulkDeleteMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkArchiveMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkMoveMails: (mailIds: string[], projectId: string) => Promise<BulkResult | null>;
-}
-
-/** スレッドからメールを除去する。空になったら null（スレッドごと除去） */
-function removeMailFromThread(thread: Thread, mailId: string): Thread | null {
-  if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  const mails = thread.mails.filter((m) => m.id !== mailId);
-  if (mails.length === 0) return null;
-  return {
-    ...thread,
-    mails,
-    mail_count: mails.length,
-    last_date: mails[mails.length - 1].date,
-  };
-}
-
-function patchThread(thread: Thread, mailId: string, patch: Partial<Mail>): Thread {
-  if (!thread.mails.some((m) => m.id === mailId)) return thread;
-  return { ...thread, mails: thread.mails.map((m) => (m.id === mailId ? { ...m, ...patch } : m)) };
-}
-
-/** メール 1 通の変更を、そのメールを持つ表示用の全状態へ反映する */
-function patchMail(state: MailState, mailId: string, patch: Partial<Mail>): Partial<MailState> {
-  return {
-    threads: state.threads.map((t) => patchThread(t, mailId, patch)),
-    selectedThread: state.selectedThread
-      ? patchThread(state.selectedThread, mailId, patch)
-      : null,
-    selectedMail:
-      state.selectedMail?.id === mailId
-        ? { ...state.selectedMail, ...patch }
-        : state.selectedMail,
-    unclassifiedThreads: state.unclassifiedThreads.map((t) => patchThread(t, mailId, patch)),
-  };
-}
-
-/** 表示用の全状態からメール 1 通を取り除く */
-function removeMail(state: MailState, mailId: string): Partial<MailState> {
-  return {
-    threads: state.threads
-      .map((t) => removeMailFromThread(t, mailId))
-      .filter((t): t is Thread => t !== null),
-    selectedThread: state.selectedThread
-      ? removeMailFromThread(state.selectedThread, mailId)
-      : null,
-    selectedMail: state.selectedMail?.id === mailId ? null : state.selectedMail,
-    unclassifiedThreads: state.unclassifiedThreads
-      .map((t) => removeMailFromThread(t, mailId))
-      .filter((t): t is Thread => t !== null),
-  };
 }
 
 /**
@@ -201,8 +152,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (!hasMoreThreads) return;
     const offset = threads.length;
     const seq = threadsSeq;
-    const projectId = getViewingProjectId();
-    const accountId = useAccountStore.getState().selectedAccountId;
+    const { accountId, viewingProjectId: projectId } = getViewContext();
     try {
       const raw = projectId
         ? await mailApi.fetchThreadsByProject(projectId, THREAD_PAGE_SIZE, offset)
@@ -358,7 +308,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     try {
       const counts = await mailApi.fetchUnreadCounts(accountId);
       // バッジは表示中アカウントのもの。別アカウントの同期完了で置き換えない
-      if (useAccountStore.getState().selectedAccountId !== accountId) return;
+      if (getViewContext().accountId !== accountId) return;
       set({
         unreadCounts: {
           by_project: counts?.by_project ?? {},
@@ -389,17 +339,14 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   removeUnclassifiedMail: (mailId) => {
     set((state) => ({
-      unclassifiedThreads: state.unclassifiedThreads
-        .map((t) => removeMailFromThread(t, mailId))
-        .filter((t): t is Thread => t !== null),
+      unclassifiedThreads: removeFromThreads(state.unclassifiedThreads, mailId),
     }));
   },
 
   applyAssignmentApproved: (mailId, projectId) => {
     // 別案件へ修正すると案件別の未読数が変わる
-    const accountId = useAccountStore.getState().selectedAccountId;
+    const { accountId, viewingProjectId: viewing } = getViewContext();
     if (accountId) void get().fetchUnreadCounts(accountId);
-    const viewing = getViewingProjectId();
     // 確定先が今見ている案件のサブツリーの外へ出た場合だけ取り除く
     // （一括移動と同じ楽観更新の挙動に揃える）。集約表示では子案件も表示対象
     const inView =
@@ -417,7 +364,7 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   onMailsMoved: (mailIds, projectId) => {
     if (mailIds.length === 0) return;
-    const viewing = getViewingProjectId();
+    const { accountId, viewMode, viewingProjectId: viewing } = getViewContext();
     if (viewing !== null && !isInProjectSubtree(viewing, projectId)) {
       set((state) => {
         let next: MailState = state;
@@ -432,14 +379,13 @@ export const useMailStore = create<MailState>((set, get) => ({
       for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
       if (viewing !== null) {
         void get().fetchThreadsByProject(viewing);
-      } else if (useUiStore.getState().viewMode === "unclassified") {
+      } else if (viewMode === "unclassified") {
         const { selectedMail } = get();
         if (selectedMail && mailIds.includes(selectedMail.id)) {
           set({ selectedMail: null, selectedThread: null });
         }
       }
     }
-    const accountId = useAccountStore.getState().selectedAccountId;
     if (accountId) void get().fetchUnreadCounts(accountId);
   },
 
