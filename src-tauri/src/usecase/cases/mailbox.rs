@@ -27,7 +27,12 @@ fn archive_risk(ctx: &Ctx, account_id: &str, mail_id: &str) -> Result<Risk, AppE
         ))
     })?;
     Ok(
-        match plan_archive(&account.provider, &mail.folder, &archive_folder) {
+        match plan_archive(
+            &account.provider,
+            &mail.folder,
+            mail.uid_confirmed,
+            &archive_folder,
+        ) {
             ArchivePlan::LocalOnly => Risk::Reversible,
             ArchivePlan::DeleteOnly | ArchivePlan::CopyThenDelete(_) => Risk::Sensitive,
         },
