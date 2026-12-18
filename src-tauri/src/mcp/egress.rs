@@ -291,9 +291,10 @@ mod tests {
         (use_case.name(), output, expected)
     }
 
-    /// 登録済みのすべての use case の扱いを決める。use case を足したらここにも足す。
+    /// MCP に公開するすべての use case の扱いを決める。公開する use case を足したら
+    /// ここにも足す（UI 専用の use case は MCP から呼べないので載せない）。
     #[test]
-    fn test_every_registered_use_case_has_a_decided_output() {
+    fn test_every_public_use_case_has_a_decided_output() {
         use crate::usecase::cases::{
             account::*, assign::*, classify::*, flag::*, mailbox::*, project::*, search::*,
             send::*, sync::*,
@@ -412,11 +413,8 @@ mod tests {
         register_all(&mut registry);
         let mut decided: Vec<_> = cases.iter().map(|(name, _, _)| *name).collect();
         decided.sort_unstable();
-        assert_eq!(
-            decided,
-            registry.names(),
-            "扱いを決めていない use case がある"
-        );
+        let public: Vec<_> = registry.describe().iter().map(|info| info.name).collect();
+        assert_eq!(decided, public, "扱いを決めていない use case がある");
 
         for (name, output, expected) in cases {
             let actual = restrict(output);

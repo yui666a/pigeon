@@ -22,6 +22,12 @@ pub trait UseCase: Send + Sync {
     /// 固定 Risk の use case は input / ctx を無視して定数を返す。
     fn risk(&self, input: &Self::Input, ctx: &Ctx) -> Result<Risk, AppError>;
 
+    /// true なら UI 以外の driver（CLI / MCP / Agent）には無いものとして扱う。
+    /// 公開してよい条件は ADR 0004 D13。
+    fn ui_only(&self) -> bool {
+        false
+    }
+
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError>;
 }
 
@@ -32,6 +38,7 @@ pub trait ErasedUseCase: Send + Sync {
     fn name(&self) -> &str;
     /// Input 型から導出した JSON Schema。MCP の tools/list と CLI の引数検証が共用する。
     fn input_schema(&self) -> Value;
+    fn ui_only(&self) -> bool;
     fn risk_json(&self, input: &Value, ctx: &Ctx) -> Result<Risk, AppError>;
     async fn run_json(&self, input: Value, ctx: &Ctx) -> Result<Value, AppError>;
 }
@@ -48,6 +55,10 @@ impl<T: UseCase> ErasedUseCase for T {
     fn input_schema(&self) -> Value {
         let schema = schemars::schema_for!(T::Input);
         serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({"type": "object"}))
+    }
+
+    fn ui_only(&self) -> bool {
+        UseCase::ui_only(self)
     }
 
     fn risk_json(&self, input: &Value, ctx: &Ctx) -> Result<Risk, AppError> {
