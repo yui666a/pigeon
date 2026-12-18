@@ -7,7 +7,13 @@ import { useProjectStore } from "../stores/projectStore";
 import { refreshAfterProjectStructureChange } from "../stores/viewSync";
 import type { Project } from "../types/project";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(() => new Promise(() => {})) }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn((cmd: string) =>
+    cmd === "get_project_delete_impact"
+      ? Promise.resolve({ projects: 1, mails: 0 })
+      : new Promise(() => {}),
+  ),
+}));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn() }));
 vi.mock("../stores/viewSync", () => ({ refreshAfterProjectStructureChange: vi.fn() }));
 
@@ -25,6 +31,7 @@ describe("案件の構造変更はメール側の表示を取り直す（#364）
     archiveProject: vi.fn(),
     mergeProject: vi.fn(),
     setProjectParent: vi.fn(),
+    deleteProject: vi.fn(),
   };
 
   beforeEach(() => {
@@ -44,6 +51,15 @@ describe("案件の構造変更はメール側の表示を取り直す（#364）
     await openMenu("アーカイブ");
     await waitFor(() => expect(refreshAfterProjectStructureChange).toHaveBeenCalledTimes(1));
     expect(actions.archiveProject).toHaveBeenCalledWith("a");
+  });
+
+  it("削除のあと", async () => {
+    await openMenu("削除");
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: "削除" }),
+    );
+    await waitFor(() => expect(refreshAfterProjectStructureChange).toHaveBeenCalledTimes(1));
+    expect(actions.deleteProject).toHaveBeenCalledWith("a");
   });
 
   it("マージのあと", async () => {

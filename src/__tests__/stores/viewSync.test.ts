@@ -35,8 +35,31 @@ describe("案件の構造変更後のメール側の表示（#364）", () => {
       expect(selectUnclassifiedCount(useMailStore.getState())).toBe(2);
       expect(useMailStore.getState().unreadCounts.unclassified).toBe(2);
     });
-    // INBOX の一覧は案件の構造に左右されないので取り直さない
     expect(called("get_threads_by_project")).toHaveLength(0);
+  });
+
+  // INBOX のメールも割り当て先の注釈を持つので、古いままだと消えた案件で承認してしまう
+  it("INBOX 表示中は INBOX を取り直す", () => {
+    useUiStore.setState({ viewMode: "threads" });
+    refreshAfterProjectStructureChange();
+    expect(called("get_threads")[0][1]).toMatchObject({ accountId: "acc1", folder: "INBOX" });
+  });
+
+  it.each([
+    ["消えた案件を指していれば閉じる", "gone", true],
+    ["残っている案件を指していれば開いたままにする", "p1", false],
+  ])("開いているメールは、%s", (_name, assigned, closed) => {
+    useProjectStore.setState({ projects: [{ id: "p1" } as never] });
+    const mail = { id: "m1", assigned_project_id: assigned } as never;
+    const open = { thread_id: "t", mails: [mail] } as never;
+
+    useMailStore.setState({ selectedThread: open, selectedMail: null });
+    refreshAfterProjectStructureChange();
+    expect(useMailStore.getState().selectedThread === null).toBe(closed);
+
+    useMailStore.setState({ selectedThread: null, selectedMail: mail });
+    refreshAfterProjectStructureChange();
+    expect(useMailStore.getState().selectedMail === null).toBe(closed);
   });
 
   it("表示中の案件が消えていれば INBOX へ戻る", () => {
