@@ -19,7 +19,7 @@ Pigeon はメールの認証情報・本文・案件資料といった機微な�
 
 ## 対象範囲
 
-- **対象**: `main` ブランチの最新コード。Pigeon は現在 v1 開発中（`0.1.x`）であり、公開リリース配布はまだ行っていない。
+- **対象**: `main` ブランチの最新コード。Pigeon は現在 v1 開発中（`0.1.x`）であり、GitHub Releases で macOS 向けの DMG を配布している。
 - **対象外**: 依存ライブラリ自体の脆弱性（各上流へ報告してほしい。ただし Pigeon 側で緩和できるものは歓迎）、ユーザーが明示的に許可したクラウド LLM へのデータ送信。
 
 ## Pigeon のセキュリティ設計方針
@@ -40,4 +40,5 @@ Pigeon はメールの認証情報・本文・案件資料といった機微な�
 ### その他
 
 - `.env` や資格情報を含むファイルはコミットしない（`.gitignore` に記載済み）。
-- メール本文の HTML は DOMPurify でサニタイズしてから表示する（`MailBody.tsx` / `SearchResults.tsx`）。加えて Tauri の CSP を `default-src 'self'`（画像は `data:`/`blob:` のみ許可）に設定し、外部リソースの読み込みやスクリプト実行を抑止する。
+- メール本文の HTML は DOMPurify でサニタイズしてから表示する（`MailBody.tsx` / `SearchResults.tsx`）。メール本文（`MailBody.tsx`）はさらに、スクリプトを実行しない sandbox iframe に隔離して描画する。検索結果のスニペット（`SearchResults.tsx`）はサニタイズだけを行い、アプリ本体に描画する。加えて Tauri の CSP を `default-src 'self'`（画像は `data:`/`blob:` のみ許可）に設定し、外部リソースの読み込みやスクリプト実行を抑止する。
+- 外部画像はデフォルトで遮断する。ユーザーが明示的に表示を選んだときだけ Rust 側で取得（内部ネットワーク宛ての IP リテラルと localhost は拒否）し、data URI にして描画する。取得した時点で、開封は送信者に伝わりうる（→ `docs/design/2026-07-15-external-image-optin-design.md`）。

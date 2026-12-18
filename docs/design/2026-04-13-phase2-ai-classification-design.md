@@ -204,7 +204,7 @@ pub struct MailSummary {
     pub subject: String,
     pub from_addr: String,
     pub date: String,
-    pub body_preview: String,  // 本文冒頭300文字
+    pub body_preview: String,  // 本文冒頭1000文字
 }
 
 // LLMに送る案件要約
@@ -375,7 +375,7 @@ Rules:
 - Subject: {subject}
 - From: {from_addr}
 - Date: {date}
-- Body (first 300 chars): {body_preview}
+- Body (first 1000 chars): {body_preview}
 
 ## Recent Corrections (for reference)
 (for each correction)
@@ -387,7 +387,7 @@ Rules:
 
 - プロンプトは英語（LLMの指示理解力が安定する）
 - `reason` は日本語指定（UIに表示するため）
-- 本文は300文字に切り詰め（設計書のセキュリティ要件に準拠）
+- 本文は1000文字に切り詰め（ADR 0002 に準拠）
 - `recent_subjects` は案件内の直近メール件名3件（案件の文脈をLLMに伝える）
 - テンプレートエンジンは使わず、Rustの `format!` で構築
 - JSONパース失敗時は `ClassifyAction::Unclassified`（confidence: 0.0）にフォールバック
