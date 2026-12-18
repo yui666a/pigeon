@@ -79,12 +79,20 @@ fn aggregate_by_mail(rows: Vec<MapChunkRow>) -> Result<Vec<MailAgg>, AppError> {
         .collect::<Result<Vec<_>, AppError>>()
 }
 
+/// PCA は 2 点未満では定義できない。エラーにせず原点を返し、案内は画面が件数で出し分ける。
+fn map_coords(vectors: &[Vec<f32>]) -> Result<Vec<(f32, f32)>, AppError> {
+    if vectors.len() < 2 {
+        return Ok(vec![(0.0, 0.0); vectors.len()]);
+    }
+    project_2d(vectors)
+}
+
 #[tauri::command]
 pub fn embedding_map_points(db: State<DbState>) -> Result<Vec<MapPoint>, AppError> {
     let rows = db.with_conn(load_map_chunks)?;
     let mails = aggregate_by_mail(rows)?;
     let vectors: Vec<Vec<f32>> = mails.iter().map(|m| m.vector.clone()).collect();
-    let coords = project_2d(&vectors)?;
+    let coords = map_coords(&vectors)?;
 
     let points = mails
         .into_iter()
@@ -192,6 +200,12 @@ mod tests {
         let rows = vec![row("m1", vec![1.0, 0.0]), row("m1", vec![0.0, 2.0])];
         let mails = aggregate_by_mail(rows).unwrap();
         assert_eq!(mails[0].project_color.as_deref(), Some("#ff0000"));
+    }
+
+    #[test]
+    fn fewer_than_two_mails_returns_points_without_error() {
+        assert!(map_coords(&[]).unwrap().is_empty());
+        assert_eq!(map_coords(&[vec![1.0, 0.0]]).unwrap(), vec![(0.0, 0.0)]);
     }
 
     #[test]
