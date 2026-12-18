@@ -710,6 +710,8 @@ impl SecureStore {
                     .lock()
                     .map_err(|e| AppError::Stronghold(e.to_string()))?;
                 map.insert(key.to_string(), value.to_vec());
+                #[cfg(test)]
+                m.fail_if_requested(key)?;
                 Ok(())
             }
         }
@@ -742,6 +744,45 @@ impl SecureStore {
         }
     }
 
+    /// 秘密を保存してから `f` を実行し、どこかで失敗したら保存前の値に戻す。
+    /// 使われない秘密も、上書きで失われる秘密も残さない。
+    ///
+    /// 保存に失敗したキーも戻す。Stronghold はスナップショットへの書き出しに失敗しても
+    /// 新しい値をメモリに残し、次の書き出しで確定させてしまう。
+    pub(crate) fn insert_then<T>(
+        &self,
+        entries: &[(&str, Vec<u8>)],
+        f: impl FnOnce() -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        // 同じキーの保存が重なると、戻す値として相手の保存した値を控えてしまう
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut previous = Vec::new();
+        let mut save = || {
+            for (key, value) in entries {
+                previous.push((*key, self.get(key)?));
+                self.insert(key, value)?;
+            }
+            Ok(())
+        };
+        let result = save().and_then(|()| f());
+        if result.is_err() {
+            for (key, value) in previous {
+                let restored = match value {
+                    Some(value) => self.insert(key, &value),
+                    None => self.delete(key),
+                };
+                if let Err(e) = restored {
+                    eprintln!("[warn] secure store: failed to restore {key}: {e}");
+                }
+            }
+        }
+        result
+    }
+
     /// 遅延中の書き込みをスナップショットへ確定させる。
     ///
     /// `Durability::Deferrable` な書き込み（再取得可能なアクセストークン等）は
@@ -767,12 +808,29 @@ impl SecureStore {
 pub struct InMemoryStore {
     map: Mutex<std::collections::HashMap<String, Vec<u8>>>,
     flush_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    failing_insert: Mutex<Option<String>>,
 }
 
 impl InMemoryStore {
     fn record_flush(&self) {
         self.flush_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `key` の次の insert を 1 回だけ失敗させる。Stronghold の書き出しの失敗と同じく、
+    /// 値はメモリに残る。
+    #[cfg(test)]
+    pub(crate) fn fail_next_insert_of(&self, key: &str) {
+        *self.failing_insert.lock().unwrap() = Some(key.to_string());
+    }
+
+    #[cfg(test)]
+    fn fail_if_requested(&self, key: &str) -> Result<(), AppError> {
+        match self.failing_insert.lock().unwrap().take_if(|k| k == key) {
+            Some(_) => Err(AppError::Stronghold("Failed to save: disk full".into())),
+            None => Ok(()),
+        }
     }
 
     /// 書き込み中でほかの操作が待たされる状態を作る（ロックの取り方の検証用）。
@@ -799,6 +857,46 @@ mod tests {
         let store = SecureStore::in_memory();
         store.insert("k", b"v").unwrap();
         assert_eq!(store.get("k").unwrap().as_deref(), Some(b"v".as_ref()));
+    }
+
+    #[test]
+    fn test_insert_then_keeps_the_new_values_on_success() {
+        let store = SecureStore::in_memory();
+        let out = store.insert_then(&[("k", b"new".to_vec())], || Ok(1));
+        assert_eq!(out.unwrap(), 1);
+        assert_eq!(store.get("k").unwrap().as_deref(), Some(b"new".as_ref()));
+    }
+
+    #[test]
+    fn test_insert_then_restores_every_key_when_the_rest_fails() {
+        let store = SecureStore::in_memory();
+        store.insert("existing", b"old").unwrap();
+        let entries = [("existing", b"new".to_vec()), ("added", b"new".to_vec())];
+
+        let out: Result<(), _> =
+            store.insert_then(&entries, || Err(AppError::Validation("boom".into())));
+
+        assert_eq!(out.unwrap_err().to_string(), "Validation error: boom");
+        assert_eq!(
+            store.get("existing").unwrap().as_deref(),
+            Some(b"old".as_ref())
+        );
+        assert_eq!(store.get("added").unwrap(), None);
+    }
+
+    #[test]
+    fn test_insert_then_restores_the_key_that_failed_to_be_saved() {
+        let store = SecureStore::in_memory();
+        store.insert("a", b"old-a").unwrap();
+        store.insert("b", b"old-b").unwrap();
+        store.as_in_memory().unwrap().fail_next_insert_of("b");
+        let entries = [("a", b"new-a".to_vec()), ("b", b"new-b".to_vec())];
+
+        let out: Result<(), _> = store.insert_then(&entries, || panic!("保存できていない"));
+
+        assert!(out.is_err());
+        assert_eq!(store.get("a").unwrap().as_deref(), Some(b"old-a".as_ref()));
+        assert_eq!(store.get("b").unwrap().as_deref(), Some(b"old-b".as_ref()));
     }
 
     // --- 書き込みの耐久性クラス分け（ADR 0006 決定 4） ---

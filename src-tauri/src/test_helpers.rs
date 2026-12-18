@@ -230,6 +230,34 @@ impl crate::usecase::Confirmer for FakeConfirmer {
     }
 }
 
+/// 登録済みの use case を `driver` として実行し、結果と監査の記録を返す。
+pub fn dispatch_as(
+    driver: crate::usecase::Driver,
+    db: &crate::state::DbState,
+    store: &crate::secure_store::SecureStore,
+    name: &str,
+    input: serde_json::Value,
+) -> (
+    Result<serde_json::Value, crate::error::AppError>,
+    Vec<crate::usecase::AuditEntry>,
+) {
+    let mut registry = crate::usecase::Registry::new();
+    crate::usecase::cases::register_all(&mut registry);
+    let (pending, batches, locks) = (
+        crate::classifier::service::PendingClassifications::new(),
+        crate::classifier::service::ClassifyBatches::new(),
+        crate::state::SyncLocks::new(),
+    );
+    let sink = crate::usecase::InMemoryAuditSink::new();
+    let ctx = crate::context::Ctx::new_for_test(db, &pending, &batches, &locks)
+        .with_secure_store(store)
+        .with_driver(driver)
+        .with_audit_sink(&sink);
+    let out =
+        tauri::async_runtime::block_on(crate::usecase::dispatch(&registry, name, input, &ctx));
+    (out, sink.entries())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
