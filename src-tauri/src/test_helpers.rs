@@ -161,6 +161,32 @@ pub fn get_mails_by_account(
     Ok(mails)
 }
 
+/// 決まった答えを返し、見せられた文を記録する Confirmer。
+pub struct FakeConfirmer {
+    answer: bool,
+    shown: std::sync::Mutex<Vec<String>>,
+}
+
+impl FakeConfirmer {
+    pub fn answering(answer: bool) -> Self {
+        Self {
+            answer,
+            shown: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn shown(&self) -> Vec<String> {
+        self.shown.lock().unwrap().clone()
+    }
+}
+
+impl crate::usecase::Confirmer for FakeConfirmer {
+    fn confirm(&self, summary: &str) -> Result<bool, AppError> {
+        self.shown.lock().unwrap().push(summary.to_string());
+        Ok(self.answer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

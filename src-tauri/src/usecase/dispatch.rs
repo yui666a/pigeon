@@ -30,7 +30,7 @@ pub async fn dispatch(
     match gate::check(risk, ctx.driver()) {
         GateOutcome::Allow => {}
         GateOutcome::RequireConfirmation => {
-            let summary = ctx.with_conn(|conn| confirm::summarize(conn, name, &input))?;
+            let summary = ctx.with_conn(|conn| confirm::summarize(conn, uc, &input))?;
             if !ctx.confirmer().confirm(&summary)? {
                 return Err(AppError::Validation(format!(
                     "not confirmed: '{name}' was not executed"
@@ -72,8 +72,8 @@ mod tests {
     use crate::context::Ctx;
     use crate::error::AppError;
     use crate::state::{DbState, SyncLocks};
-    use crate::test_helpers::setup_db;
-    use crate::usecase::{Confirmer, Driver, InMemoryAuditSink, Registry, Risk, UseCase};
+    use crate::test_helpers::{setup_db, FakeConfirmer};
+    use crate::usecase::{Driver, InMemoryAuditSink, Registry, Risk, UseCase};
 
     #[derive(Deserialize, schemars::JsonSchema)]
     struct EchoInput {
@@ -123,26 +123,6 @@ mod tests {
         async fn run(&self, _input: Self::Input, _ctx: &Ctx) -> Result<Self::Output, AppError> {
             self.ran.store(true, Ordering::SeqCst);
             Ok(NoOutput {})
-        }
-    }
-
-    /// 決まった答えを返し、見せられた文を記録する Confirmer。
-    struct FakeConfirmer {
-        answer: bool,
-        shown: Mutex<Vec<String>>,
-    }
-    impl FakeConfirmer {
-        fn answering(answer: bool) -> Self {
-            Self {
-                answer,
-                shown: Mutex::new(Vec::new()),
-            }
-        }
-    }
-    impl Confirmer for FakeConfirmer {
-        fn confirm(&self, summary: &str) -> Result<bool, AppError> {
-            self.shown.lock().expect("lock").push(summary.to_string());
-            Ok(self.answer)
         }
     }
 
@@ -282,7 +262,7 @@ mod tests {
             assert_eq!(result.is_ok(), answer);
             assert_eq!(ran.load(Ordering::SeqCst), answer);
             assert_eq!(sink.entries().len(), usize::from(answer));
-            let shown = confirmer.shown.lock().expect("lock");
+            let shown = confirmer.shown();
             assert_eq!(shown.len(), 1, "確認は 1 回だけ取る");
             assert!(shown[0].contains("probe"), "{}", shown[0]);
         }
@@ -302,7 +282,7 @@ mod tests {
             .await
             .expect("Reversible は確認なしで通る");
         assert!(ran.load(Ordering::SeqCst));
-        assert!(confirmer.shown.lock().expect("lock").is_empty());
+        assert!(confirmer.shown().is_empty());
     }
 
     #[tokio::test]
