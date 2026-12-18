@@ -4,12 +4,12 @@
 
 進行中（2026-07-14 起草）。Phase 4-1（Ctx 導入）〜 4-4（ゲート本体 + 監査永続化 + 承認キュー）と 5-1（MCP server driver）は実装済み。4-5 は async UseCase 対応と、`classify_batch` / `sync_account` の bus 載せ替えまで実装済み。残りは rescan などの載せ替え、5-2（承認キューの UI）、5-3（常駐エージェント）。
 
-`Driver` は `Ui` / `CliInteractive` / `CliAutomated` / `Mcp` / `Agent` の 5 バリアントを持つ。CLI（`pigeon-cli`）は stdin が端末かどうかで `CliInteractive` / `CliAutomated` を選ぶ。Sensitive は `Ui` / `CliInteractive` では実行し、`CliAutomated` / `Mcp` / `Agent` では承認キューに積む。
+`Driver` は `Ui` / `CliInteractive` / `CliAutomated` / `Mcp` / `Agent` の 5 バリアントを持つ。CLI（`pigeon-cli`）は stdin が端末かどうかで `CliInteractive` / `CliAutomated` を選ぶ。Sensitive は `Ui` では実行し、`CliInteractive` では端末で人の確認を取ってから実行し、`CliAutomated` / `Mcp` / `Agent` では承認キューに積む。
 
 実装時に確定した設計差分（下記の各決定に追記済み）:
 
 - `UseCase::risk(&self, input, ctx) -> Result<Risk, AppError>` — プラン依存 Risk（archive/delete）は mail_policy の実効プランを DB から引くため ctx が要る
-- `gate::check(risk, driver) -> GateOutcome { Allow, RequireApproval }` — キュー投入は use case 名と input を持つ dispatch 側が行う
+- `gate::check(risk, driver) -> GateOutcome { Allow, RequireConfirmation, RequireApproval }` — 確認とキュー投入は use case 名と input を持つ dispatch 側が行う
 - `AuditSink::record(&self, conn, &AuditEntry)` — SQLite シンクが接続を借りる形。監査は fail-open（書き込み失敗で操作を止めない。警告ログ）
 - 監査は実行「前」に記録する（実行失敗も試行として残る）。承認キューへ積んだ操作は audit_log ではなくキュー自体が記録
 
@@ -90,7 +90,7 @@ UseCase を 2 層の trait で表現する。
 
 - `Risk::Read`。自由に実行（検索・一覧）。
 - `Risk::Reversible`。自動実行 + 監査ログ（フラグ、未読戻し、案件移動）。
-- `Risk::Sensitive`。人間の承認必須（送信、サーバー削除）。UI と対話 CLI の driver は人間の操作自体を承認とみなして実行し、非対話 CLI / MCP / Agent の driver は承認キューに積んで停止する（4-4 実装済み）。
+- `Risk::Sensitive`。人間の承認必須（送信、サーバー削除）。UI の driver は人間の操作自体を承認とみなして実行し、対話 CLI の driver は端末で毎回確認を取ってから実行し、非対話 CLI / MCP / Agent の driver は承認キューに積んで停止する（4-4 実装済み）。
 
 Risk は use case 単位で固定せず、実行計画に応じて決まる場合がある。`risk()` は input を参照できる。代表例は archive で、Gmail 等では `plan_archive` が `CopyThenDelete`（サーバー削除を伴う）に解決されるため Sensitive、ローカルのみで完結する場合は Reversible になる。この「プラン依存 Risk」で mail_policy の判定結果と Risk 分類が接続する。削除はプランによらず Sensitive とする。サーバーに触れないローカル行だけの削除（Sent・アーカイブ済み）も、行は同期で戻らず案件の割り当ても CASCADE で消えるため取り消せない。
 
@@ -98,7 +98,9 @@ Risk を判定できないときは安全側に倒す。単件の操作は判定
 
 ### D4. Driver enum — `Driver::{Ui, CliInteractive, CliAutomated, Mcp, Agent}`
 
-「誰が呼んだか」を `Ctx` の `driver: Driver` に持たせ、ゲートの判定材料とする。UI の人間クリックは承認済み扱い、非対話 CLI・外部 LLM・常駐エージェントの Sensitive は承認キュー経由、といった差はゲート内の 1 箇所で `ctx.driver()` を見て決める。
+「誰が呼んだか」を `Ctx` の `driver: Driver` に持たせ、ゲートの判定材料とする。UI の人間クリックは承認済み扱い、対話 CLI の Sensitive は端末での確認、非対話 CLI・外部 LLM・常駐エージェントの Sensitive は承認キュー経由、といった差はゲート内の 1 箇所で `ctx.driver()` を見て決める。
+
+`CliInteractive` を UI と同じ承認済み扱いにしないのは、stdin が端末かどうかでは人とエージェントを区別できないためである（疑似端末は誰でも作れる）。端末での確認も、同じユーザー権限で端末を装う相手までは防げない。防げる範囲は [CLI / MCP driver 設計](../design/2026-07-20-cli-mcp-driver-design.md) の「端末での確認」に書く。
 
 ### D5. dispatch パイプライン（lookup → risk → gate → audit → run）
 
@@ -108,7 +110,7 @@ dispatch は次の固定パイプラインを取る。
 dispatch(registry, name, input, ctx):
     uc   = registry.lookup(name)          // 未登録は AppError::Validation
     risk = uc.risk_json(&input)           // input 依存の実効 Risk
-    gate::check(risk, ctx.driver())       // 認可
+    gate::check(risk, ctx.driver())       // 認可（要確認なら ctx.confirmer() に尋ね、拒否なら実行しない）
     if risk != Read: ctx.audit().record(AuditEntry::new(name, risk, driver))
     return uc.run_json(input, ctx)        // 実行
 ```

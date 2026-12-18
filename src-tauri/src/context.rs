@@ -4,7 +4,9 @@ use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::error::AppError;
 use crate::secure_store::SecureStore;
 use crate::state::{ApprovedAttachments, DbState, SecureStoreState, SyncLocks};
-use crate::usecase::{AuditSink, Driver, NoOpProgressSink, ProgressSink, SqliteAuditSink};
+use crate::usecase::{
+    AuditSink, Confirmer, DenyConfirmer, Driver, NoOpProgressSink, ProgressSink, SqliteAuditSink,
+};
 
 /// 全 driver（commands / 将来の MCP・agent）が共有する借用コンテキスト。
 /// Tauri が所有する各 managed State への参照を束ね、driver 情報と監査シンクを持つ。
@@ -24,6 +26,8 @@ pub struct Ctx<'a> {
     audit: Option<&'a dyn AuditSink>,
     /// None なら NoOpProgressSink（progress() 参照）。driver ごとに差し替える。
     progress: Option<&'a dyn ProgressSink>,
+    /// None なら DenyConfirmer（confirmer() 参照）。確認を取れる driver だけが設定する。
+    confirmer: Option<&'a dyn Confirmer>,
 }
 
 impl<'a> Ctx<'a> {
@@ -45,6 +49,7 @@ impl<'a> Ctx<'a> {
             driver: Driver::Ui,
             audit: None,
             progress: None,
+            confirmer: None,
         }
     }
 
@@ -70,6 +75,7 @@ impl<'a> Ctx<'a> {
             driver,
             audit: None,
             progress: None,
+            confirmer: None,
         }
     }
 
@@ -105,6 +111,7 @@ impl<'a> Ctx<'a> {
             driver: Driver::Ui,
             audit: None,
             progress: None,
+            confirmer: None,
         }
     }
 
@@ -207,6 +214,18 @@ impl<'a> Ctx<'a> {
     pub fn progress(&self) -> &dyn ProgressSink {
         const DEFAULT: &NoOpProgressSink = &NoOpProgressSink;
         self.progress.unwrap_or(DEFAULT)
+    }
+
+    /// 確認の手段を持たせる（対話 CLI 用のビルダー）。
+    pub fn with_confirmer(mut self, confirmer: &'a dyn Confirmer) -> Self {
+        self.confirmer = Some(confirmer);
+        self
+    }
+
+    /// 確認の手段。既定は常に拒否（確認できないまま実行しない）。
+    pub fn confirmer(&self) -> &dyn Confirmer {
+        const DEFAULT: &DenyConfirmer = &DenyConfirmer;
+        self.confirmer.unwrap_or(DEFAULT)
     }
 }
 

@@ -4,11 +4,13 @@ use crate::context::Ctx;
 use crate::db::approval_queue;
 use crate::error::AppError;
 use crate::usecase::gate::GateOutcome;
-use crate::usecase::{gate, AuditEntry, Registry, Risk};
+use crate::usecase::{confirm, gate, AuditEntry, Registry, Risk};
 
 /// 単一の chokepoint。3 driver すべてがこの 1 関数を通る（特権的な裏口なし）。
 /// lookup → risk 判定 → ゲート → 監査 → 実行 のパイプライン（ADR 0004 D5）。
 ///
+/// - ゲートが RequireConfirmation を返した場合は `Ctx` の Confirmer で人に尋ね、
+///   承認されなければ実行しない
 /// - ゲートが RequireApproval を返した場合は実行せず承認キューへ積み、
 ///   保留を意味するエラーを返す（承認 UI と再実行は Phase 5-2）
 /// - Reversible / Sensitive は実行前に監査ログへ記録する（実行失敗も試行として残る）。
@@ -27,6 +29,14 @@ pub async fn dispatch(
 
     match gate::check(risk, ctx.driver()) {
         GateOutcome::Allow => {}
+        GateOutcome::RequireConfirmation => {
+            let summary = ctx.with_conn(|conn| confirm::summarize(conn, name, &input))?;
+            if !ctx.confirmer().confirm(&summary)? {
+                return Err(AppError::Validation(format!(
+                    "not confirmed: '{name}' was not executed"
+                )));
+            }
+        }
         GateOutcome::RequireApproval => {
             let ts = chrono::Utc::now().to_rfc3339();
             let id = ctx.with_conn(|conn| {
@@ -63,7 +73,7 @@ mod tests {
     use crate::error::AppError;
     use crate::state::{DbState, SyncLocks};
     use crate::test_helpers::setup_db;
-    use crate::usecase::{Driver, InMemoryAuditSink, Registry, Risk, UseCase};
+    use crate::usecase::{Confirmer, Driver, InMemoryAuditSink, Registry, Risk, UseCase};
 
     #[derive(Deserialize, schemars::JsonSchema)]
     struct EchoInput {
@@ -113,6 +123,26 @@ mod tests {
         async fn run(&self, _input: Self::Input, _ctx: &Ctx) -> Result<Self::Output, AppError> {
             self.ran.store(true, Ordering::SeqCst);
             Ok(NoOutput {})
+        }
+    }
+
+    /// 決まった答えを返し、見せられた文を記録する Confirmer。
+    struct FakeConfirmer {
+        answer: bool,
+        shown: Mutex<Vec<String>>,
+    }
+    impl FakeConfirmer {
+        fn answering(answer: bool) -> Self {
+            Self {
+                answer,
+                shown: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl Confirmer for FakeConfirmer {
+        fn confirm(&self, summary: &str) -> Result<bool, AppError> {
+            self.shown.lock().expect("lock").push(summary.to_string());
+            Ok(self.answer)
         }
     }
 
@@ -217,6 +247,62 @@ mod tests {
         assert_eq!(pending_rows.len(), 1);
         assert_eq!(pending_rows[0].use_case, "probe");
         assert_eq!(pending_rows[0].driver, "mcp");
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_sensitive_from_interactive_cli_without_confirmer_is_not_run() {
+        // 確認の手段が無いときは実行しない側に倒す
+        let (db, pending, batches, locks) = build_states();
+        let ctx =
+            Ctx::new_for_test(&db, &pending, &batches, &locks).with_driver(Driver::CliInteractive);
+        let ran = Arc::new(AtomicBool::new(false));
+        let reg = build_registry(Risk::Sensitive, &ran);
+
+        dispatch(&reg, "probe", json!({}), &ctx)
+            .await
+            .expect_err("確認が取れない Sensitive は実行しない");
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_sensitive_from_interactive_cli_follows_the_answer() {
+        for answer in [true, false] {
+            let (db, pending, batches, locks) = build_states();
+            let sink = InMemoryAuditSink::new();
+            let confirmer = FakeConfirmer::answering(answer);
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks)
+                .with_driver(Driver::CliInteractive)
+                .with_audit_sink(&sink)
+                .with_confirmer(&confirmer);
+            let ran = Arc::new(AtomicBool::new(false));
+            let reg = build_registry(Risk::Sensitive, &ran);
+
+            let result = dispatch(&reg, "probe", json!({}), &ctx).await;
+
+            assert_eq!(result.is_ok(), answer);
+            assert_eq!(ran.load(Ordering::SeqCst), answer);
+            assert_eq!(sink.entries().len(), usize::from(answer));
+            let shown = confirmer.shown.lock().expect("lock");
+            assert_eq!(shown.len(), 1, "確認は 1 回だけ取る");
+            assert!(shown[0].contains("probe"), "{}", shown[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_does_not_ask_for_reversible_from_interactive_cli() {
+        let (db, pending, batches, locks) = build_states();
+        let confirmer = FakeConfirmer::answering(false);
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks)
+            .with_driver(Driver::CliInteractive)
+            .with_confirmer(&confirmer);
+        let ran = Arc::new(AtomicBool::new(false));
+        let reg = build_registry(Risk::Reversible, &ran);
+
+        dispatch(&reg, "probe", json!({}), &ctx)
+            .await
+            .expect("Reversible は確認なしで通る");
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(confirmer.shown.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]

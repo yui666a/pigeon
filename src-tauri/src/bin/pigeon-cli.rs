@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use pigeon_lib::cli::{output, progress, runtime::CliRuntime, tty};
+use pigeon_lib::cli::{confirm, output, progress, runtime::CliRuntime, tty};
 use pigeon_lib::usecase::{cases, dispatch, Registry};
 
 #[derive(Parser)]
@@ -158,7 +158,10 @@ async fn run(cli: Cli) -> Result<(), String> {
     // 進捗は stderr へ出し stdout を結果専用に保つ。
     // ライフタイムの都合で sink は ctx より長生きする必要があり、ここで持つ。
     let sink = progress::StderrProgressSink;
-    let ctx = runtime.ctx().with_progress(&sink);
+    let ctx = runtime
+        .ctx()
+        .with_progress(&sink)
+        .with_confirmer(&confirm::TtyConfirmer);
     let out = dispatch(runtime.registry(), &name, input, &ctx)
         .await
         .map_err(|e| e.to_string())?;
