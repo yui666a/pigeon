@@ -1,11 +1,10 @@
 use crate::classifier::TextGenerator;
 use crate::error::AppError;
+use crate::models::classifier::BODY_PREVIEW_CHARS;
 use crate::models::mail::Mail;
 
 /// AI要約に使うメール件数の上限。超過分は切り捨て、件数を呼び出し元へ返す。
 pub const MAX_MAILS: usize = 50;
-/// 1通あたりの本文送信上限（ADR-0002 のクラウド送信境界と同一）。
-pub const BODY_HEAD_CHARS: usize = 1000;
 /// 入力全体の文字数の上限。日本語 1 字 ≒ 1 トークンの見積もりで、ローカル LLM の
 /// 文脈長（`ollama::DEFAULT_NUM_CTX`）にシステムプロンプトと出力の余地を残す。
 /// 超えるメールは件数上限と同じく切り捨てる。
@@ -29,7 +28,7 @@ pub const MAIL_DIGEST_SYSTEM_PROMPT: &str = "\
 
 /// メール群から LLM への入力を組み立てる。
 /// 戻り値は (入力文字列, 切り捨てたメール件数)。
-/// 送信するのは件名・送信者・本文冒頭 BODY_HEAD_CHARS 文字のみ（ADR-0002）。
+/// 送信するのは件名・送信者・本文冒頭 BODY_PREVIEW_CHARS 文字のみ（ADR-0002）。
 pub fn build_mail_digest_input(project_name: &str, mails: &[Mail]) -> (String, usize) {
     let dropped = mails.len().saturating_sub(MAX_MAILS);
     let used = if mails.len() > MAX_MAILS {
@@ -49,7 +48,7 @@ pub fn build_mail_digest_input(project_name: &str, mails: &[Mail]) -> (String, u
         section.push_str(&format!("- 件名: {}\n", n(&m.subject)));
         section.push_str(&format!("- 送信者: {}\n", n(&m.from_addr)));
         if let Some(body) = &m.body_text {
-            let head: String = body.chars().take(BODY_HEAD_CHARS).collect();
+            let head: String = body.chars().take(BODY_PREVIEW_CHARS).collect();
             section.push_str(&format!("- 本文冒頭:\n{}\n", n(&head)));
         }
         section.push('\n');
@@ -116,12 +115,12 @@ mod tests {
 
     #[test]
     fn test_build_input_truncates_body_at_boundary() {
-        let long_body = "あ".repeat(BODY_HEAD_CHARS + 500);
+        let long_body = "あ".repeat(BODY_PREVIEW_CHARS + 500);
         let mails = vec![mail_with_body("m1", "件名", "a@example.com", &long_body)];
         let (input, _) = build_mail_digest_input("P", &mails);
         let body_chars = input.matches('あ').count();
         assert_eq!(
-            body_chars, BODY_HEAD_CHARS,
+            body_chars, BODY_PREVIEW_CHARS,
             "本文は冒頭1000文字までしか含めない（ADR-0002の送信境界）"
         );
     }
@@ -145,7 +144,7 @@ mod tests {
                     &format!("m{i}"),
                     "件名",
                     "a@example.com",
-                    &"あ".repeat(BODY_HEAD_CHARS),
+                    &"あ".repeat(BODY_PREVIEW_CHARS),
                 )
             })
             .collect();

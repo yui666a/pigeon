@@ -174,7 +174,7 @@ Gmail ではアーカイブ済みメールの実体は All Mail にあり、そ�
   `docs/BACKLOG.md` を参照すること。
 - **将来拡張の土台**: 判定はすでに `plan_delete(folder, uid_confirmed)` /
   `plan_archive(provider, folder, uid_confirmed, archive_folder)` の形で、`!uid_confirmed` は
-  フォルダによらず LocalOnly になる。Sent の実フォルダ名を解決して操作に渡せるようにしたうえで
+  フォルダによらず LocalOnly になる。元メール取得と同じく `sync_service::server_folder_for` で Sent の実フォルダ名を解決したうえで
   `folder == "Sent"` の一律 LocalOnly を外せば、確定済みの Sent 行の削除・アーカイブのサーバー反映を
   解禁できる。
 - **unarchive のサーバー反映**は、`async-imap` の更新または生コマンド実装で COPYUID を

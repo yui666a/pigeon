@@ -8,11 +8,10 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::commands::attachment_commands::{
-    attachments_cache_root, cache_attachments, load_cached_attachments,
+    attachments_cache_root, cache_attachments, fetch_raw_mail, load_cached_attachments,
 };
 use crate::db::{accounts, mails};
 use crate::error::AppError;
-use crate::mail_sync::imap_client;
 use crate::models::attachment::Attachment;
 use crate::state::{DbState, SecureStoreState};
 
@@ -81,22 +80,7 @@ pub async fn get_inline_images(
         (location, account)
     };
 
-    let (auth_type, username, credential) =
-        crate::commands::mail_commands::resolve_imap_credentials(&account, secure_store.get()?)
-            .await?;
-    let mut session = imap_client::connect(
-        &account.imap_host,
-        account.imap_port,
-        &auth_type,
-        &username,
-        &credential,
-    )
-    .await?;
-    let raw = imap_client::fetch_mail_raw(&mut session, &location).await;
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed: {}", e);
-    }
-    let raw = raw?;
+    let raw = fetch_raw_mail(&state, secure_store.get()?, &account, location).await?;
 
     let attachments = state
         .with_conn(|conn| cache_attachments(conn, &attachments_cache_root(), &mail_id, &raw))?;

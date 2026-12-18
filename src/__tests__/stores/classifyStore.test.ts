@@ -262,14 +262,12 @@ describe("classifyStore batch flow", () => {
   });
 
   // 未分類一覧に2件セットして分類バッチを開始する共通セットアップ。
-  // 進捗イベント発火後に unclassifiedMails に残る ID を返す。
+  // 進捗イベント発火後に未分類一覧に残る ID を返す。
   const setupWithUnclassified = async () => {
     useMailStore.setState({
-      unclassifiedMails: [
-        { id: "mail-42" } as never,
-        { id: "mail-99" } as never,
+      unclassifiedThreads: [
+        { thread_id: "t", mails: [{ id: "mail-42" }, { id: "mail-99" }] } as never,
       ],
-      unclassifiedThreads: [],
     });
     invokeMock.mockImplementation((cmd: string) => {
       if (cmd === "classify_batch") return Promise.resolve(paused("m1", 1, 5));
@@ -280,7 +278,7 @@ describe("classifyStore batch flow", () => {
   };
 
   const remainingUnclassifiedIds = () =>
-    useMailStore.getState().unclassifiedMails.map((m) => m.id);
+    useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails).map((m) => m.id);
 
   it("assigned_mail_id を含む進捗で該当メールを未分類一覧から消す", async () => {
     await setupWithUnclassified();

@@ -8,7 +8,8 @@ import { useSelectionStore } from "../../stores/selectionStore";
 
 interface ThreadDragItemProps {
   thread: Thread;
-  onClick: () => void;
+  /** memo が効くよう、行ごとのクロージャではなく安定した関数を渡す */
+  onClick: (thread: Thread) => void;
 }
 
 /**
@@ -23,10 +24,11 @@ export const ThreadDragItem = memo(function ThreadDragItem({
   thread,
   onClick,
 }: ThreadDragItemProps) {
+  const open = () => onClick(thread);
   const { onMouseDown } = useMailDrag(
     thread.mails.map((m) => m.id),
     thread.subject,
-    onClick,
+    open,
   );
   const dateStr = formatShortDate(thread.last_date);
   const hasUnread = thread.mails.some((m) => !m.is_read);
@@ -39,7 +41,7 @@ export const ThreadDragItem = memo(function ThreadDragItem({
     <div
       role="button"
       tabIndex={0}
-      onKeyDown={activateOnKey(onClick)}
+      onKeyDown={activateOnKey(open)}
       onMouseDown={onMouseDown}
       className={`flex w-full cursor-pointer items-start gap-2 border-t px-4 py-2 text-left hover:bg-gray-50 ${bgClass}`}
     >

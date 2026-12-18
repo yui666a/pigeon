@@ -121,7 +121,7 @@ ADRという単一の権威ある拠り所が無かったため、境界の定�
 - 送信先がクラウドかの判定: `src-tauri/src/classifier/mod.rs`（`TextGenerator::is_cloud`、既定はクラウド）と `src-tauri/src/classifier/ollama.rs`（`is_local_ollama`）
 - 送信可否の判定ロジック: `src-tauri/src/project_context/cloud_policy.rs`（`is_cloud_allowed`。フェイルクローズ・最長マッチ・file スコープ優先・`..` セグメント拒否を実装。不変条件はここのユニットテストで担保）
 - 許可ルールの永続化: `src-tauri/src/db/cloud_rules.rs`（`project_cloud_rules` テーブルのCRUD）
-- 本文文字数の定数: `src-tauri/src/models/classifier.rs`（`BODY_PREVIEW_CHARS = 1000`、`MailSummary::from_mail`）
+- 本文文字数の定数: `src-tauri/src/models/classifier.rs`（`BODY_PREVIEW_CHARS = 1000`。分類の `MailSummary::from_mail` と、案件ノートの AI 要約 `src-tauri/src/project_note_digest.rs` が参照する）
 - 分類プロンプト構築: `src-tauri/src/classifier/prompt.rs`（許可された案件コンテキストのみ注入）
 
 ### 関連するUIの位置

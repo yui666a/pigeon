@@ -9,8 +9,11 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::db::{accounts, attachments, mails};
 use crate::error::AppError;
+use crate::mail_sync::sync_service::server_folder_for;
 use crate::mail_sync::{imap_client, mime_parser};
+use crate::models::account::Account;
 use crate::models::attachment::{strip_invisible_chars, Attachment};
+use crate::models::mail::ServerLocation;
 use crate::state::{DbState, SecureStoreState};
 
 /// 添付キャッシュのルート: {data_dir}/Pigeon/attachments
@@ -218,6 +221,37 @@ fn mark_quarantined(path: &Path) {
     }
 }
 
+/// 添付・インライン画像の抽出元になる元メールをサーバーから取得する。
+/// `location` は取得してよいか（mail_policy::ensure_raw_fetchable）を確かめたもの。
+pub(crate) async fn fetch_raw_mail(
+    state: &DbState,
+    secure_store: &crate::secure_store::SecureStore,
+    account: &Account,
+    mut location: ServerLocation,
+) -> Result<Vec<u8>, AppError> {
+    let (auth_type, username, credential) =
+        crate::commands::mail_commands::resolve_imap_credentials(account, secure_store).await?;
+    let mut session = imap_client::connect(
+        &account.imap_host,
+        account.imap_port,
+        &auth_type,
+        &username,
+        &credential,
+    )
+    .await?;
+    let raw = match server_folder_for(state, &mut session, &location.folder).await {
+        Ok(folder) => {
+            location.folder = folder;
+            imap_client::fetch_mail_raw(&mut session, &location).await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = session.logout().await {
+        eprintln!("[warn] IMAP logout failed: {}", e);
+    }
+    raw
+}
+
 /// メールの添付一覧を返す。キャッシュが無ければ IMAP から元メールを取得して抽出する。
 #[tauri::command]
 pub async fn list_attachments(
@@ -245,22 +279,7 @@ pub async fn list_attachments(
     };
 
     // 2. IMAP から元メールを取得（DBロックは保持しない）
-    let (auth_type, username, credential) =
-        crate::commands::mail_commands::resolve_imap_credentials(&account, secure_store.get()?)
-            .await?;
-    let mut session = imap_client::connect(
-        &account.imap_host,
-        account.imap_port,
-        &auth_type,
-        &username,
-        &credential,
-    )
-    .await?;
-    let raw = imap_client::fetch_mail_raw(&mut session, &location).await;
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed: {}", e);
-    }
-    let raw = raw?;
+    let raw = fetch_raw_mail(&state, secure_store.get()?, &account, location).await?;
 
     // 3. 抽出・キャッシュ保存・DB記録
     state.with_conn(|conn| cache_attachments(conn, &attachments_cache_root(), &mail_id, &raw))

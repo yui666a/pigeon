@@ -8,9 +8,12 @@
 
 use std::future::Future;
 
+use async_imap::Session;
+
 use crate::db::repository::{MailRepository, SqliteMailRepository};
 use crate::db::settings;
 use crate::error::AppError;
+use crate::mail_sync::imap_client::ImapStream;
 use crate::mail_sync::{imap_client, mime_parser};
 use crate::models::account::{Account, AuthType};
 use crate::models::mail::Mail;
@@ -97,6 +100,23 @@ async fn check_uid_validity(
 /// （sent_folder、既定 "Sent"）へフォールバックする。
 fn pick_sent_server_folder(discovered: Option<String>, configured: String) -> String {
     discovered.unwrap_or(configured)
+}
+
+/// ローカルの論理フォルダ名から、サーバーで SELECT する実フォルダ名を求める。
+/// 行が持つのは論理名だけなので、Sent は \Sent SPECIAL-USE か設定から解決する
+/// （Gmail ではロケール依存の "[Gmail]/送信済みメール" など）。
+pub(crate) async fn server_folder_for(
+    state: &DbState,
+    session: &mut Session<impl ImapStream>,
+    logical_folder: &str,
+) -> Result<String, AppError> {
+    if logical_folder != "Sent" {
+        return Ok(logical_folder.to_string());
+    }
+    let discovered = imap_client::find_sent_folder(session).await?;
+    let configured =
+        state.with_conn(|conn| settings::get_or_default(conn, "sent_folder", "Sent"))?;
+    Ok(pick_sent_server_folder(discovered, configured))
 }
 
 /// アカウント1件を同期する: INBOX の差分取り込み → フラグ再同期 → Sent 同期。
@@ -232,22 +252,13 @@ async fn sync_sent_folder(
     account_id: &str,
     initial_limit: u32,
 ) -> u32 {
-    let discovered = match imap_client::find_sent_folder(session).await {
-        Ok(found) => found,
+    let server_folder = match server_folder_for(state, session, "Sent").await {
+        Ok(folder) => folder,
         Err(e) => {
             eprintln!("[warn] Sent folder discovery failed: {}", e);
             return 0;
         }
     };
-    let configured =
-        match state.with_conn(|conn| settings::get_or_default(conn, "sent_folder", "Sent")) {
-            Ok(folder) => folder,
-            Err(e) => {
-                eprintln!("[warn] sent_folder setting read failed: {}", e);
-                return 0;
-            }
-        };
-    let server_folder = pick_sent_server_folder(discovered, configured);
 
     match sync_folder_into(
         state,

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useAccountStore } from "../../stores/accountStore";
 import { useClassifyStore } from "../../stores/classifyStore";
-import { useMailStore } from "../../stores/mailStore";
+import { selectUnclassifiedCount, useMailStore } from "../../stores/mailStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useSelectionStore } from "../../stores/selectionStore";
 import { ClassifyButton } from "./ClassifyButton";
@@ -13,7 +13,6 @@ import { useLoadMore } from "../../hooks/useLoadMore";
 import { useBulkActions } from "../../hooks/useBulkActions";
 import { useCreateProjectFromSelection } from "../../hooks/useCreateProjectFromSelection";
 import { openEmbeddingMapWindow } from "../embedding-map/openMapWindow";
-import type { Thread } from "../../types/mail";
 
 export function UnclassifiedList() {
   const selectedAccountId = useAccountStore((s) => s.selectedAccountId);
@@ -24,7 +23,7 @@ export function UnclassifiedList() {
     (s) => s.rejectClassification,
   );
   const removeUnclassifiedMail = useMailStore((s) => s.removeUnclassifiedMail);
-  const unclassifiedMails = useMailStore((s) => s.unclassifiedMails);
+  const unclassifiedCount = useMailStore(selectUnclassifiedCount);
   const unclassifiedThreads = useMailStore((s) => s.unclassifiedThreads);
   const fetchUnclassified = useMailStore((s) => s.fetchUnclassified);
   const selectThread = useMailStore((s) => s.selectThread);
@@ -84,18 +83,13 @@ export function UnclassifiedList() {
     removeUnclassifiedMail(mailId);
   };
 
-  const handleThreadClick = (thread: Thread) => {
-    // 実スレッドを渡すことで MailView にスレッド内タブが表示される
-    selectThread(thread);
-  };
-
   return (
     <div className="flex h-full flex-col">
       {/* 上部の固定領域: 見出し・分類ボタン・新規案件提案・一括操作バー */}
       <div className="shrink-0 border-b">
         <div className="flex items-center justify-between px-4 py-2">
           <h3 className="text-sm font-medium text-gray-700">
-            未分類メール ({unclassifiedMails.length})
+            未分類メール ({unclassifiedCount})
           </h3>
           <button
             onClick={() => void openEmbeddingMapWindow()}
@@ -154,7 +148,7 @@ export function UnclassifiedList() {
             <ThreadDragItem
               key={thread.thread_id}
               thread={thread}
-              onClick={() => handleThreadClick(thread)}
+              onClick={selectThread}
             />
           ))}
           {hasMore && (

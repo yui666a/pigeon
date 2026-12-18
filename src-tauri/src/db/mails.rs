@@ -120,7 +120,8 @@ pub fn get_mail_by_id(conn: &Connection, mail_id: &str) -> Result<Mail, AppError
         params![mail_id],
         row_to_mail,
     )
-    .map_err(|_| AppError::MailNotFound(mail_id.to_string()))
+    .optional()?
+    .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))
 }
 
 /// メールを挿入する。同じ (account_id, folder, uid) の行が既にあれば
@@ -1947,5 +1948,18 @@ mod tests {
         let metas = get_thread_metas_by_account(&conn, "acc1").unwrap();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].id, "m1");
+    }
+
+    #[test]
+    fn test_get_mail_reports_database_failure_as_such() {
+        // 「存在しない」に丸めると、ロック競合などの一時的な障害で呼び出し側が
+        // 削除済みと判断してしまう
+        let conn = setup_db();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE mails;")
+            .unwrap();
+        assert!(matches!(
+            get_mail_by_id(&conn, "m1"),
+            Err(AppError::Database(_))
+        ));
     }
 }

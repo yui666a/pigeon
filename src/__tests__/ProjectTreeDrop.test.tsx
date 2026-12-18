@@ -80,7 +80,6 @@ describe("ProjectTree drop", () => {
       scanningProjects: {},
     });
     useMailStore.setState({
-      unclassifiedMails: unclassified,
       unclassifiedThreads: unclassified.map(threadOf),
       unreadCounts: { by_project: {}, unclassified: 0 },
     });
@@ -130,7 +129,6 @@ describe("ProjectTree drop", () => {
 
     expect(useDragStore.getState().draggingMailIds).toBeNull();
     await waitFor(() => {
-      expect(useMailStore.getState().unclassifiedMails).toHaveLength(0);
       expect(useMailStore.getState().unclassifiedThreads).toHaveLength(0);
     });
   });
@@ -156,7 +154,7 @@ describe("ProjectTree drop", () => {
     drop();
 
     await waitFor(() => {
-      expect(useMailStore.getState().unclassifiedMails.map((m) => m.id)).toEqual([
+      expect(useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails).map((m) => m.id)).toEqual([
         "m2",
       ]);
     });
