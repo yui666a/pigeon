@@ -1,6 +1,5 @@
 //! saved_searches（スマートビュー＝保存検索）の CRUD。
 //! 「検索の保存」であり新しい概念を増やさない（設計書 Phase 3）。
-//! 特権メール操作ではないため dispatch バスではなく projects と同じ直 CRUD。
 
 use crate::error::AppError;
 use crate::models::saved_search::{CreateSavedSearchRequest, SavedSearch};
