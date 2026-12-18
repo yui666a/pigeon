@@ -14,11 +14,11 @@ use crate::models::directory::ProjectFileEntry;
 use crate::state::{DbState, SecureStoreState};
 use chrono::Utc;
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RescanOutcome {
     pub status: String,    // 'ok' | 'missing' | 'inaccessible' | 'error' | 'unlinked'
     pub regenerated: bool, // auto セクションを再生成したか

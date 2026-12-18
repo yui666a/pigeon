@@ -2,6 +2,7 @@ pub mod account;
 pub mod assign;
 pub mod classification_review;
 pub mod classify;
+pub mod directory;
 pub mod flag;
 pub mod mailbox;
 pub mod project;
@@ -23,4 +24,5 @@ pub fn register_all(registry: &mut Registry) {
     sync::register_sync_cases(registry);
     classify::register_classify_cases(registry);
     classification_review::register_classification_review_cases(registry);
+    directory::register_directory_cases(registry);
 }
