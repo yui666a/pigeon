@@ -1,3 +1,4 @@
+import { useRef, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { useMailStore } from "../stores/mailStore";
 import { useSelectionStore } from "../stores/selectionStore";
@@ -24,6 +25,27 @@ export function useBulkActions({ accountId, threads, reload }: UseBulkActionsOpt
   const selectedThreadIds = useSelectionStore((s) => s.selectedThreadIds);
   const selectedMailIds = useSelectionStore((s) => s.selectedMailIds);
   const clearSelection = useSelectionStore((s) => s.clear);
+  // 一括操作の実行中。BulkActionBar を無効にして二重実行を防ぎ、進行を示す
+  const [busy, setBusy] = useState(false);
+  // state の更新は次の描画まで反映されないため、同一 tick の二重クリックは ref で弾く
+  const inFlight = useRef(false);
+
+  const run = async (op: () => Promise<unknown>) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      const result = await op();
+      // 全件が処理中でスキップされた場合（null）は何も起きていないため、
+      // 選択を残して再操作できるようにする
+      if (result === null) return;
+      clearSelection();
+      reload();
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  };
 
   const handleBulkDelete = async () => {
     if (!accountId) return;
@@ -34,32 +56,28 @@ export function useBulkActions({ accountId, threads, reload }: UseBulkActionsOpt
       { kind: "warning" },
     );
     if (!ok) return;
-    await bulkDeleteMails(accountId, mailIds);
-    clearSelection();
-    reload();
+    await run(() => bulkDeleteMails(accountId, mailIds));
   };
 
   const handleBulkArchive = async () => {
     if (!accountId) return;
     const mailIds = selectedMailIds(threads);
     if (mailIds.length === 0) return;
-    await bulkArchiveMails(accountId, mailIds);
-    clearSelection();
-    reload();
+    await run(() => bulkArchiveMails(accountId, mailIds));
   };
 
   const handleBulkMove = async (projectId: string) => {
     const mailIds = selectedMailIds(threads);
     if (mailIds.length === 0) return;
-    await bulkMoveMails(mailIds, projectId);
-    clearSelection();
-    reload();
+    await run(() => bulkMoveMails(mailIds, projectId));
   };
 
   return {
     handleBulkDelete,
     handleBulkArchive,
     handleBulkMove,
+    /** 一括操作の実行中 */
+    busy,
     /** BulkActionBar 表示用の選択スレッド数 */
     selectedCount: selectedThreadIds.size,
     clearSelection,

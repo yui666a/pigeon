@@ -682,6 +682,58 @@ describe("mailStore", () => {
     });
   });
 
+  describe("同じメールへの操作の二重実行ガード（#413）", () => {
+    it("アーカイブの連打は 1 回しかバックエンドを呼ばない", async () => {
+      const m1 = makeMail("m1");
+      let release: () => void = () => {};
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "archive_mail" ? new Promise<void>((r) => (release = r)) : Promise.resolve(undefined),
+      );
+
+      const a = useMailStore.getState().archiveMail(m1);
+      const b = useMailStore.getState().archiveMail(m1);
+      release();
+      await Promise.all([a, b]);
+
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(1);
+    });
+
+    it("完了後は同じメールを再び操作できる（ガードを解放する）", async () => {
+      const m1 = makeMail("m1");
+      mockInvoke.mockResolvedValue(undefined);
+      await useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().archiveMail(m1);
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(2);
+    });
+
+    it("失敗してもガードを解放する", async () => {
+      const m1 = makeMail("m1");
+      mockInvoke.mockRejectedValueOnce("boom").mockResolvedValue(undefined);
+      await useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().archiveMail(m1);
+      expect(mockInvoke.mock.calls.filter((c) => c[0] === "archive_mail")).toHaveLength(2);
+    });
+
+    it("一括アーカイブは処理中のメールを除いて送る", async () => {
+      const m1 = makeMail("m1");
+      let release: () => void = () => {};
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "archive_mail"
+          ? new Promise<void>((r) => (release = r))
+          : Promise.resolve({ succeeded: ["m2"], failed: [] }),
+      );
+
+      const single = useMailStore.getState().archiveMail(m1);
+      await useMailStore.getState().bulkArchiveMails("acc1", ["m1", "m2"]);
+      release();
+      await single;
+
+      const bulk = mockInvoke.mock.calls.find((c) => c[0] === "bulk_archive_mails");
+      expect(bulk?.[1]).toMatchObject({ mailIds: ["m2"] });
+      expect(useErrorStore.getState().toasts.some((t) => t.message.includes("1 件は処理中"))).toBe(true);
+    });
+  });
+
   describe("archiveMail", () => {
     it("invokes archive_mail and removes the mail from view state on success", async () => {
       const m1 = makeMail("m1");

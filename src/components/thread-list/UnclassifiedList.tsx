@@ -37,7 +37,7 @@ export function UnclassifiedList() {
     return fetchMoreUnclassified(selectedAccountId);
   });
 
-  const { handleBulkDelete, handleBulkArchive, handleBulkMove, selectedCount } =
+  const { handleBulkDelete, handleBulkArchive, handleBulkMove, selectedCount, busy } =
     useBulkActions({
       accountId: selectedAccountId,
       threads: unclassifiedThreads,
@@ -132,6 +132,7 @@ export function UnclassifiedList() {
             onMove={(projectId) => void handleBulkMove(projectId)}
             onClear={clearSelection}
             onCreateProject={createFromSelection.open}
+            busy={busy}
           />
         )}
 
