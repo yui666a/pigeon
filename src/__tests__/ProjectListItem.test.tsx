@@ -105,3 +105,12 @@ describe("ProjectListItem unread badge", () => {
     expect(screen.getByTitle("/tmp/stage-a")).toHaveTextContent("📁");
   });
 });
+
+describe("ProjectListItem keyboard access", () => {
+  it("行と「⋯」は Tab の移動先になる", () => {
+    renderItem(null);
+    for (const button of screen.getAllByRole("button")) {
+      expect(button).toHaveAttribute("tabindex", "0");
+    }
+  });
+});

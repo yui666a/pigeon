@@ -11,6 +11,8 @@ export function RowMenuButton({ label, onOpen }: RowMenuButtonProps) {
   return (
     <button
       type="button"
+      // macOS の WebKit は tabindex を明示しないボタンに Tab で止まらない
+      tabIndex={0}
       aria-label={label}
       aria-haspopup="menu"
       onClick={(e) => {

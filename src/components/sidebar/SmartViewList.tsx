@@ -74,6 +74,7 @@ export function SmartViewList({ accountId }: SmartViewListProps) {
               <>
                 <button
                   type="button"
+                  tabIndex={0}
                   className="w-full py-2 pl-4 pr-6 text-left text-sm hover:bg-gray-100"
                   onClick={() => run(s.id)}
                   onContextMenu={(e) => {

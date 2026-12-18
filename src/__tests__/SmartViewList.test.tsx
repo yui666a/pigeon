@@ -108,6 +108,14 @@ describe("SmartViewList", () => {
     expect(screen.getByText("照明")).toBeInTheDocument();
   });
 
+  // macOS の WebKit は tabindex の無いボタンに Tab で止まらない
+  it("行とメニューボタンは Tab の移動先になる", () => {
+    render(<SmartViewList accountId="acc1" />);
+    for (const button of screen.getAllByRole("button")) {
+      expect(button).toHaveAttribute("tabindex", "0");
+    }
+  });
+
   it("メニューボタンから右クリックと同じ操作を開ける", () => {
     render(<SmartViewList accountId="acc1" />);
     fireEvent.click(screen.getByRole("button", { name: "照明のメニュー" }));

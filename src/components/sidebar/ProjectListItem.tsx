@@ -65,6 +65,7 @@ export const ProjectListItem = memo(function ProjectListItem({
   return (
     <li className="group relative">
       <button
+        tabIndex={0}
         onClick={() => {
           if (!isDragging) onSelect();
         }}
