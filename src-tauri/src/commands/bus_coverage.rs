@@ -56,15 +56,6 @@ const OFF_BUS: &[(&str, &[&str])] = &[
 
 /// 基準ではバスに載せるが、まだ載せていない command（#275）。減らすだけで、足さない。
 const PENDING: &[&str] = &[
-    "save_project_note_user",
-    "save_project_note_ai",
-    "generate_project_note_ai",
-    "restore_project_note_ai",
-    "save_draft",
-    "delete_draft",
-    "create_saved_search",
-    "rename_saved_search",
-    "delete_saved_search",
     "backfill_account",
     "list_attachments",
     "get_inline_images",

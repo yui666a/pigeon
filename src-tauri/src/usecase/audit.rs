@@ -27,8 +27,18 @@ impl AuditEntry {
     }
 }
 
-/// 利用者が書いた本文のキー。切り詰めでは短い本文が全文残るため、文字数だけにする。
-const CONTENT_KEYS: &[&str] = &["body_text", "body_html"];
+/// 利用者が書いた本文や、下書きの宛先・件名のキー。切り詰めでは短い値が全文残るため、
+/// 文字数だけにする。`subject` は足さない。送信の監査で、何を送ったかの手がかりになる。
+const CONTENT_KEYS: &[&str] = &[
+    "body_text",
+    "body_html",
+    "user_md",
+    "ai_md",
+    "to_addr",
+    "cc_addr",
+    "bcc_addr",
+    "draft_subject",
+];
 
 /// 監査ログ用の入力要約。対象の特定（mail_id 等）には十分で、
 /// 長い値は切り詰め、本文は残さない（DB への重複保存を避ける）。
