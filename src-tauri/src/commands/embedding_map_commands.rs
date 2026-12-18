@@ -2,12 +2,13 @@
 //! 生ベクトル読み出し（db::embedding_map）→ メール単位 centroid 集約 →
 //! べき乗法 PCA（pca::project_2d）を束ね、2D 座標 + ラベルを返す。
 
+use crate::commands::blocking::run_blocking;
 use crate::db::embedding_map::{load_map_chunks, MapChunkRow};
 use crate::db::mails::get_mail_by_id;
 use crate::error::AppError;
 use crate::pca::project_2d;
 use crate::state::DbState;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 #[derive(serde::Serialize)]
 pub struct MapPoint {
@@ -88,7 +89,12 @@ fn map_coords(vectors: &[Vec<f32>]) -> Result<Vec<(f32, f32)>, AppError> {
 }
 
 #[tauri::command]
-pub fn embedding_map_points(db: State<DbState>) -> Result<Vec<MapPoint>, AppError> {
+pub async fn embedding_map_points(app: AppHandle) -> Result<Vec<MapPoint>, AppError> {
+    // 全チャンクの読み込みと PCA
+    run_blocking(app, |app| map_points(&app.state::<DbState>())).await
+}
+
+fn map_points(db: &DbState) -> Result<Vec<MapPoint>, AppError> {
     let rows = db.with_conn(load_map_chunks)?;
     let mails = aggregate_by_mail(rows)?;
     let vectors: Vec<Vec<f32>> = mails.iter().map(|m| m.vector.clone()).collect();
