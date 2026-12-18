@@ -204,7 +204,7 @@ ALTER TABLE correction_log_new RENAME TO correction_log;
 ### 5.1 集約表示
 
 - ノード N 選択で `subtree_ids(N)` 配下の全メールをスレッド表示（`get_threads_by_project` の意味変更——本設計の破壊的変更の中心）
-- **戻り値の型**: `Mail` は変更しない（検索の `SearchResult` ラッパーと同じ流儀）。`Thread` に `projects: Vec<ThreadProjectRef { project_id, display_path }>` を追加し、メンバーメールの**直接所属案件の集合**を返す。`display_path` は**選択ノードからの相対パス**（階層内では同名案件が共存し得るため単一 name にしない）。全メールが選択ノード直属なら空配列（UI はラベル省略）
+- **戻り値の型**: `Thread` に `projects: Vec<ThreadProjectRef { project_id, display_path }>` を追加し、メンバーメールの**直接所属案件の集合**を返す。`display_path` は**選択ノードからの相対パス**（階層内では同名案件が共存し得るため単一 name にしない）。全メールが選択ノード直属なら空配列（UI はラベル省略）
 - **データフロー**: `threading.rs::build_threads` は `Mail` のみから組み立てるため（`Mail` は案件情報を持たない）、`get_threads_by_project` 側で `mail_id → project_id` の対応表を assignments から取得し、`build_threads` の**外側で** `Thread.projects` を付与する
 - **未読バッジ**: `get_unread_counts` は現行通り「ノード直接所属の未読数」を返し、**集約はフロントのツリー構築時にボトムアップ加算**（ノード数ぶんの再帰CTE実行を避ける）
 - **アーカイブ済み子孫の扱い**: 集約表示は**アーカイブ済みサブツリーのメールを含めない**。アーカイブ済み案件のメールは表示されないという従来挙動と一貫させ、サイドバーに存在しないノードへのチップ表示という不整合を避ける（実装レビューでの決定事項）
@@ -214,6 +214,7 @@ ALTER TABLE correction_log_new RENAME TO correction_log;
 - 構造変更操作（作成/付け替え/削除/アーカイブ/マージ）の成功後は**案件一覧を再取得**し、ローカルの1件 add/remove に頼らない
 - 消えたノードの project_id 別キャッシュ（directories / contexts / scanningProjects）を掃除する
 - `selectedProjectId` が消滅・アーカイブされたサブツリーに含まれる場合は選択解除
+- メール単位の割り当て先（`Mail.assigned_project_id`）と、構造変更後のメール側表示の取り直しは `docs/design/2026-11-08-mail-view-state-consistency-design.md` を正とする
 - **非同期レスポンスの無効化**: 進行中の `fetchDirectory` / `fetchProjectContext` 等がキャッシュ掃除後に到着して書き戻す競合を防ぐため、**レスポンス反映前に対象 project_id が現在の案件一覧に存在するか確認し、存在しなければ破棄**（現行ストアは無条件で書き戻す）
 
 ## 6. AI分類

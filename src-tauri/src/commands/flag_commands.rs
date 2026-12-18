@@ -16,7 +16,6 @@ pub async fn set_flagged(
     pending: State<'_, PendingClassifications>,
     batches: State<'_, ClassifyBatches>,
     sync_locks: State<'_, SyncLocks>,
-    account_id: String,
     mail_id: String,
     flagged: bool,
 ) -> Result<(), AppError> {
@@ -24,7 +23,7 @@ pub async fn set_flagged(
     dispatch(
         &registry,
         "set_flagged",
-        serde_json::json!({ "account_id": account_id, "mail_id": mail_id, "flagged": flagged }),
+        serde_json::json!({ "mail_id": mail_id, "flagged": flagged }),
         &ctx,
     )
     .await?;
@@ -32,7 +31,6 @@ pub async fn set_flagged(
 }
 
 /// メールを未読に戻す。dispatch バス経由。
-#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn mark_unread(
     registry: State<'_, Registry>,
@@ -41,14 +39,13 @@ pub async fn mark_unread(
     pending: State<'_, PendingClassifications>,
     batches: State<'_, ClassifyBatches>,
     sync_locks: State<'_, SyncLocks>,
-    account_id: String,
     mail_id: String,
 ) -> Result<(), AppError> {
     let ctx = Ctx::new(&state, &secure_store, &pending, &batches, &sync_locks);
     dispatch(
         &registry,
         "mark_unread",
-        serde_json::json!({ "account_id": account_id, "mail_id": mail_id }),
+        serde_json::json!({ "mail_id": mail_id }),
         &ctx,
     )
     .await?;
