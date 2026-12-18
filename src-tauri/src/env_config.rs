@@ -1,23 +1,22 @@
 //! 開発時の `.env`（OAuth クライアント ID/シークレット等のビルド時定数）の読み込み。
 //!
-//! `dotenvy::dotenv()` は cwd を起点に `.env` を探すため、`open` 経由で起動された
-//! `.app` バンドル（cwd が `/` になる）では開発時の `.env` を見つけられない。
-//! 実行ファイルの位置を起点に上方探索するフォールバックを持たせ、
-//! `cargo run` / `tauri dev` / debug/release バンドルの `open` 起動のいずれでも、
-//! プロジェクト直下の `.env` を拾えるようにする（開発体験の改善）。
+//! **開発時専用の便宜である。** 実行ファイルが cargo の出力先（`target/` 配下）にあるときだけ、
+//! そこから上方探索してプロジェクト直下の `.env` を読む。`cargo run` / `tauri dev` /
+//! ローカルで作ったバンドルの `open` 起動（cwd が `/` になる）のいずれでも届く。
 //!
-//! **これは開発時専用の便宜である。** 配布ビルドの `.app` には `.env` が同梱されず
-//! （`.gitignore` 済み）、`/Applications` 配下を上方探索しても見つからないため、
-//! `load_dotenv()` は何もしない。配布アプリで OAuth 定数を供給するには
-//! ビルド時埋め込み（`env!` / `option_env!`）が必要で、それは OAuthConfig 側で
-//! 環境変数のフォールバックとして扱う（ADR 0003: ビルド時定数はバイナリ埋め込み）。
+//! cwd を起点に探さないのは、CLI と MCP が利用者のプロジェクトを cwd にして起動されるため。
+//! そこの `.env` の `PIGEON_DATA_DIR` や `HTTPS_PROXY` が効くと、別のデータを開いたり
+//! 通信を他所へ流したりしてしまう。インストール先から上方探索しないのも同じ理由で、
+//! `~/Applications` や `~/.cargo/bin` からはホームの `.env` に届く。
+//!
+//! 配布ビルドの OAuth 定数はビルド時埋め込み（`option_env!`）で供給する（ADR 0003）。
 
 use std::path::{Path, PathBuf};
 
 /// `start` から親方向へ辿り、最初に見つかった `.env` のパスを返す。
 /// リポジトリ配置（`.app` は `target/**/` 配下、dev バイナリは `target/` 配下）でも
 /// プロジェクト直下の `.env` に到達できる。
-pub fn find_dotenv_upwards(start: &Path) -> Option<PathBuf> {
+fn find_dotenv_upwards(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
         let candidate = dir.join(".env");
         if candidate.is_file() {
@@ -27,19 +26,21 @@ pub fn find_dotenv_upwards(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// `.env` を読み込む。cwd 起点（従来動作）で見つからなければ、実行ファイルの
-/// ディレクトリを起点に上方探索する。どちらでも見つからなければ何もしない。
+/// 実行ファイル `exe` が開発ビルドの出力先にあれば、対応するプロジェクトの `.env` を返す。
+fn dev_dotenv_for(exe: &Path) -> Option<PathBuf> {
+    let target_dir = exe
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "target"))?;
+    find_dotenv_upwards(target_dir)
+}
+
+/// 開発ビルドならプロジェクトの `.env` を読み込む。配布ビルドでは何もしない。
 pub fn load_dotenv() {
-    if dotenvy::dotenv().is_ok() {
-        return;
-    }
-    let exe_dir = std::env::current_exe()
+    if let Some(env_path) = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    if let Some(dir) = exe_dir {
-        if let Some(env_path) = find_dotenv_upwards(&dir) {
-            let _ = dotenvy::from_path(&env_path);
-        }
+        .and_then(|exe| dev_dotenv_for(&exe))
+    {
+        let _ = dotenvy::from_path(&env_path);
     }
 }
 
@@ -58,18 +59,32 @@ mod tests {
     }
 
     #[test]
-    fn test_finds_dotenv_in_ancestor() {
-        // 実行ファイルが target/debug/bundle/macos/Pigeon.app/... の深い位置にあり、
-        // .env はプロジェクト直下、という配置を模す
+    fn test_dev_builds_read_the_project_dotenv() {
         let root = TempDir::new().unwrap();
         fs::write(root.path().join(".env"), "K=V").unwrap();
-        let deep = root
-            .path()
-            .join("target/debug/bundle/macos/Pigeon.app/Contents/MacOS");
-        fs::create_dir_all(&deep).unwrap();
+        for exe in [
+            "src-tauri/target/debug/pigeon-cli",
+            "src-tauri/target/release/bundle/macos/Pigeon.app/Contents/MacOS/pigeon",
+        ] {
+            assert_eq!(
+                dev_dotenv_for(&root.path().join(exe)),
+                Some(root.path().join(".env")),
+                "{exe}"
+            );
+        }
+    }
 
-        let found = find_dotenv_upwards(&deep).unwrap();
-        assert_eq!(found, root.path().join(".env"));
+    #[test]
+    fn test_installed_builds_ignore_dotenv_above_the_install_location() {
+        // ホーム直下に .env がある利用者の環境
+        let home = TempDir::new().unwrap();
+        fs::write(home.path().join(".env"), "PIGEON_DATA_DIR=/elsewhere").unwrap();
+        for exe in [
+            "Applications/Pigeon.app/Contents/MacOS/pigeon",
+            ".cargo/bin/pigeon-cli",
+        ] {
+            assert_eq!(dev_dotenv_for(&home.path().join(exe)), None, "{exe}");
+        }
     }
 
     #[test]

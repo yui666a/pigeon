@@ -14,9 +14,10 @@ export interface ClassifyResponse {
  * classify_batch の戻り値（Rust の ClassifyBatchOutcome）。
  * 1 invoke で「次の停止点（create 提案）or 完了/中断」まで進んだ結果。
  * done は処理済み件数、total はバッチ開始時のキュー長（再開しても不変）。
+ * skipped は LLM の失敗で分類できずに飛ばした件数。
  */
 export type ClassifyBatchOutcome =
-  | { status: "completed"; done: number; total: number }
+  | { status: "completed"; done: number; total: number; skipped: number }
   | { status: "paused"; proposal: ClassifyResponse; done: number; total: number }
   | { status: "cancelled"; done: number; total: number }
   | { status: "already_running" };

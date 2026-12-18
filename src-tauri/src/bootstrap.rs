@@ -49,9 +49,12 @@ pub fn open_db(data_dir: &Path) -> Result<Connection, AppError> {
 /// 保管する（ADR 0003）。旧固定鍵のスナップショットは開いた時点で新鍵へ
 /// 再暗号化する。
 pub fn open_secure_store(data_dir: &Path) -> Result<(SecureStore, MasterKeyMigration), AppError> {
-    let key_backend = secure_store::default_master_key_backend(data_dir);
-    let key = secure_store::resolve_master_key(key_backend.as_ref())?;
     let stronghold_path = data_dir.join("pigeon.stronghold");
+    let key_backend = secure_store::default_master_key_backend(
+        data_dir,
+        stronghold_path.exists().then(|| stronghold_path.clone()),
+    );
+    let key = secure_store::resolve_master_key(key_backend.as_ref())?;
     SecureStore::open_with_migration(stronghold_path, &key)
 }
 
