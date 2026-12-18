@@ -1031,10 +1031,12 @@ mod tests {
                     ClassifyBatches::new(),
                     SyncLocks::new(),
                 );
+                let confirmer = crate::test_helpers::FakeConfirmer::answering(true);
                 // GUI 以外はフラグのサーバー反映も待つので、戻った時点で接続が済んでいる
                 let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks)
                     .with_secure_store(&store)
-                    .with_driver(crate::usecase::Driver::CliInteractive);
+                    .with_driver(crate::usecase::Driver::CliInteractive)
+                    .with_confirmer(&confirmer);
                 let mut input = input.clone();
                 if let Some(id) = stale_account_id {
                     input["account_id"] = id.into();

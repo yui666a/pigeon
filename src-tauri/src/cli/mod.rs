@@ -1,3 +1,4 @@
+pub mod confirm;
 pub mod lock;
 pub mod output;
 pub mod progress;

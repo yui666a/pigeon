@@ -5,6 +5,8 @@ use crate::usecase::{Driver, Risk};
 pub enum GateOutcome {
     /// 実行してよい（Reversible/Sensitive は dispatch が監査ログに記録する）。
     Allow,
+    /// 実行の直前に人の確認を取り、承認されたときだけ実行する（dispatch が尋ねる）。
+    RequireConfirmation,
     /// 実行せず承認キューへ積んで保留する（dispatch が投入を行う）。
     RequireApproval,
 }
@@ -15,14 +17,16 @@ pub enum GateOutcome {
 /// |---|---|---|---|---|---|
 /// | Read | Allow | Allow | Allow | Allow | Allow |
 /// | Reversible | Allow+監査 | Allow+監査 | Allow+監査 | Allow+監査 | Allow+監査 |
-/// | Sensitive | Allow+監査（人間クリック=承認済み） | Allow+監査（対話端末=人間の明示操作） | 承認キュー | 承認キュー | 承認キュー |
+/// | Sensitive | Allow+監査（人間クリック=承認済み） | 端末で毎回確認し、承認なら実行+監査 | 承認キュー | 承認キュー | 承認キュー |
 ///
 /// 監査・キュー投入の実体は dispatch 側（use case 名と input が要るため）。
 pub fn check(risk: Risk, driver: Driver) -> GateOutcome {
     match (risk, driver) {
         (Risk::Read | Risk::Reversible, _) => GateOutcome::Allow,
-        // UI と対話 CLI の Sensitive は人間の明示操作そのものが承認
-        (Risk::Sensitive, Driver::Ui | Driver::CliInteractive) => GateOutcome::Allow,
+        // UI の Sensitive は人間の明示操作そのものが承認
+        (Risk::Sensitive, Driver::Ui) => GateOutcome::Allow,
+        // stdin が端末でも人が操作しているとは限らない（疑似端末は誰でも作れる）
+        (Risk::Sensitive, Driver::CliInteractive) => GateOutcome::RequireConfirmation,
         // LLM 起点・非対話起点の Sensitive は人間の承認まで保留（Phase 5-2 の承認 UI で消費）
         (Risk::Sensitive, Driver::CliAutomated | Driver::Mcp | Driver::Agent) => {
             GateOutcome::RequireApproval
@@ -67,11 +71,10 @@ mod tests {
     }
 
     #[test]
-    fn test_sensitive_from_interactive_cli_is_allowed() {
-        // 対話端末での実行は人間の明示操作そのもの（Ui と同じ扱い）
+    fn test_sensitive_from_interactive_cli_requires_confirmation() {
         assert_eq!(
             check(Risk::Sensitive, Driver::CliInteractive),
-            GateOutcome::Allow
+            GateOutcome::RequireConfirmation
         );
     }
 
