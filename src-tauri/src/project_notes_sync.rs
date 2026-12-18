@@ -88,6 +88,35 @@ fn adopt_db_note_on_disk(conn: &Connection, project_id: &str, dir: &Path, full_m
     }
 }
 
+/// 案件マージ後に統合先のキャッシュとディスクのミラーを DB の最新ノートへ揃える。
+/// 揃えないと、次の再スキャンの `import_note_from_disk` が古いファイルで
+/// 引き継いだノートを上書きして失わせる。ディスク書き込みの失敗は DB 正本を
+/// 巻き戻さず警告に留める。
+pub fn sync_after_merge(conn: &Connection, target_id: &str) {
+    if let Err(e) = refresh_cached_context(conn, target_id) {
+        eprintln!("[warn] マージ後のコンテキストキャッシュ更新に失敗: {e}");
+    }
+    let dir = match directories::get_directory_by_project(conn, target_id) {
+        Ok(Some(d)) => d,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[warn] マージ後のディレクトリ取得に失敗: {e}");
+            return;
+        }
+    };
+    // 付け替えられた統合元のファイルを上書きするため、内容が違えば .bak へ退避する
+    // （adopt_db_note_on_disk が退避と書き出しをまとめて行う）
+    match read_context_file(Path::new(&dir.path)) {
+        Ok(Some(full_md)) => adopt_db_note_on_disk(conn, target_id, Path::new(&dir.path), &full_md),
+        Ok(None) => {
+            if let Err(e) = sync_note_to_disk(conn, target_id) {
+                eprintln!("[warn] PIGEON-CONTEXT.md への書き出しに失敗: {e}");
+            }
+        }
+        Err(e) => eprintln!("[warn] PIGEON-CONTEXT.md の読み込みに失敗: {e}"),
+    }
+}
+
 /// ディレクトリ上の PIGEON-CONTEXT.md をDBへ取り込む（ファイル→DB、自己修復・初期移行用）。
 /// 外部エディタでの編集を DB 正本へ反映する。取り込んだら true。
 ///
@@ -240,6 +269,40 @@ mod tests {
         assert!(note.user_md.contains("担当: 伊藤"));
         assert_eq!(note.ai_md.as_deref(), Some("- 公演: 春公演"));
         assert!(!note.ai_edited);
+    }
+
+    #[test]
+    fn test_merged_note_survives_rescan_import_after_sync_after_merge() {
+        use crate::db::projects::{insert_project, merge_projects};
+        use crate::models::project::CreateProjectRequest;
+        let mut conn = setup_db();
+        create_project(&conn); // 統合先 p1
+        let source = insert_project(
+            &conn,
+            &CreateProjectRequest {
+                account_id: "acc1".into(),
+                name: "旧案件".into(),
+                description: None,
+                color: None,
+                parent_id: None,
+            },
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        directories::link_directory(&mut conn, "p1", dir.path().to_str().unwrap()).unwrap();
+        project_notes::upsert_user_md(&conn, "p1", "統合先のメモ").unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, "p1").unwrap();
+        sync_after_merge(&conn, "p1");
+        // 再スキャンは先にディスクを取り込む
+        import_note_from_disk(&conn, "p1").unwrap();
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert!(note.user_md.contains("統合先のメモ"));
+        assert!(note.user_md.contains("## 統合元: 旧案件"));
+        assert!(note.user_md.contains("統合元のメモ"));
     }
 
     /// 案件 p1 をディレクトリへ連携し、そのパスを返す。
@@ -418,5 +481,49 @@ mod tests {
             "春公演",
         ));
         assert!(user.contains("担当: 伊藤"));
+    }
+
+    #[test]
+    fn test_merged_note_survives_rescan_even_when_write_after_merge_failed() {
+        use crate::db::projects::{insert_project, merge_projects};
+        use crate::models::project::CreateProjectRequest;
+        let mut conn = setup_db();
+        create_project(&conn); // 統合先 p1
+        let source = insert_project(
+            &conn,
+            &CreateProjectRequest {
+                account_id: "acc1".into(),
+                name: "旧案件".into(),
+                description: None,
+                color: None,
+                parent_id: None,
+            },
+        )
+        .unwrap();
+        // 統合先は過去に連携・同期して context_hash を持ち、その後に連携解除された状態
+        let old_dir = tempfile::tempdir().unwrap();
+        directories::link_directory(&mut conn, "p1", old_dir.path().to_str().unwrap()).unwrap();
+        project_notes::upsert_user_md(&conn, "p1", "統合先のメモ").unwrap();
+        sync_note_to_disk(&conn, "p1").unwrap();
+        directories::unlink_directory(&conn, "p1").unwrap();
+        // 統合元は古い内容のファイルを持つディレクトリを連携している
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src_dir.path().join("PIGEON-CONTEXT.md"),
+            "# 古い\n統合元の古い内容\n",
+        )
+        .unwrap();
+        directories::link_directory(&mut conn, &source.id, src_dir.path().to_str().unwrap())
+            .unwrap();
+        project_notes::upsert_user_md(&conn, &source.id, "統合元のメモ").unwrap();
+
+        merge_projects(&conn, &source.id, "p1").unwrap();
+        // sync_after_merge の書き出しが失敗した場合を模して呼ばず、再スキャンの取り込みだけ走らせる
+        import_note_from_disk(&conn, "p1").unwrap();
+
+        let note = project_notes::get_note(&conn, "p1").unwrap().unwrap();
+        assert!(note.user_md.contains("統合先のメモ"));
+        assert!(note.user_md.contains("統合元のメモ"));
+        assert!(!note.user_md.contains("統合元の古い内容"));
     }
 }

@@ -23,6 +23,8 @@ function isTextInput(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLInputElement ||
     target instanceof HTMLTextAreaElement ||
+    // select の先頭文字検索で打つ文字がショートカットとして発火しないようにする
+    target instanceof HTMLSelectElement ||
     (target instanceof HTMLElement && target.isContentEditable)
   );
 }
@@ -79,6 +81,8 @@ export function useKeyboardShortcuts() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTextInput(e.target)) return;
       if (useComposeStore.getState().isOpen) return;
+      // ダイアログ表示中は背面のメールに効かせない（Modal は aria-modal を付ける）
+      if (document.querySelector('[aria-modal="true"]')) return;
 
       const navDirection = NAV_SHORTCUTS[e.key];
       if (navDirection) {

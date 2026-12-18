@@ -137,7 +137,11 @@ pub fn list_ai_history(
 }
 
 /// 履歴から ai_md を復元する。復元自体も再生成扱いで現在値を履歴へ退避する。
-pub fn restore_ai_from_history(conn: &mut Connection, history_id: &str) -> Result<(), AppError> {
+/// 戻した案件の ID を返す。
+pub fn restore_ai_from_history(
+    conn: &mut Connection,
+    history_id: &str,
+) -> Result<String, AppError> {
     let (project_id, ai_md): (String, String) = conn
         .query_row(
             "SELECT project_id, ai_md FROM project_note_ai_history WHERE id = ?1",
@@ -148,7 +152,8 @@ pub fn restore_ai_from_history(conn: &mut Connection, history_id: &str) -> Resul
         .map_err(AppError::Database)?
         .ok_or_else(|| AppError::Validation(format!("history not found: {}", history_id)))?;
 
-    replace_ai_md_with_history(conn, &project_id, &ai_md)
+    replace_ai_md_with_history(conn, &project_id, &ai_md)?;
+    Ok(project_id)
 }
 
 #[cfg(test)]

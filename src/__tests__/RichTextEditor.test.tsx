@@ -1,5 +1,5 @@
 import { render, screen } from "@testing-library/react";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { RichTextEditor } from "../components/compose/RichTextEditor";
 
 describe("RichTextEditor", () => {
@@ -9,6 +9,14 @@ describe("RichTextEditor", () => {
     expect(screen.getByRole("button", { name: "斜体" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "箇条書き" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "リンク" })).toBeInTheDocument();
+  });
+
+  it("Link 拡張を二重登録しない（StarterKit 内蔵の openOnClick が生きてしまう）", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    render(<RichTextEditor value="<p>hi</p>" onChange={() => {}} />);
+    const duplicated = warn.mock.calls.some((c) => String(c[0]).includes("Duplicate extension"));
+    warn.mockRestore();
+    expect(duplicated).toBe(false);
   });
 
   it("renders the initial HTML content into the editable area", () => {

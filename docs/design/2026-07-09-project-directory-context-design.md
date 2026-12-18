@@ -203,7 +203,7 @@ CREATE TABLE project_contexts (
 | タイミング | アプリ起動時（バックグラウンド、全案件） + 案件右クリック「再スキャン」 |
 | 最大走査ファイル数 | 2,000 / ディレクトリ |
 | 最大深さ | 10 |
-| テキスト抽出上限 | 1ファイル 10KB、案件全体 100KB |
+| テキスト抽出上限 | 1ファイル 10KB、案件全体 50KB（ローカル LLM の文脈長 `ollama_num_ctx` に収める） |
 | テキスト系の判定 | 拡張子ベース: .txt, .md, .csv, .json, .yaml, .yml, .html |
 | 無視するもの | 隠しファイル・隠しディレクトリ、シンボリックリンク（ループ・案件外脱出の防止）、`node_modules` 等の定番除外 |
 | 差分適用 | (relative_path, size_bytes, mtime, content_hash) で比較。消えたファイルはハードデリート |
@@ -228,6 +228,7 @@ PIGEON-CONTEXT.md 自体はインベントリ・抽出対象から除外する�
 2. `allow_cloud_context = false` の案件のコンテキストはクラウド LLM に注入しない
 3. 判定関数は曖昧な場合（ルール不在・パス不一致・状態不明）常に `false` を返す
 4. ルール評価は最長 relative_path マッチ優先。明示的 `allow = false`（除外）が親ディレクトリの許可に勝つ
+5. ローカル LLM で生成した（または生成時のポリシーが分からない）ダイジェストは、`allow_cloud_context = true` でもクラウド LLM に注入しない。その案件ではユーザーのノートだけを注入する（ADR 0002 §3 の `digest_policy`）
 
 ### AGENTS.md セキュリティルールの改訂
 

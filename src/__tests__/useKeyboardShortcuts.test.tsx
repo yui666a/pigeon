@@ -125,6 +125,32 @@ describe("useKeyboardShortcuts: e = archive", () => {
     expect(archiveMail).not.toHaveBeenCalled();
   });
 
+  it("does nothing while a select has focus (type-ahead must not fire shortcuts)", () => {
+    useMailStore.setState({ selectedMail: makeMail("m1") });
+    render(
+      <>
+        <Harness />
+        <select aria-label="sel">
+          <option>reply</option>
+        </select>
+      </>,
+    );
+    fireEvent.keyDown(screen.getByLabelText("sel"), { key: "e" });
+    expect(archiveMail).not.toHaveBeenCalled();
+  });
+
+  it("does nothing while a modal dialog is open", () => {
+    useMailStore.setState({ selectedMail: makeMail("m1") });
+    render(
+      <>
+        <Harness />
+        <div role="dialog" aria-modal="true" />
+      </>,
+    );
+    fireEvent.keyDown(window, { key: "e" });
+    expect(archiveMail).not.toHaveBeenCalled();
+  });
+
   it("does nothing while compose is open", () => {
     useMailStore.setState({ selectedMail: makeMail("m1") });
     useComposeStore.setState({ isOpen: true });

@@ -4,13 +4,19 @@ import { useSearchStore } from "../../stores/searchStore";
 import { useSavedSearchStore } from "../../stores/savedSearchStore";
 import { useMailStore } from "../../stores/mailStore";
 import { EmptyState } from "../common/EmptyState";
+import { formatDate } from "../../utils/date";
 import type { SearchResult } from "../../types/mail";
 
 type SortBy = "relevance" | "date";
 
 /** Sanitize FTS5 snippet HTML, allowing only <b> tags for highlights. */
 function sanitizeSnippet(html: string): string {
-  return DOMPurify.sanitize(html, { ALLOWED_TAGS: ["b"] });
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ["b"],
+    ALLOWED_ATTR: [],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
 }
 
 function SearchResultItem({
@@ -35,7 +41,7 @@ function SearchResultItem({
           {result.mail.subject}
         </span>
         <span className="ml-2 shrink-0 text-xs text-gray-400">
-          {result.mail.date.slice(0, 10)}
+          {formatDate(result.mail.date)}
         </span>
       </div>
       <div className="mt-1 flex items-center gap-2">

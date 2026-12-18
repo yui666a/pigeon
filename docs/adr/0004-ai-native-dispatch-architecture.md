@@ -90,7 +90,7 @@ UseCase を 2 層の trait で表現する。
 - `Risk::Reversible`。自動実行 + 監査ログ（フラグ、未読戻し、案件移動）。
 - `Risk::Sensitive`。人間の承認必須（送信、サーバー削除）。UI driver は人間のクリック自体が承認とみなして実行し、MCP / Agent driver は承認キューに積んで停止する（4-4 実装済み）。
 
-Risk は use case 単位で固定せず、実行計画に応じて決まる場合がある。`risk()` は input を参照できる。代表例は archive で、Gmail 等では `plan_archive` が `CopyThenDelete`（サーバー削除を伴う）に解決されるため Sensitive、ローカルのみで完結する場合は Reversible になる。この「プラン依存 Risk」で mail_policy の判定結果と Risk 分類が接続する。
+Risk は use case 単位で固定せず、実行計画に応じて決まる場合がある。`risk()` は input を参照できる。代表例は archive で、Gmail 等では `plan_archive` が `CopyThenDelete`（サーバー削除を伴う）に解決されるため Sensitive、ローカルのみで完結する場合は Reversible になる。この「プラン依存 Risk」で mail_policy の判定結果と Risk 分類が接続する。削除はプランによらず Sensitive とする。サーバーに触れないローカル行だけの削除（Sent・アーカイブ済み）も、行は同期で戻らず案件の割り当ても CASCADE で消えるため取り消せない。
 
 ### D4. Driver enum — `Driver::{Ui, Mcp, Agent}`
 

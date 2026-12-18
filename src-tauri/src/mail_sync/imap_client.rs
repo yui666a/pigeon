@@ -199,10 +199,7 @@ async fn connect_xoauth2(
             .map_err(|_| AppError::Imap("Server greeting timed out".into()))?
             .map_err(|e| AppError::Imap(format!("Failed to read greeting: {}", e)))?;
 
-    let authenticator = XOAuth2Authenticator {
-        email: email.to_string(),
-        access_token: access_token.to_string(),
-    };
+    let authenticator = XOAuth2Authenticator::new(email, access_token);
 
     let session = tokio::time::timeout(AUTH_TIMEOUT, client.authenticate("XOAUTH2", authenticator))
         .await
@@ -214,11 +211,27 @@ async fn connect_xoauth2(
 struct XOAuth2Authenticator {
     email: String,
     access_token: String,
+    credentials_sent: bool,
+}
+
+impl XOAuth2Authenticator {
+    fn new(email: &str, access_token: &str) -> Self {
+        Self {
+            email: email.to_string(),
+            access_token: access_token.to_string(),
+            credentials_sent: false,
+        }
+    }
 }
 
 impl async_imap::Authenticator for XOAuth2Authenticator {
     type Response = String;
+    /// 最初のチャレンジにだけ認証文字列を返し、2 回目以降（失敗時のエラーチャレンジ）は
+    /// 空応答を返す。サーバーはそれを受けて NO で認証を終える（Google の XOAUTH2 仕様）。
     fn process(&mut self, _data: &[u8]) -> Self::Response {
+        if std::mem::replace(&mut self.credentials_sent, true) {
+            return String::new();
+        }
         format!(
             "user={}\x01auth=Bearer {}\x01\x01",
             self.email, self.access_token
@@ -311,6 +324,12 @@ async fn fetch_batch_with_size_guard(
         .filter_map(|m| m.uid.map(|uid| (uid, m.size)))
         .collect();
     let (small, oversized) = partition_by_size(&uid_sizes, MAX_MAIL_FETCH_BYTES);
+    let size_of = |uid: u32| {
+        uid_sizes
+            .iter()
+            .find(|(u, _)| *u == uid)
+            .and_then(|(_, size)| *size)
+    };
 
     let mut mails = Vec::with_capacity(uid_sizes.len());
     if !small.is_empty() {
@@ -330,6 +349,7 @@ async fn fetch_batch_with_size_guard(
                     is_flagged: contains_flagged(&flags),
                     flags: flags_to_string(&flags),
                     body: body.to_vec(),
+                    full_size: None,
                 });
             }
         }
@@ -357,6 +377,7 @@ async fn fetch_batch_with_size_guard(
                     is_flagged: contains_flagged(&flags),
                     flags: flags_to_string(&flags),
                     body: header.to_vec(),
+                    full_size: size_of(uid),
                 });
             }
         }
@@ -379,7 +400,10 @@ pub struct FetchedMail {
     pub is_flagged: bool,
     /// サーバーフラグの文字列表現（例: "\Seen \Answered"）。フラグなしは None
     pub flags: Option<String>,
+    /// 全文。サイズ上限を超えたメールはヘッダのみ（`full_size` が Some）
     pub body: Vec<u8>,
+    /// ヘッダのみ取得したときのメール全体のサイズ（RFC822.SIZE）。全文を取得したら None
+    pub full_size: Option<u32>,
 }
 
 /// FLAGS に \Seen が含まれるか
@@ -948,15 +972,25 @@ mod tests {
 
     #[test]
     fn test_xoauth2_authenticator_returns_sasl_string() {
-        let mut auth = XOAuth2Authenticator {
-            email: "user@gmail.com".into(),
-            access_token: "ya29.token".into(),
-        };
+        let mut auth = XOAuth2Authenticator::new("user@gmail.com", "ya29.token");
         let response = async_imap::Authenticator::process(&mut auth, b"");
         assert_eq!(
             response,
             "user=user@gmail.com\x01auth=Bearer ya29.token\x01\x01"
         );
+    }
+
+    #[test]
+    fn test_xoauth2_answers_error_challenge_with_empty_response() {
+        // 失敗時のチャレンジ（base64 の JSON エラー）には空応答を返す（Google の XOAUTH2 仕様）。
+        // 同じ認証文字列を再送するとサーバーが再び + を返し、タイムアウトまで往復する
+        let mut auth = XOAuth2Authenticator::new("user@gmail.com", "ya29.token");
+        let _ = async_imap::Authenticator::process(&mut auth, b"");
+        let response = async_imap::Authenticator::process(
+            &mut auth,
+            br#"{"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}"#,
+        );
+        assert_eq!(response, "");
     }
 
     // --- ensure_raw_fetch_size: 添付オンデマンド取得のサイズ上限 ---
