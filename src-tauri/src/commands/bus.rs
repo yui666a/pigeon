@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::context::Ctx;
 use crate::error::AppError;
-use crate::state::{DbState, SecureStoreState, SyncLocks};
+use crate::state::{ApprovedDirectories, DbState, SecureStoreState, SyncLocks};
 use crate::usecase::{self, Registry};
 
 /// UI の driver として use case を実行する。`Ctx` に要る State は `AppHandle` から引くので、
@@ -27,7 +27,9 @@ pub(crate) async fn dispatch<T: DeserializeOwned>(
         app.state::<ClassifyBatches>(),
         app.state::<SyncLocks>(),
     );
-    let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks);
+    let approved_directories = app.state::<ApprovedDirectories>();
+    let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks)
+        .with_approved_directories(&approved_directories);
     let out = usecase::dispatch(&registry, name, input, &ctx).await?;
     serde_json::from_value(out)
         .map_err(|e| AppError::Validation(format!("unexpected {name} output: {e}")))
