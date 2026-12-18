@@ -14,7 +14,7 @@
 gh secret set APPLE_CERTIFICATE --env release --body "$(base64 -i 証明書.p12)"
 gh secret set APPLE_CERTIFICATE_PASSWORD --env release --body "<p12のパスワード>"
 gh secret set APPLE_SIGNING_IDENTITY --env release --body "Developer ID Application: <名前> (<TEAM_ID>)"
-gh secret set APPLE_ID --env release --body "haiso666@gmail.com"
+gh secret set APPLE_ID --env release --body "<Apple ID のメールアドレス>"
 gh secret set APPLE_PASSWORD --env release --body "<App用パスワード>"
 gh secret set APPLE_TEAM_ID --env release --body "<TEAM_ID>"
 ```
