@@ -56,7 +56,6 @@ function setupStores(unreadByProject: Record<string, number> = {}) {
     expandedIds: new Set(["root"]),
   });
   useMailStore.setState({
-    unclassifiedMails: [],
     unclassifiedThreads: [],
     unreadCounts: { by_project: unreadByProject, unclassified: 0 },
   });

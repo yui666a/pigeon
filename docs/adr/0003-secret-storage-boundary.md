@@ -96,7 +96,7 @@ GCP プロジェクト ID のようにセンシティブ度が中程度の値は
 
 `.env` やプロセス環境変数に秘密を置く案。デスクトップアプリでは複数アカウント・複数プロバイダの動的な資格情報を扱うため、環境変数の静的な性質と噛み合わない。プロセスリストや子プロセスへの漏洩リスクもある。OAuth クライアント ID/シークレットのようなビルド時定数（バイナリ埋め込み・公開情報扱い）にのみ環境変数を使い、実行時のユーザー秘密には使わない。
 
-OAuth クライアント ID/シークレットの供給（2026-07-16 追記）: 開発時は `.env`（`dotenvy` が起動時に環境変数へ流し込む。`src-tauri/src/env_config.rs` が cwd 非依存で探索）で渡す。配布ビルドには `.env` が同梱されないため、リリース CI（`.github/workflows/release.yml`、release environment の `PIGEON_GOOGLE_*` secrets）がビルド時に環境変数として渡し、`src-tauri/src/mail_sync/oauth.rs` の `option_env!` がバイナリへ焼き込む（`build.rs` の `rerun-if-env-changed` でビルドキャッシュを無効化）。解決の優先順位は「実行時の環境変数 → ビルド時埋め込み」。Google の Desktop OAuth クライアントはネイティブアプリ配布において client secret を機密として保証できない（バイナリから抽出可能）ことを前提とする公開情報扱いであり、PKCE と loopback リダイレクトで安全性を担保する。
+OAuth クライアント ID/シークレットの供給（2026-07-16 追記）: 開発時は `.env`（`dotenvy` が起動時に環境変数へ流し込む。`src-tauri/src/env_config.rs` が、実行ファイルが `target/` 配下にあるときだけ探索する。cwd の `.env` は、CLI / MCP が利用者のプロジェクトを cwd に起動されるため読まない）で渡す。配布ビルドには `.env` が同梱されないため、リリース CI（`.github/workflows/release.yml`、release environment の `PIGEON_GOOGLE_*` secrets）がビルド時に環境変数として渡し、`src-tauri/src/mail_sync/oauth.rs` の `option_env!` がバイナリへ焼き込む（`build.rs` の `rerun-if-env-changed` でビルドキャッシュを無効化）。解決の優先順位は「実行時の環境変数 → ビルド時埋め込み」。Google の Desktop OAuth クライアントはネイティブアプリ配布において client secret を機密として保証できない（バイナリから抽出可能）ことを前提とする公開情報扱いであり、PKCE と loopback リダイレクトで安全性を担保する。
 
 ### 平文ファイル（JSON 等）に保存する
 
@@ -116,7 +116,7 @@ OAuth クライアント ID/シークレットの供給（2026-07-16 追記）: 
   - 起きる（パスワード・トークン・API キー・SA JSON・クレデンシャル全般）→ **SecureStore（Stronghold）**。アカウント単位なら `{種別}_{account_id}`、アプリ単位なら固定キー。
   - 起きない（モデル名・エンドポイント・プロバイダ名・リージョン・プロジェクト ID 等）→ **settings テーブル（平文）**。
 - UI へ返すときは、秘密は本体を返さず登録有無の bool のみを返す。
-- 秘密を SecureStore に保存した後に DB 保存が失敗した場合は、SecureStore 側のエントリを削除する補償処理を行い、孤立した秘密を残さない。
+- 秘密を SecureStore に保存した後に DB 保存が失敗した場合は、SecureStore 側のエントリを削除する補償処理を行い、孤立した秘密を残さない。アカウントの作成は「秘密 → DB」、削除も「秘密 → DB」の順に行う。どちらも途中で失敗したときに、秘密の無いアカウントや、消す手段の無い秘密が残らない。
 
 ### 関連ファイル
 

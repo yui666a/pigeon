@@ -31,7 +31,6 @@ export function Sidebar() {
   const removeAccount = useAccountStore((s) => s.removeAccount);
   const selectAccount = useAccountStore((s) => s.selectAccount);
   const startReauth = useAccountStore((s) => s.startReauth);
-  const initDeepLinkListener = useAccountStore((s) => s.initDeepLinkListener);
   const createProject = useProjectStore((s) => s.createProject);
   const linkDirectory = useProjectStore((s) => s.linkDirectory);
   const rescanProject = useProjectStore((s) => s.rescanProject);
@@ -39,7 +38,7 @@ export function Sidebar() {
   const backfillAccount = useMailStore((s) => s.backfillAccount);
   const backfillExhausted = useMailStore((s) => s.backfillExhausted);
   const openCompose = useComposeStore((s) => s.openCompose);
-  const search = useSearchStore((s) => s.search);
+  const runSearch = useSearchStore((s) => s.runSearch);
   const clearSearch = useSearchStore((s) => s.clearSearch);
   const setViewMode = useUiStore((s) => s.setViewMode);
   const [showForm, setShowForm] = useState(false);
@@ -56,9 +55,7 @@ export function Sidebar() {
   };
 
   const handleSearch = (query: string) => {
-    if (!selectedAccountId) return;
-    search(selectedAccountId, query, selectedProjectId);
-    setViewMode("search");
+    if (runSearch(query)) setViewMode("search");
   };
 
   const showProject = useCallback(() => setViewMode("project"), [setViewMode]);
@@ -70,16 +67,6 @@ export function Sidebar() {
   useEffect(() => {
     fetchAccounts();
   }, [fetchAccounts]);
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    initDeepLinkListener().then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [initDeepLinkListener]);
 
   const handleSubmit = async (req: CreateAccountRequest) => {
     if (await createAccount(req)) setShowForm(false);
@@ -141,7 +128,7 @@ export function Sidebar() {
         />
       )}
       <SearchBar onSearch={handleSearch} onClear={handleClearSearch} />
-      <SearchModeToggle accountId={selectedAccountId} selectedProjectId={selectedProjectId} />
+      <SearchModeToggle />
       <SearchScopeToggle selectedProjectId={selectedProjectId} />
       <div className="flex-1 overflow-y-auto">
         <AccountList
@@ -158,7 +145,7 @@ export function Sidebar() {
           onSelectUnclassified={() => setViewMode("unclassified")}
           onSelectProject={showProject}
         />
-        <SmartViewList accountId={selectedAccountId} />
+        <SmartViewList />
       </div>
       {selectedAccountId && (
         <div className="border-t">

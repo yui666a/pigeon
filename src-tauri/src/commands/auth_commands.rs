@@ -243,7 +243,13 @@ fn persist_oauth_account(
     email: &str,
     token_data: &OAuthTokenData,
 ) -> Result<String, AppError> {
-    if let Ok(existing) = accounts::get_account(conn, account_id) {
+    let existing = match accounts::get_account(conn, account_id) {
+        Ok(account) => Some(account),
+        Err(AppError::AccountNotFound(_)) => None,
+        // 「新規」とみなすと、再認証のはずが重複エラーになる
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) = existing {
         // 別の Google アカウントを選ばれたまま保存すると、このアカウントの行に
         // 他人の受信箱が同期され、この行の uid で他人のメールを操作してしまう
         if !existing.email.eq_ignore_ascii_case(email) {
@@ -283,9 +289,7 @@ fn persist_oauth_account(
         Ok(account) => Ok(account.id),
         Err(e) => {
             // Compensating action: remove token from SecureStore if DB insert fails.
-            // 分割保管しているため両方のキーを消す（孤立した秘密を残さない）
-            let _ = secure_store.delete(&format!("oauth_{}", account_id));
-            let _ = secure_store.delete(&access_token_cache_key(account_id));
+            let _ = delete_account_secrets(secure_store, account_id);
             Err(e)
         }
     }
@@ -380,6 +384,26 @@ pub fn load_oauth_token(
         expires_at,
         email: durable.email,
     })
+}
+
+/// アカウントの秘密をすべて消す。分割保管している OAuth の両方のキーも含む。
+/// 保存されているキーだけを消すのは、無いキーの削除でもスナップショットの
+/// 再暗号化（数秒以上）が 1 回ずつ走るため。
+pub(crate) fn delete_account_secrets(
+    secure_store: &SecureStore,
+    account_id: &str,
+) -> Result<(), AppError> {
+    // 遅延コミットのキャッシュを先に消し、後の削除のコミットに含める
+    for key in [
+        access_token_cache_key(account_id),
+        format!("oauth_{}", account_id),
+        format!("password_{}", account_id),
+    ] {
+        if secure_store.get(&key)?.is_some() {
+            secure_store.delete(&key)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn save_password(

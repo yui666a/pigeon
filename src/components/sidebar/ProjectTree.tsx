@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
-import { useMailStore } from "../../stores/mailStore";
+import { selectUnclassifiedCount, useMailStore } from "../../stores/mailStore";
 import { useDragStore } from "../../stores/dragStore";
 import {
   buildProjectTree,
@@ -32,9 +32,9 @@ export function ProjectTree({ onSelectUnclassified, onSelectProject }: ProjectTr
   const selectedAccountId = useAccountStore((s) => s.selectedAccountId);
   const projects = useProjectStore((s) => s.projects);
   const fetchProjects = useProjectStore((s) => s.fetchProjects);
-  // length のみ購読する: unclassifiedMails 全体を購読すると、メール操作の
+  // 件数のみ購読する: unclassifiedThreads 全体を購読すると、メール操作の
   // たびに（件数が変わらなくても）サイドバー全体が再レンダリングされる
-  const unclassifiedCount = useMailStore((s) => s.unclassifiedMails.length);
+  const unclassifiedCount = useMailStore(selectUnclassifiedCount);
   const fetchUnclassified = useMailStore((s) => s.fetchUnclassified);
   const fetchUnreadCounts = useMailStore((s) => s.fetchUnreadCounts);
 

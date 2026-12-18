@@ -7,8 +7,8 @@ export type AssignOutcome = "assigned" | "failed";
 interface AssignDeps {
   /** 実体は mailApi.bulkMoveMails（bulk_move_mails の直 invoke） */
   bulkMove: (mailIds: string[], projectId: string) => Promise<BulkResult>;
-  /** 実体は @tauri-apps/api/event の emit */
-  emit: (event: string, payload: MailAssignedEvent) => Promise<void>;
+  /** 実体は api/events の emitEvent */
+  emit: (event: "mail-assigned", payload: MailAssignedEvent) => Promise<void>;
 }
 
 /**

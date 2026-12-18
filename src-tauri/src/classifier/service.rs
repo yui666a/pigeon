@@ -285,8 +285,7 @@ pub async fn classify_batch(
 ) -> Result<ClassifyBatchOutcome, AppError> {
     let begun = batches.try_begin(account_id, || {
         let conn = db.lock().map_err(AppError::lock_err)?;
-        let mails = assignments::get_unclassified_mails(&conn, account_id)?;
-        Ok(mails.into_iter().map(|m| m.id).collect())
+        assignments::get_unclassified_mail_ids(&conn, account_id)
     })?;
     let Some((queue, start)) = begun else {
         return Ok(ClassifyBatchOutcome::AlreadyRunning);
@@ -298,6 +297,22 @@ pub async fn classify_batch(
 
     let total = queue.len();
     let mut index = start;
+    // ヘルスチェックはメールごとには行わない。Vertex では実際の補完リクエストになり、
+    // 呼び出しと課金が倍になる。途中で通らなくなれば生成側のエラーで止まる
+    if index < total {
+        let health = tokio::select! {
+            biased;
+            health = classifier.health_check() => health,
+            () = batches.wait_cancelled(account_id) => {
+                batches.finish(account_id)?;
+                return Ok(ClassifyBatchOutcome::Cancelled { done: index, total });
+            }
+        };
+        if let Err(e) = health {
+            let _ = batches.finish(account_id);
+            return Err(e);
+        }
+    }
     let mut consecutive_skips = 0;
     while index < queue.len() {
         if batches.is_cancelled(account_id)? {
@@ -317,7 +332,7 @@ pub async fn classify_batch(
         let response = match classified {
             Ok(response) => response,
             // 再試行しても通らない一時的な失敗と、壊れた応答は、その 1 通だけ未分類のまま
-            // 飛ばす。中断するのはヘルスチェックの失敗など、続けても通らない失敗だけ
+            // 飛ばす。中断するのは接続・認証の失敗など、続けても通らない失敗だけ
             // 続けて失敗するなら、その 1 通の問題ではなく（クォータ切れ・モデルの設定など）
             // 全件を黙って飛ばすことになるので止めて知らせる
             Err(e @ (AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_))) => {
@@ -401,6 +416,7 @@ const MAX_CONSECUTIVE_SKIPS: usize = 3;
 ///
 /// ロックは「入力スナップショット取得」「結果の永続化」の2回だけ短く取り、
 /// LLM 呼び出しはロック外で行う（`project_context::rescan_project` と同じ様式）。
+/// ヘルスチェックは呼び出し元が先に 1 回だけ行う。
 pub async fn classify_one(
     db: &Mutex<Connection>,
     classifier: &dyn LlmClassifier,
@@ -435,7 +451,6 @@ pub async fn classify_one(
     };
 
     // --- 2. LLM 実行（ロック外） ---
-    classifier.health_check().await?;
     let mut delays = RETRY_DELAYS.iter();
     let raw = loop {
         match classifier
@@ -1188,26 +1203,6 @@ mod tests {
         assert!(matches!(res, Err(AppError::MailNotFound(_))));
     }
 
-    #[tokio::test]
-    async fn test_classify_one_unhealthy_llm_propagates_error_without_persisting() {
-        let db = Mutex::new(setup_db());
-        let pending = PendingClassifications::new();
-        let proj = {
-            let conn = db.lock().unwrap();
-            insert_test_mail(&conn, "m1", "Subject");
-            insert_project(&conn, "Proj")
-        };
-        let llm = StubLlm::unhealthy(assign_result(&proj.id, 0.9));
-
-        let res = classify_one(&db, &llm, &pending, "m1").await;
-
-        assert!(matches!(res, Err(AppError::OllamaConnection(_))));
-        assert!(
-            assigned_mail_ids(&db, &proj.id).is_empty(),
-            "ヘルスチェック失敗時は何も永続化しない"
-        );
-    }
-
     // --- apply_result: project_id の帰属検証（LLM出力は信頼しない） ---
 
     #[test]
@@ -1485,12 +1480,14 @@ mod tests {
     /// メールごとに異なる結果を順番に返すスタブ（バッチのワークフローテスト用）。
     struct SeqLlm {
         results: Mutex<Vec<ClassifyResult>>,
+        health_checks: std::sync::atomic::AtomicUsize,
     }
 
     impl SeqLlm {
         fn new(results: Vec<ClassifyResult>) -> Self {
             Self {
                 results: Mutex::new(results),
+                health_checks: Default::default(),
             }
         }
 
@@ -1518,6 +1515,8 @@ mod tests {
         }
 
         async fn health_check(&self) -> Result<(), AppError> {
+            self.health_checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     }
@@ -1564,6 +1563,11 @@ mod tests {
         ));
         assert_eq!(assigned_mail_ids(&db, &proj.id).len(), 3);
         assert_eq!(*progress.lock().unwrap(), vec![(1, 3), (2, 3), (3, 3)]);
+        assert_eq!(
+            llm.health_checks.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "ヘルスチェックはバッチの開始時に 1 回だけ"
+        );
     }
 
     #[tokio::test]
@@ -1677,6 +1681,11 @@ mod tests {
             }
         ));
         assert_eq!(llm.remaining(), 0);
+        assert_eq!(
+            llm.health_checks.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "ヘルスチェックは開始と再開で 1 回ずつ"
+        );
         assert_eq!(
             assigned_mail_ids(&db, &proj.id).len(),
             2,
@@ -1996,6 +2005,7 @@ mod tests {
     /// 呼ばれたらキャンセルを要求し、応答を返さないスタブ（応答待ち中のキャンセル）。
     struct HangingLlm<'a> {
         batches: &'a ClassifyBatches,
+        hang_on_health_check: bool,
     }
 
     #[async_trait]
@@ -2013,6 +2023,10 @@ mod tests {
         }
 
         async fn health_check(&self) -> Result<(), AppError> {
+            if self.hang_on_health_check {
+                self.batches.cancel("acc1")?;
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
     }
@@ -2023,20 +2037,25 @@ mod tests {
         insert_batch_mails(&db.lock().unwrap());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
-        let llm = HangingLlm { batches: &batches };
+        for hang_on_health_check in [true, false] {
+            let llm = HangingLlm {
+                batches: &batches,
+                hang_on_health_check,
+            };
 
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}),
-        )
-        .await
-        .expect("応答を待たずに中断する")
-        .unwrap();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}),
+            )
+            .await
+            .expect("応答を待たずに中断する")
+            .unwrap();
 
-        assert!(matches!(
-            outcome,
-            ClassifyBatchOutcome::Cancelled { done: 0, total: 3 }
-        ));
+            assert!(matches!(
+                outcome,
+                ClassifyBatchOutcome::Cancelled { done: 0, total: 3 }
+            ));
+        }
     }
 
     #[tokio::test]
