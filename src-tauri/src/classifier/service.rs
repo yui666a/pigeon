@@ -8,7 +8,7 @@
 //! 確信度ポリシー（設計: docs/design/2026-04-13-phase2-ai-classification-design.md）
 //! はこのモジュールに集約する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use rusqlite::Connection;
@@ -85,7 +85,12 @@ impl PendingClassifications {
 /// `PendingClassifications` と同様プロセス内メモリのため、アプリ再起動で
 /// バッチは消える（揮発性）。
 #[derive(Default)]
-pub struct ClassifyBatches(Mutex<HashMap<String, BatchEntry>>);
+pub struct ClassifyBatches {
+    entries: Mutex<HashMap<String, BatchEntry>>,
+    /// 分類できずに飛ばしたメール ID（アカウント単位）。次のバッチで後ろへ回すために
+    /// バッチの破棄後も残す。キューの順序にしか使わないので永続化しない
+    skipped_mails: Mutex<HashMap<String, HashSet<String>>>,
+}
 
 struct BatchEntry {
     /// 開始時点の未分類メールIDスナップショット（date DESC）
@@ -94,8 +99,10 @@ struct BatchEntry {
     index: usize,
     /// ループ実行中（多重 invoke ガード。`SyncLocks` と同じ発想）
     running: bool,
-    /// キャンセル要求（ループが次のメール処理前に検知して中断）
+    /// キャンセル要求（ループが LLM の応答待ちの間も検知して中断）
     cancelled: bool,
+    /// このバッチで分類できずに飛ばした件数（承認待ちの停止をまたいで数える）
+    skipped: usize,
 }
 
 impl ClassifyBatches {
@@ -112,7 +119,7 @@ impl ClassifyBatches {
         account_id: &str,
         fetch_queue: impl FnOnce() -> Result<Vec<String>, AppError>,
     ) -> Result<Option<(Vec<String>, usize)>, AppError> {
-        let mut map = self.0.lock().map_err(AppError::lock_err)?;
+        let mut map = self.entries.lock().map_err(AppError::lock_err)?;
         if let Some(entry) = map.get_mut(account_id) {
             if entry.running {
                 return Ok(None);
@@ -121,7 +128,16 @@ impl ClassifyBatches {
             entry.cancelled = false;
             return Ok(Some((entry.queue.clone(), entry.index)));
         }
-        let queue = fetch_queue()?;
+        let mut queue = fetch_queue()?;
+        // 毎回失敗するメールが先頭に並ぶと、連続失敗での中断が続いて後ろに届かない
+        if let Some(skipped) = self
+            .skipped_mails
+            .lock()
+            .map_err(AppError::lock_err)?
+            .get(account_id)
+        {
+            queue.sort_by_key(|id| skipped.contains(id));
+        }
         map.insert(
             account_id.to_string(),
             BatchEntry {
@@ -129,14 +145,54 @@ impl ClassifyBatches {
                 index: 0,
                 running: true,
                 cancelled: false,
+                skipped: 0,
             },
         );
         Ok(Some((queue, 0)))
     }
 
     fn is_cancelled(&self, account_id: &str) -> Result<bool, AppError> {
-        let map = self.0.lock().map_err(AppError::lock_err)?;
+        let map = self.entries.lock().map_err(AppError::lock_err)?;
         Ok(map.get(account_id).is_some_and(|e| e.cancelled))
+    }
+
+    /// キャンセルされるまで待つ。LLM の応答待ち・再試行待ちと競わせる。
+    async fn wait_cancelled(&self, account_id: &str) {
+        while !matches!(self.is_cancelled(account_id), Ok(true)) {
+            tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+        }
+    }
+
+    /// 分類できずに飛ばすメールを記録する。
+    fn record_skip(&self, account_id: &str, mail_id: &str) -> Result<(), AppError> {
+        if let Some(entry) = self
+            .entries
+            .lock()
+            .map_err(AppError::lock_err)?
+            .get_mut(account_id)
+        {
+            entry.skipped += 1;
+        }
+        self.skipped_mails
+            .lock()
+            .map_err(AppError::lock_err)?
+            .entry(account_id.to_string())
+            .or_default()
+            .insert(mail_id.to_string());
+        Ok(())
+    }
+
+    /// 分類できたメールを、後ろへ回す対象から外す。
+    fn forget_skip(&self, account_id: &str, mail_id: &str) -> Result<(), AppError> {
+        if let Some(skipped) = self
+            .skipped_mails
+            .lock()
+            .map_err(AppError::lock_err)?
+            .get_mut(account_id)
+        {
+            skipped.remove(mail_id);
+        }
+        Ok(())
     }
 
     /// create 提案で停止する（再開位置を保存し running を下ろす）。
@@ -144,7 +200,7 @@ impl ClassifyBatches {
     /// 同じロックで行わないと、間に入ったキャンセルが停止に上書きされ、
     /// 次回の「分類する」で破棄したはずのスナップショットから再開してしまう。
     fn pause(&self, account_id: &str, index: usize) -> Result<bool, AppError> {
-        let mut map = self.0.lock().map_err(AppError::lock_err)?;
+        let mut map = self.entries.lock().map_err(AppError::lock_err)?;
         match map.get_mut(account_id) {
             Some(entry) if entry.cancelled => {
                 map.remove(account_id);
@@ -160,25 +216,25 @@ impl ClassifyBatches {
     }
 
     /// バッチを破棄する（完了・キャンセル・エラーの全終端で呼ぶ）。
-    fn finish(&self, account_id: &str) -> Result<(), AppError> {
-        let mut map = self.0.lock().map_err(AppError::lock_err)?;
-        map.remove(account_id);
-        Ok(())
+    /// 破棄したバッチが飛ばした件数を返す。
+    fn finish(&self, account_id: &str) -> Result<usize, AppError> {
+        let mut map = self.entries.lock().map_err(AppError::lock_err)?;
+        Ok(map.remove(account_id).map_or(0, |entry| entry.skipped))
     }
 
     /// 実行中のまま抜けた（panic・Future の破棄）バッチを破棄する。
     /// pause 済み（running=false）と finish 済み（エントリなし）には何もしない。
     fn abandon_if_running(&self, account_id: &str) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if map.get(account_id).is_some_and(|e| e.running) {
             map.remove(account_id);
         }
     }
 
-    /// キャンセル要求。実行中ならフラグのみ立て（ループが次のメール処理前に
+    /// キャンセル要求。実行中ならフラグのみ立て（ループが LLM の応答待ちの間も
     /// 検知して中断）、停止中（承認待ち）ならバッチを即破棄する。
     pub fn cancel(&self, account_id: &str) -> Result<(), AppError> {
-        let mut map = self.0.lock().map_err(AppError::lock_err)?;
+        let mut map = self.entries.lock().map_err(AppError::lock_err)?;
         match map.get_mut(account_id) {
             Some(entry) if entry.running => entry.cancelled = true,
             Some(_) => {
@@ -196,7 +252,7 @@ impl ClassifyBatches {
 /// - 高確信度の assign は自動割り当てして次のメールへ
 /// - create 提案が出たらそこで停止し、pending 登録済みの提案を返す
 ///   （承認/却下後に再度呼ぶと、次のメールから続行する）
-/// - `ClassifyBatches::cancel` が呼ばれていたら次のメール処理前に中断する
+/// - `ClassifyBatches::cancel` が呼ばれたら、LLM の応答待ち・再試行待ちの途中でも中断する
 ///
 /// 1 件分の処理は `classify_one` に委譲するため、LLM 呼び出し中に DB ロックを
 /// 保持しない方針もそのまま維持される（`ClassifyBatches` のロックも
@@ -242,13 +298,44 @@ pub async fn classify_batch(
 
     let total = queue.len();
     let mut index = start;
+    let mut consecutive_skips = 0;
     while index < queue.len() {
         if batches.is_cancelled(account_id)? {
             batches.finish(account_id)?;
             return Ok(ClassifyBatchOutcome::Cancelled { done: index, total });
         }
-        let response = match classify_one(db, classifier, pending, &queue[index]).await {
+        // classify_one は await をまたいで DB ロックを持たず、書き込みは応答の後に
+        // 1 回だけなので、待ちの途中で落としても中途半端な状態は残らない
+        let classified = tokio::select! {
+            biased;
+            classified = classify_one(db, classifier, pending, &queue[index]) => classified,
+            () = batches.wait_cancelled(account_id) => {
+                batches.finish(account_id)?;
+                return Ok(ClassifyBatchOutcome::Cancelled { done: index, total });
+            }
+        };
+        let response = match classified {
             Ok(response) => response,
+            // 再試行しても通らない一時的な失敗と、壊れた応答は、その 1 通だけ未分類のまま
+            // 飛ばす。中断するのはヘルスチェックの失敗など、続けても通らない失敗だけ
+            // 続けて失敗するなら、その 1 通の問題ではなく（クォータ切れ・モデルの設定など）
+            // 全件を黙って飛ばすことになるので止めて知らせる
+            Err(e @ (AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_))) => {
+                consecutive_skips += 1;
+                batches.record_skip(account_id, &queue[index])?;
+                eprintln!("[warn] メール {} の分類を飛ばします: {e}", queue[index]);
+                index += 1;
+                if consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
+                    let skipped = batches.finish(account_id)?;
+                    return Err(AppError::ClassificationAborted {
+                        processed: index - skipped,
+                        skipped,
+                        reason: e.to_string(),
+                    });
+                }
+                on_progress(index, total, None);
+                continue;
+            }
             // スナップショット後に削除されたメールは飛ばす（バッチ全体は続ける）
             Err(AppError::MailNotFound(_)) => {
                 index += 1;
@@ -262,6 +349,8 @@ pub async fn classify_batch(
                 return Err(e);
             }
         };
+        consecutive_skips = 0;
+        batches.forget_skip(account_id, &queue[index])?;
         index += 1;
         // 案件へ確定割り当て（Assign）されたメールのみ、未分類一覧から消せるよう
         // ID を渡す。確信度不足で Unclassified に落ちた場合や Create 提案は None
@@ -283,9 +372,30 @@ pub async fn classify_batch(
         }
     }
 
-    batches.finish(account_id)?;
-    Ok(ClassifyBatchOutcome::Completed { done: index, total })
+    let skipped = batches.finish(account_id)?;
+    Ok(ClassifyBatchOutcome::Completed {
+        done: index,
+        total,
+        skipped,
+    })
 }
+
+/// LLM の一時的な失敗（レート制限・混雑・タイムアウト）を再試行する間隔。
+/// 回数はこの長さ。テストでは待たない。
+#[cfg(not(test))]
+const RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(8),
+];
+#[cfg(test)]
+const RETRY_DELAYS: [std::time::Duration; 2] = [std::time::Duration::ZERO; 2];
+
+/// LLM の応答待ちの間にキャンセルを確かめる間隔。
+const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 一括分類で、一時的な失敗・壊れた応答の 1 通を飛ばし続けてよい連続数。
+/// これに達したら一括分類を止めてエラーを返す。
+const MAX_CONSECUTIVE_SKIPS: usize = 3;
 
 /// メール1通を分類するユースケース一式。
 ///
@@ -326,9 +436,22 @@ pub async fn classify_one(
 
     // --- 2. LLM 実行（ロック外） ---
     classifier.health_check().await?;
-    let raw = classifier
-        .classify(&mail_summary, &project_summaries, &corrections)
-        .await?;
+    let mut delays = RETRY_DELAYS.iter();
+    let raw = loop {
+        match classifier
+            .classify(&mail_summary, &project_summaries, &corrections)
+            .await
+        {
+            Err(AppError::LlmTransient(e)) => match delays.next() {
+                Some(delay) => {
+                    eprintln!("[warn] LLM の一時的な失敗のため再試行します: {e}");
+                    tokio::time::sleep(*delay).await;
+                }
+                None => return Err(AppError::LlmTransient(e)),
+            },
+            other => break other?,
+        }
+    };
 
     // --- 3. 確信度ゲート + 永続化（ロック内） ---
     let model_id = classifier.model_id();
@@ -425,10 +548,9 @@ fn unclassified_with_reason(reason: String, confidence: f64) -> ClassifyResult {
 /// - Unclassified: 何も永続化しない
 /// AI の判断を1件記録する。
 ///
-/// `persisted` は「確信度ゲートを通過して割り当てが確定する見込みか」を表す。
-/// assign かつ確信度が閾値以上のときだけ true。案件の帰属検証で後から
-/// Unclassified に正規化されうるが、その場合も「AI は assign を高確信で
-/// 選んだ」という事実は分析上残す価値があるため、ここでは true にする。
+/// `persisted` は割り当てを実際に書いたか（訂正率の分母になる）。呼び出し側が
+/// 書き込みの結果から渡す。帰属検証で未分類に戻した assign も、AI が選んだ
+/// action と確信度は残るので分析には使える。
 ///
 /// 記録の失敗は分類本体を巻き添えにしない。観測のためのログが、分類という
 /// 主目的を壊してはならない。
@@ -437,6 +559,7 @@ fn log_judgement(
     mail_id: &str,
     result: &ClassifyResult,
     model: Option<&str>,
+    persisted: bool,
 ) -> Result<(), AppError> {
     let account_id = match mails::get_mail_by_id(conn, mail_id) {
         Ok(mail) => mail.account_id,
@@ -444,18 +567,18 @@ fn log_judgement(
         Err(_) => return Ok(()),
     };
 
-    let (action, project_id, proposed_name, persisted) = match &result.action {
-        ClassifyAction::Assign { project_id } => (
-            "assign",
-            Some(project_id.as_str()),
-            None,
-            result.confidence >= CONFIDENCE_UNCERTAIN,
-        ),
+    let (action, project_id, proposed_name) = match &result.action {
+        ClassifyAction::Assign { project_id } => ("assign", Some(project_id.as_str()), None),
         ClassifyAction::Create { project_name, .. } => {
-            ("create", None, Some(project_name.as_str()), false)
+            ("create", None, Some(project_name.as_str()))
         }
-        ClassifyAction::Unclassified => ("unclassified", None, None, false),
+        ClassifyAction::Unclassified => ("unclassified", None, None),
     };
+    // LLM が存在しない・他アカウントの案件 ID を返すことがある。外部キーで記録ごと
+    // 落ちないよう案件 ID は空にし、判断（action と確信度）だけ残す
+    let project_id = project_id.filter(|id| {
+        projects::get_project(conn, id).is_ok_and(|project| project.account_id == account_id)
+    });
 
     // 案件パスは提案時点のスナップショット。案件が後で改名・削除されても
     // 「どこへ入れようとしたか」の意味を保つ
@@ -497,10 +620,15 @@ pub fn apply_result(
     if !assignments::is_unclassified(conn, mail_id)? {
         return Ok(not_classifiable(result.confidence));
     }
-    log_judgement(conn, mail_id, &result, model)?;
+    let gated_assign = matches!(result.action, ClassifyAction::Assign { .. })
+        && result.confidence >= CONFIDENCE_UNCERTAIN;
+    if !gated_assign {
+        log_judgement(conn, mail_id, &result, model, false)?;
+    }
     match result.action {
         ClassifyAction::Assign { ref project_id } if result.confidence >= CONFIDENCE_UNCERTAIN => {
             if !is_assignable_project(conn, mail_id, project_id)? {
+                log_judgement(conn, mail_id, &result, model, false)?;
                 return Ok(unclassified_with_reason(
                     format!(
                         "候補の案件 {project_id} がこのアカウントに存在しないため未分類のままにします。{}",
@@ -509,7 +637,10 @@ pub fn apply_result(
                     result.confidence,
                 ));
             }
-            assignments::assign_mail(conn, mail_id, project_id, "ai", Some(result.confidence))?;
+            let written =
+                assignments::assign_mail(conn, mail_id, project_id, "ai", Some(result.confidence));
+            log_judgement(conn, mail_id, &result, model, written.is_ok())?;
+            written?;
             pending.remove(mail_id)?;
             Ok(result)
         }
@@ -712,6 +843,37 @@ mod tests {
             .unwrap();
         assert_eq!(pid.as_deref(), Some(proj.id.as_str()));
         assert_eq!(model.as_deref(), Some("gemini_vertex:gemini-3.5-flash"));
+    }
+
+    #[test]
+    fn test_apply_result_logs_assign_to_missing_project_as_not_persisted() {
+        // 帰属チェックで未分類に戻した assign は割り当てを書いていない。
+        // persisted=1 にすると訂正率の分母に「訂正されなかった割り当て」として数えられる
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+
+        apply_result(&conn, &pending, "m1", assign_result("ghost", 0.95), None).unwrap();
+
+        assert_eq!(log_rows(&conn), vec![("assign".into(), 0.95, 0)]);
+    }
+
+    #[test]
+    fn test_apply_result_logs_judgement_even_when_assignment_write_fails() {
+        let conn = setup_db();
+        let pending = PendingClassifications::new();
+        insert_test_mail(&conn, "m1", "Subject");
+        let proj = insert_project(&conn, "Proj");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_assign BEFORE INSERT ON mail_project_assignments
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+
+        let res = apply_result(&conn, &pending, "m1", assign_result(&proj.id, 0.95), None);
+
+        assert!(res.is_err());
+        assert_eq!(log_rows(&conn), vec![("assign".into(), 0.95, 0)]);
     }
 
     /// create / unclassified は mail_project_assignments に行を作らないため、
@@ -1103,6 +1265,18 @@ mod tests {
                 .is_empty(),
             "他アカウントの案件には割り当てない"
         );
+        let logged: (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT project_id, project_path, persisted FROM classification_log",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            logged,
+            (None, None, 0),
+            "他アカウントの案件をログに残さない"
+        );
     }
 
     // --- apply_result: 新規案件提案のサニタイズ ---
@@ -1382,7 +1556,11 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+            ClassifyBatchOutcome::Completed {
+                done: 3,
+                total: 3,
+                skipped: 0
+            }
         ));
         assert_eq!(assigned_mail_ids(&db, &proj.id).len(), 3);
         assert_eq!(*progress.lock().unwrap(), vec![(1, 3), (2, 3), (3, 3)]);
@@ -1492,7 +1670,11 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+            ClassifyBatchOutcome::Completed {
+                done: 3,
+                total: 3,
+                skipped: 0
+            }
         ));
         assert_eq!(llm.remaining(), 0);
         assert_eq!(
@@ -1538,7 +1720,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             outcome,
-            ClassifyBatchOutcome::Completed { done: 2, total: 2 }
+            ClassifyBatchOutcome::Completed {
+                done: 2,
+                total: 2,
+                skipped: 0
+            }
         ));
     }
 
@@ -1576,7 +1762,280 @@ mod tests {
             .unwrap();
         assert!(matches!(
             outcome,
-            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+            ClassifyBatchOutcome::Completed {
+                done: 3,
+                total: 3,
+                skipped: 0
+            }
+        ));
+    }
+
+    /// 呼び出しごとに用意した応答（一時的な失敗を含む）を順に返すスタブ。
+    struct FlakyLlm {
+        responses: Mutex<Vec<Result<ClassifyResult, AppError>>>,
+    }
+
+    impl FlakyLlm {
+        fn new(responses: Vec<Result<ClassifyResult, AppError>>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+            }
+        }
+
+        fn remaining(&self) -> usize {
+            self.responses.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl TextGenerator for FlakyLlm {
+        async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
+            let next = self.responses.lock().unwrap().remove(0)?;
+            serde_json::to_string(&next).map_err(|e| AppError::Classifier(e.to_string()))
+        }
+    }
+
+    #[async_trait]
+    impl LlmClassifier for FlakyLlm {
+        fn model_id(&self) -> String {
+            "stub:test".into()
+        }
+
+        async fn health_check(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn transient() -> Result<ClassifyResult, AppError> {
+        Err(AppError::LlmTransient("429".into()))
+    }
+
+    #[tokio::test]
+    async fn test_classify_one_retries_transient_failure() {
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_test_mail(&conn, "m1", "Subject");
+            insert_project(&conn, "Proj")
+        };
+        let llm = FlakyLlm::new(vec![transient(), Ok(assign_result(&proj.id, 0.9))]);
+
+        classify_one(&db, &llm, &pending, "m1").await.unwrap();
+
+        assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_skips_mail_that_keeps_failing_transiently() {
+        // 一時的な失敗が続いた 1 通は未分類のまま飛ばし、バッチ全体は破棄しない
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+            insert_project(&conn, "Proj")
+        };
+        let mut responses: Vec<_> = (0..=RETRY_DELAYS.len()).map(|_| transient()).collect();
+        responses.push(Err(AppError::InvalidLlmResponse("空の応答".into())));
+        responses.push(Ok(assign_result(&proj.id, 0.9)));
+        let llm = FlakyLlm::new(responses);
+
+        let outcome = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Completed {
+                done: 3,
+                total: 3,
+                skipped: 2
+            }
+        ));
+        assert_eq!(llm.remaining(), 0);
+        assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m3".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_aborts_when_failures_continue() {
+        // クォータ切れや決定的な途中切れで全件を黙って飛ばさない
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        {
+            let conn = db.lock().unwrap();
+            for i in 0..(MAX_CONSECUTIVE_SKIPS + 2) {
+                let mail = crate::test_helpers::make_mail(
+                    &format!("m{i}"),
+                    &format!("<m{i}@ex.com>"),
+                    "Subject",
+                    &format!("2026-07-13T{:02}:00:00", 10 + i),
+                );
+                crate::db::mails::insert_mail(&conn, &mail).unwrap();
+            }
+        }
+        let mut responses = vec![Ok(unclassified_result())];
+        responses.extend(
+            (0..MAX_CONSECUTIVE_SKIPS + 1)
+                .map(|_| Err(AppError::InvalidLlmResponse("途中切れ".into()))),
+        );
+        let llm = FlakyLlm::new(responses);
+
+        let err = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "1通を処理し、3通は分類できませんでした。連続して失敗したため中断しました"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("途中切れ"),
+            "中断の理由も伝える: {message}"
+        );
+        assert_eq!(
+            llm.remaining(),
+            1,
+            "続けて {MAX_CONSECUTIVE_SKIPS} 通失敗したら止める"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_moves_skipped_mails_to_the_back_next_time() {
+        // 毎回失敗するメールが先頭に並んでいても、次の実行では後ろのメールに届く
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn); // m1 → m2 → m3
+            let mail = crate::test_helpers::make_mail(
+                "m4",
+                "<m4@ex.com>",
+                "Subject",
+                "2026-07-13T09:00:00",
+            );
+            crate::db::mails::insert_mail(&conn, &mail).unwrap();
+            insert_project(&conn, "Proj")
+        };
+        let broken = || Err(AppError::InvalidLlmResponse("途中切れ".into()));
+        let llm = FlakyLlm::new(vec![broken(), broken(), broken()]);
+        assert!(
+            classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+                .await
+                .is_err()
+        );
+
+        let llm = FlakyLlm::new(vec![
+            Ok(assign_result(&proj.id, 0.9)),
+            broken(),
+            broken(),
+            broken(),
+        ]);
+        let _ = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}).await;
+
+        assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m4".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_restores_order_of_mail_that_succeeded_after_skip() {
+        // 一度飛ばしたメールも、分類できたら後ろへ回し続けない
+        let db = Mutex::new(setup_db());
+        insert_batch_mails(&db.lock().unwrap()); // m1 → m2 → m3
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        batches.record_skip("acc1", "m1").unwrap();
+        let llm = SeqLlm::new(vec![unclassified_result(); 3]);
+
+        classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        let (queue, _) = batches
+            .try_begin("acc1", || Ok(vec!["m1".into(), "m2".into(), "m3".into()]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue, ["m1", "m2", "m3"]);
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_counts_skips_across_pause() {
+        let db = Mutex::new(setup_db());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let proj = {
+            let conn = db.lock().unwrap();
+            insert_batch_mails(&conn);
+            insert_project(&conn, "Proj")
+        };
+        let llm = FlakyLlm::new(vec![
+            Err(AppError::InvalidLlmResponse("空の応答".into())),
+            Ok(create_result()),
+            Ok(assign_result(&proj.id, 0.9)),
+        ]);
+
+        let first = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(matches!(first, ClassifyBatchOutcome::Paused { .. }));
+        let second = classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {})
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            second,
+            ClassifyBatchOutcome::Completed { skipped: 1, .. }
+        ));
+    }
+
+    /// 呼ばれたらキャンセルを要求し、応答を返さないスタブ（応答待ち中のキャンセル）。
+    struct HangingLlm<'a> {
+        batches: &'a ClassifyBatches,
+    }
+
+    #[async_trait]
+    impl TextGenerator for HangingLlm<'_> {
+        async fn generate_text(&self, _s: &str, _u: &str) -> Result<String, AppError> {
+            self.batches.cancel("acc1")?;
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait]
+    impl LlmClassifier for HangingLlm<'_> {
+        fn model_id(&self) -> String {
+            "stub:test".into()
+        }
+
+        async fn health_check(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_classify_batch_cancel_interrupts_waiting_for_llm() {
+        let db = Mutex::new(setup_db());
+        insert_batch_mails(&db.lock().unwrap());
+        let pending = PendingClassifications::new();
+        let batches = ClassifyBatches::new();
+        let llm = HangingLlm { batches: &batches };
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            classify_batch(&db, &llm, &pending, &batches, "acc1", |_, _, _| {}),
+        )
+        .await
+        .expect("応答を待たずに中断する")
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            ClassifyBatchOutcome::Cancelled { done: 0, total: 3 }
         ));
     }
 
@@ -1602,7 +2061,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             outcome,
-            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+            ClassifyBatchOutcome::Completed {
+                done: 3,
+                total: 3,
+                skipped: 0
+            }
         ));
     }
 
@@ -1699,7 +2162,11 @@ mod tests {
 
         assert!(matches!(
             outcome,
-            ClassifyBatchOutcome::Completed { done: 3, total: 3 }
+            ClassifyBatchOutcome::Completed {
+                done: 3,
+                total: 3,
+                skipped: 0
+            }
         ));
         assert_eq!(llm.remaining(), 0, "LLM は m3 の 1 回だけ呼ぶ");
         assert_eq!(

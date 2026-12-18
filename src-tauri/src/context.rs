@@ -153,6 +153,13 @@ impl<'a> Ctx<'a> {
             .get()
     }
 
+    /// 開かずに済むときだけ SecureStore を返す。秘密が無くても結果を返せる参照系の
+    /// use case が、初期化（数十秒・キーチェーンの許可待ち）を待たないために使う。
+    pub fn secure_store_if_initialized(&self) -> Option<&SecureStore> {
+        self.secure_store
+            .or_else(|| self.secure_store_state?.get_if_initialized())
+    }
+
     /// DbState への参照。`with_conn` で足りない、
     /// 接続ロックを跨いで await する service 関数（delete/archive 等）に渡す。
     pub fn db(&self) -> &DbState {

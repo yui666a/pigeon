@@ -9,44 +9,10 @@ use crate::db::settings;
 use crate::error::AppError;
 use crate::models::settings::LlmSettings;
 use crate::secure_store::SecureStore;
+use crate::state::DbState;
 
 pub(crate) const CLAUDE_API_KEY: &str = "claude_api_key";
 pub(crate) const VERTEX_SA_JSON: &str = "vertex_sa_json";
-
-/// SecureStore に非空の値が保存されているかを返す。
-fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
-    Ok(store
-        .get(key)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false))
-}
-
-/// 保存済みの LLM 設定を既定値込みで読む。設定画面の表示と分類器の構築が
-/// 同じ値を使うよう、既定値はここだけに書く。キー名は `store_llm_settings` の書き込みと
-/// 対になり、往復のテストが全項目の一致を確かめる。
-pub(crate) fn load_llm_settings(
-    conn: &Connection,
-    store: &SecureStore,
-) -> Result<LlmSettings, AppError> {
-    Ok(LlmSettings {
-        provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
-        ollama_endpoint: settings::get_or_default(
-            conn,
-            "ollama_endpoint",
-            "http://localhost:11434",
-        )?,
-        ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
-        claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
-        claude_api_key_set: secret_is_set(store, CLAUDE_API_KEY)?,
-        vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
-        vertex_location: settings::get_or_default(conn, "vertex_location", "global")?,
-        vertex_model: settings::get_or_default(conn, "vertex_model", "claude-haiku-5-5")?,
-        vertex_sa_json_set: secret_is_set(store, VERTEX_SA_JSON)?,
-        gemini_model: settings::get_or_default(conn, "gemini_model", "gemini-3.5-flash")?,
-        embedding_model: settings::get_or_default(conn, "embedding_model", "bge-m3")?,
-    })
-}
 
 /// Classifier を構築するための画面/設定由来のパラメータ束。
 ///
@@ -72,16 +38,22 @@ pub struct ClassifierParams<'a> {
 
 /// 保存済み設定からプロバイダを判定し、対応する Classifier を構築する。
 /// フォールバックはしない（設定と実挙動を一致させるため）。
+///
+/// `Connection` ではなく `DbState` を受けるのは、呼び出し側が DB ロックを保持したまま
+/// SecureStore を読むのを型で防ぐため（ADR 0006 決定 3）。ほかの秘密の書き込み中は
+/// SecureStore の読み出しが Stronghold の再暗号化（数十秒）を待つ。
 pub fn build_classifier(
-    conn: &Connection,
+    db: &DbState,
     secure_store: &SecureStore,
 ) -> Result<Box<dyn LlmClassifier>, AppError> {
-    let saved = load_llm_settings(conn, secure_store)?;
-    let ollama_num_ctx = settings::get_u32_or(
-        conn,
-        "ollama_num_ctx",
-        crate::classifier::ollama::DEFAULT_NUM_CTX,
-    )?;
+    let (saved, ollama_num_ctx) = db.with_conn(|conn| {
+        let num_ctx = settings::get_u32_or(
+            conn,
+            "ollama_num_ctx",
+            crate::classifier::ollama::DEFAULT_NUM_CTX,
+        )?;
+        Ok((read_saved_settings(conn)?, num_ctx))
+    })?;
     // 保存済み設定からの構築では、秘密情報は常に SecureStore を参照する（None を渡す）。
     build_classifier_from_params(
         &ClassifierParams {
@@ -99,6 +71,56 @@ pub fn build_classifier(
         },
         secure_store,
     )
+}
+
+/// SecureStore に非空の値が保存されているかを返す。
+fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
+    Ok(store
+        .get(key)?
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false))
+}
+
+/// 保存済みの LLM 設定を既定値込みで読む。設定画面の表示と分類器の構築が
+/// 同じ値を使うよう、既定値はここだけに書く。キー名は `store_llm_settings` の書き込みと
+/// 対になり、往復のテストが全項目の一致を確かめる。
+///
+/// DB ロックの中で呼ぶので SecureStore は読まず、`*_set` は false のまま返す
+/// （ADR 0006 決定 3）。登録の有無も要るなら `load_llm_settings` を使う。
+fn read_saved_settings(conn: &Connection) -> Result<LlmSettings, AppError> {
+    Ok(LlmSettings {
+        provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
+        ollama_endpoint: settings::get_or_default(
+            conn,
+            "ollama_endpoint",
+            "http://localhost:11434",
+        )?,
+        ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
+        claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
+        claude_api_key_set: false,
+        vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
+        vertex_location: settings::get_or_default(conn, "vertex_location", "global")?,
+        vertex_model: settings::get_or_default(conn, "vertex_model", "claude-haiku-5-5")?,
+        vertex_sa_json_set: false,
+        gemini_model: settings::get_or_default(conn, "gemini_model", "gemini-3.5-flash")?,
+        embedding_model: settings::get_or_default(conn, "embedding_model", "bge-m3")?,
+    })
+}
+
+/// 設定画面に出す LLM 設定。秘密情報は本体ではなく登録の有無だけを返す。
+pub(crate) fn load_llm_settings(
+    db: &DbState,
+    store: &SecureStore,
+) -> Result<LlmSettings, AppError> {
+    // SecureStore の読み出しは DB ロックの外で済ませる（ADR 0006 決定 3）
+    let claude_api_key_set = secret_is_set(store, CLAUDE_API_KEY)?;
+    let vertex_sa_json_set = secret_is_set(store, VERTEX_SA_JSON)?;
+    Ok(LlmSettings {
+        claude_api_key_set,
+        vertex_sa_json_set,
+        ..db.with_conn(read_saved_settings)?
+    })
 }
 
 /// 明示的に渡されたパラメータから Classifier を構築する（保存済み設定に依存しない）。
@@ -185,35 +207,61 @@ mod tests {
     use super::*;
     use crate::db::migrations::run_migrations;
 
-    fn setup() -> (Connection, SecureStore) {
+    fn setup() -> (DbState, SecureStore) {
         crate::db::vec_ext::register();
         let conn = Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
         // InMemory SecureStore は実 Stronghold のスナップショット I/O（1 回 55 秒）を
         // 回避する。秘密の保存/取得のみを検証するテストでは実 Stronghold は不要。
         let store = SecureStore::in_memory();
-        (conn, store)
+        (DbState(std::sync::Mutex::new(conn)), store)
+    }
+
+    fn set(db: &DbState, key: &str, value: &str) {
+        db.with_conn(|conn| settings::set(conn, key, value))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_db_lock_is_free_while_waiting_for_the_secure_store() {
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude");
+        store.insert(CLAUDE_API_KEY, b"sk-ant-xxx").unwrap();
+
+        // 別の秘密の書き込み中を再現する（本番では再暗号化のあいだ数十秒ロックされる）
+        let busy_store = store.as_in_memory().unwrap().lock_for_test();
+        std::thread::scope(|scope| {
+            let building = scope.spawn(|| build_classifier(&db, &store).map(|_| ()));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let waiting = !building.is_finished();
+            let db_is_free = db.0.try_lock().is_ok();
+            // 先に放さないと、assert の失敗時に scope が待機中のスレッドの終了を待ち続ける
+            drop(busy_store);
+            building.join().unwrap().unwrap();
+            assert!(waiting, "秘密の読み出しで待っている");
+            assert!(db_is_free, "待っているあいだ DB ロックを保持しない");
+        });
     }
 
     #[test]
     fn test_default_provider_is_ollama() {
-        let (conn, store) = setup();
+        let (db, store) = setup();
         // llm_provider 未設定 → ollama として構築でき、エラーにならない
-        assert!(build_classifier(&conn, &store).is_ok());
+        assert!(build_classifier(&db, &store).is_ok());
     }
 
     #[test]
     fn test_saved_remote_ollama_endpoint_builds_cloud_classifier() {
-        let (conn, store) = setup();
-        settings::set(&conn, "ollama_endpoint", "http://192.168.1.10:11434").unwrap();
-        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
+        let (db, store) = setup();
+        set(&db, "ollama_endpoint", "http://192.168.1.10:11434");
+        assert!(build_classifier(&db, &store).unwrap().is_cloud());
     }
 
     #[test]
     fn test_claude_without_key_errs_missing_api_key() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "claude").unwrap();
-        let err = match build_classifier(&conn, &store) {
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude");
+        let err = match build_classifier(&db, &store) {
             Err(e) => e,
             Ok(_) => panic!("expected MissingApiKey error"),
         };
@@ -222,20 +270,20 @@ mod tests {
 
     #[test]
     fn test_claude_with_key_builds() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "claude").unwrap();
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude");
         store.insert("claude_api_key", b"sk-ant-xxx").unwrap();
-        let classifier = build_classifier(&conn, &store).unwrap();
+        let classifier = build_classifier(&db, &store).unwrap();
         // ローカル判定を持たない生成器は既定でクラウド（ADR 0002 フェイルクローズ）
         assert!(classifier.is_cloud());
     }
 
     #[test]
     fn test_claude_with_empty_key_errs() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "claude").unwrap();
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude");
         store.insert("claude_api_key", b"   ").unwrap();
-        let err = match build_classifier(&conn, &store) {
+        let err = match build_classifier(&db, &store) {
             Err(e) => e,
             Ok(_) => panic!("expected MissingApiKey error"),
         };
@@ -244,9 +292,9 @@ mod tests {
 
     #[test]
     fn test_openai_errs_unsupported() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "openai").unwrap();
-        let err = match build_classifier(&conn, &store) {
+        let (db, store) = setup();
+        set(&db, "llm_provider", "openai");
+        let err = match build_classifier(&db, &store) {
             Err(e) => e,
             Ok(_) => panic!("expected UnsupportedProvider error"),
         };
@@ -255,17 +303,17 @@ mod tests {
 
     #[test]
     fn test_unset_vertex_model_builds_with_the_default_shown_in_settings() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "claude_vertex").unwrap();
-        settings::set(&conn, "vertex_project_id", "proj").unwrap();
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude_vertex");
+        set(&db, "vertex_project_id", "proj");
         store
             .insert(VERTEX_SA_JSON, test_sa_json().as_bytes())
             .unwrap();
 
-        let shown = load_llm_settings(&conn, &store).unwrap().vertex_model;
+        let shown = load_llm_settings(&db, &store).unwrap().vertex_model;
 
         assert_eq!(
-            build_classifier(&conn, &store).unwrap().model_id(),
+            build_classifier(&db, &store).unwrap().model_id(),
             format!("vertex:{shown}")
         );
     }
@@ -422,13 +470,13 @@ mod tests {
 
     #[test]
     fn test_build_classifier_vertex_from_stored_settings() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "claude_vertex").unwrap();
-        settings::set(&conn, "vertex_project_id", "test-project").unwrap();
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude_vertex");
+        set(&db, "vertex_project_id", "test-project");
         store
             .insert("vertex_sa_json", test_sa_json().as_bytes())
             .unwrap();
-        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
+        assert!(build_classifier(&db, &store).unwrap().is_cloud());
     }
 
     // --- gemini_vertex（SA/project/location は claude_vertex と共通、モデルのみ別）---
@@ -475,12 +523,12 @@ mod tests {
 
     #[test]
     fn test_build_classifier_gemini_from_stored_settings() {
-        let (conn, store) = setup();
-        settings::set(&conn, "llm_provider", "gemini_vertex").unwrap();
-        settings::set(&conn, "vertex_project_id", "test-project").unwrap();
+        let (db, store) = setup();
+        set(&db, "llm_provider", "gemini_vertex");
+        set(&db, "vertex_project_id", "test-project");
         store
             .insert("vertex_sa_json", test_sa_json().as_bytes())
             .unwrap();
-        assert!(build_classifier(&conn, &store).unwrap().is_cloud());
+        assert!(build_classifier(&db, &store).unwrap().is_cloud());
     }
 }

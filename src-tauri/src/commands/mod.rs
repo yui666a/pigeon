@@ -1,6 +1,7 @@
 pub mod account_commands;
 pub mod attachment_commands;
 pub mod auth_commands;
+pub(crate) mod blocking;
 pub mod bulk_commands;
 pub mod classify_commands;
 pub mod directory_commands;

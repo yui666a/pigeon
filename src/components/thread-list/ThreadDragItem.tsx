@@ -1,5 +1,6 @@
 import { memo } from "react";
 import type { Thread } from "../../types/mail";
+import { activateOnKey } from "../../utils/activateOnKey";
 import { useMailDrag } from "../../hooks/useMailDrag";
 import { formatShortDate } from "../../utils/date";
 import { threadBackgroundClass } from "../../utils/threadStyle";
@@ -36,6 +37,9 @@ export const ThreadDragItem = memo(function ThreadDragItem({
 
   return (
     <div
+      role="button"
+      tabIndex={0}
+      onKeyDown={activateOnKey(onClick)}
       onMouseDown={onMouseDown}
       className={`flex w-full cursor-pointer items-start gap-2 border-t px-4 py-2 text-left hover:bg-gray-50 ${bgClass}`}
     >

@@ -68,9 +68,7 @@ pub async fn rescan_project_directory(
     secure_store: State<'_, SecureStoreState>,
     project_id: String,
 ) -> Result<RescanOutcome, AppError> {
-    // SecureStore の解決は DB ロックを取る前に済ませる（ADR 0006 決定 3）
-    let secure_store = secure_store.get()?;
-    let classifier = db.with_conn(|conn| build_classifier(conn, secure_store))?;
+    let classifier = build_classifier(&db, secure_store.get()?)?;
     project_context::rescan_project(&db.0, classifier.as_ref(), &project_id).await
 }
 

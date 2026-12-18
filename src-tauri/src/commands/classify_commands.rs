@@ -32,7 +32,7 @@ pub async fn classify_mail(
     mail_id: String,
 ) -> Result<ClassifyResponse, AppError> {
     let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks);
-    let classifier = ctx.with_conn(|conn| build_classifier(conn, ctx.secure_store()?))?;
+    let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
     service::classify_one(&db.0, classifier.as_ref(), ctx.pending(), &mail_id).await
 }
 
@@ -70,7 +70,7 @@ pub async fn classify_batch(
 }
 
 /// 実行中/承認待ちのバッチ分類を中止する。
-/// 実行中ならフラグを立てて次のメール処理前に中断させ、
+/// 実行中ならフラグを立てて（LLM の応答待ちの途中でも）中断させ、
 /// 承認待ちで停止中ならバッチを即破棄する。
 #[tauri::command]
 pub fn cancel_classification(
@@ -251,9 +251,7 @@ pub async fn suggest_project_from_mails(
     })?;
 
     // --- LLM 実行（ロック外） ---
-    // SecureStore の解決は DB ロックを取る前に済ませる（ADR 0006 決定 3）
-    let secure_store = secure_store.get()?;
-    let classifier = db.with_conn(|conn| build_classifier(conn, secure_store))?;
+    let classifier = build_classifier(&db, secure_store.get()?)?;
     classifier.health_check().await?;
     service::suggest_project_name(classifier.as_ref(), &summaries).await
 }

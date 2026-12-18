@@ -681,6 +681,14 @@ impl InMemoryStore {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// 書き込み中でほかの操作が待たされる状態を作る（ロックの取り方の検証用）。
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<u8>>> {
+        self.map.lock().unwrap()
+    }
+
     /// flush が呼ばれた回数。終了時の flush 配線が外れていないことの検証用。
     pub fn flush_count(&self) -> usize {
         self.flush_count.load(std::sync::atomic::Ordering::SeqCst)

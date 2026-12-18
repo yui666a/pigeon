@@ -17,7 +17,8 @@ use crate::usecase::{Registry, Risk, UseCase};
 pub struct GetAccountsInput {}
 
 /// 登録済みアカウント一覧（読み取り）。
-/// OAuth アカウントは SecureStore にトークンが無ければ `needs_reauth` を立てる。
+/// OAuth アカウントは SecureStore にトークンが無ければ `needs_reauth` を立てる
+/// （SecureStore が初期化済みのときだけ。一覧のために初期化はしない）。
 pub struct GetAccountsUseCase;
 
 #[async_trait::async_trait]
@@ -32,7 +33,11 @@ impl UseCase for GetAccountsUseCase {
     }
     async fn run(&self, _input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let mut accounts = ctx.with_conn(accounts::list_accounts)?;
-        check_accounts_reauth(&mut accounts, ctx.secure_store()?);
+        // 起動直後の一覧表示を SecureStore の初期化で待たせない（ADR 0006 決定 1）。
+        // 判定できなかったアカウントは、同期の ReauthRequired で再認証を案内する
+        if let Some(secure_store) = ctx.secure_store_if_initialized() {
+            check_accounts_reauth(&mut accounts, secure_store);
+        }
         Ok(accounts)
     }
 }
@@ -180,6 +185,46 @@ mod tests {
             google.needs_reauth,
             "トークンが無い Google アカウントは再認証が必要"
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_accounts_does_not_open_the_secure_store() {
+        // 起動直後の一覧表示。開くと数十秒待ち、開けないと一覧ごとエラーになる
+        let (db, pending, batches, locks) = build_states();
+        let state = crate::state::SecureStoreState::lazy(|| {
+            Err(AppError::Stronghold("keychain denied".into()))
+        });
+        let ctx = Ctx::new(&db, &state, &pending, &batches, &locks);
+
+        let out = GetAccountsUseCase
+            .run(GetAccountsInput {}, &ctx)
+            .await
+            .expect("SecureStore を開けなくても一覧は返る");
+
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|a| !a.needs_reauth));
+    }
+
+    #[tokio::test]
+    async fn test_get_accounts_checks_reauth_once_the_store_is_initialized() {
+        let (db, pending, batches, locks) = build_states();
+        db.with_conn(|conn| {
+            crate::db::accounts::insert_account_with_id(
+                conn,
+                "acc-google",
+                &request("G", "g@gmail.com", AccountProvider::Google),
+            )
+        })
+        .expect("seed");
+        let state = crate::state::SecureStoreState::lazy(|| Ok(SecureStore::in_memory()));
+        state.get().expect("init");
+        let ctx = Ctx::new(&db, &state, &pending, &batches, &locks);
+
+        let out = GetAccountsUseCase
+            .run(GetAccountsInput {}, &ctx)
+            .await
+            .expect("run");
+        assert!(out.iter().any(|a| a.id == "acc-google" && a.needs_reauth));
     }
 
     #[tokio::test]

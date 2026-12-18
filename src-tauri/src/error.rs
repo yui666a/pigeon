@@ -75,6 +75,18 @@ pub enum AppError {
     #[error("Invalid LLM response: {0}")]
     InvalidLlmResponse(String),
 
+    /// 混雑・レート制限・タイムアウトなど、時間をおけば通りうる LLM の失敗。
+    #[error("LLM temporarily unavailable: {0}")]
+    LlmTransient(String),
+
+    /// 一括分類が続けて失敗したための中断。画面にはこの文がそのまま出る。
+    #[error("{processed}通を処理し、{skipped}通は分類できませんでした。連続して失敗したため中断しました: {reason}")]
+    ClassificationAborted {
+        processed: usize,
+        skipped: usize,
+        reason: String,
+    },
+
     #[error("API key not configured for provider: {0}")]
     MissingApiKey(String),
 
@@ -83,6 +95,10 @@ pub enum AppError {
 
     #[error("SMTP error: {0}")]
     Smtp(String),
+
+    /// ブロッキング用スレッドの処理が panic などで結果を返さずに終わった
+    #[error("Background task failed: {0}")]
+    BackgroundTask(String),
 
     /// 送信を打ち切ったが、相手に届いたかが分からない。フロントはこの表示文の
     /// 先頭（"Send outcome unknown"）で見分け、ワンクリックの再送を止める

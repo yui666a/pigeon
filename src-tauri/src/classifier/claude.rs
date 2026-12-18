@@ -47,13 +47,13 @@ impl ClaudeClassifier {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::HttpRequest(e.to_string()))?;
+            .map_err(crate::classifier::send_error)?;
 
         if !response.status().is_success() {
-            return Err(AppError::Classifier(format!(
-                "Anthropic API returned status {}",
-                response.status()
-            )));
+            return Err(crate::classifier::status_error(
+                "Anthropic API",
+                response.status(),
+            ));
         }
 
         let parsed: MessagesResponse = response

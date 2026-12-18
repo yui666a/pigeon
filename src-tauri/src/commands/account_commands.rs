@@ -1,6 +1,7 @@
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+use crate::commands::blocking::run_blocking;
 use crate::context::Ctx;
 use crate::db::accounts;
 use crate::error::AppError;
@@ -10,24 +11,28 @@ use crate::state::{DbState, SecureStoreState, SyncLocks};
 use crate::usecase::{dispatch, Registry};
 
 #[tauri::command]
-pub fn create_account(
+pub async fn create_account(
     app: AppHandle,
-    state: State<DbState>,
-    secure_store: State<SecureStoreState>,
     request: CreateAccountRequest,
 ) -> Result<Account, AppError> {
-    let account = state.with_conn(|conn| accounts::insert_account(conn, &request))?;
+    let account = run_blocking(app.clone(), move |app| {
+        let account = app
+            .state::<DbState>()
+            .with_conn(|conn| accounts::insert_account(conn, &request))?;
 
-    // For PLAIN auth, save password to SecureStore
-    if matches!(request.auth_type, AuthType::Plain) {
-        if let Some(ref password) = request.password {
-            crate::commands::auth_commands::save_password(
-                secure_store.get()?,
-                &account.id,
-                password,
-            )?;
+        // For PLAIN auth, save password to SecureStore
+        if matches!(request.auth_type, AuthType::Plain) {
+            if let Some(ref password) = request.password {
+                crate::commands::auth_commands::save_password(
+                    app.state::<SecureStoreState>().get()?,
+                    &account.id,
+                    password,
+                )?;
+            }
         }
-    }
+        Ok(account)
+    })
+    .await?;
 
     // 追加したアカウントの IDLE 監視を開始する
     idle::start_watching(&app, &account.id);
@@ -52,8 +57,13 @@ pub async fn get_accounts(
 }
 
 #[tauri::command]
-pub fn remove_account(app: AppHandle, state: State<DbState>, id: String) -> Result<(), AppError> {
+pub async fn remove_account(app: AppHandle, id: String) -> Result<(), AppError> {
     // 削除するアカウントの IDLE 監視を停止する
     idle::stop_watching(&app, &id);
-    state.with_conn(|conn| accounts::delete_account(conn, &id))
+    // 数千件の CASCADE・FTS・ベクトルの削除が走る
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| accounts::delete_account(conn, &id))
+    })
+    .await
 }

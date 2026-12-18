@@ -26,6 +26,7 @@ import { useClassifyStore } from "../../stores/classifyStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useMailStore } from "../../stores/mailStore";
 import { useUiStore } from "../../stores/uiStore";
+import { useErrorStore } from "../../stores/errorStore";
 
 const resetStore = () =>
   useClassifyStore.setState({
@@ -45,10 +46,11 @@ beforeEach(() => {
 });
 
 // classify_batch の戻り値（Rust の ClassifyBatchOutcome。status で判別する）
-const completed = (done: number, total: number) => ({
+const completed = (done: number, total: number, skipped = 0) => ({
   status: "completed",
   done,
   total,
+  skipped,
 });
 const paused = (mailId: string, done: number, total: number) => ({
   status: "paused",
@@ -81,6 +83,17 @@ describe("classifyStore batch flow", () => {
     expect(useClassifyStore.getState().classifying).toBe(false);
     expect(useClassifyStore.getState().pendingProposal).toBeNull();
     expect(useClassifyStore.getState().progress).toBeNull();
+  });
+
+  it("分類できずに飛ばしたメールがあれば完了時に件数を知らせる", async () => {
+    const addError = vi.spyOn(useErrorStore.getState(), "addError");
+    invokeMock.mockResolvedValueOnce(completed(3, 3, 2));
+
+    await useClassifyStore.getState().classifyAll("acc1");
+
+    expect(addError).toHaveBeenCalledTimes(1);
+    expect(addError.mock.calls[0][0]).toContain("2通は分類できませんでした");
+    expect(useClassifyStore.getState().classifying).toBe(false);
   });
 
   it("paused で pendingProposal に提案をセットし、実行中のまま停止する", async () => {
