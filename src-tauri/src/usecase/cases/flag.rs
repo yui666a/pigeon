@@ -7,7 +7,7 @@ use crate::commands::flag_commands::{mark_unread_service, set_flagged_service};
 use crate::commands::mail_commands::mark_read_service;
 use crate::context::Ctx;
 use crate::error::AppError;
-use crate::usecase::{Registry, Risk, UseCase};
+use crate::usecase::{Driver, Registry, Risk, UseCase};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SetFlaggedInput {
@@ -39,6 +39,7 @@ impl UseCase for SetFlaggedUseCase {
             &input.account_id,
             &input.mail_id,
             input.flagged,
+            push_in_background(ctx.driver()),
         )
         .await
     }
@@ -72,6 +73,7 @@ impl UseCase for MarkReadUseCase {
             ctx.secure_store()?,
             &input.account_id,
             &input.mail_id,
+            push_in_background(ctx.driver()),
         )
         .await
     }
@@ -105,9 +107,17 @@ impl UseCase for MarkUnreadUseCase {
             ctx.secure_store()?,
             &input.account_id,
             &input.mail_id,
+            push_in_background(ctx.driver()),
         )
         .await
     }
+}
+
+/// サーバー反映を待たずに返してよいか。GUI は UI をブロックしないよう投げっぱなしに
+/// する。CLI は dispatch 直後にプロセスを終えるため投げっぱなしの反映が実行されず、
+/// MCP / エージェントも呼び出し側が結果を確かめられないので、GUI 以外は待つ。
+fn push_in_background(driver: Driver) -> bool {
+    driver == Driver::Ui
 }
 
 pub fn register_flag_cases(registry: &mut Registry) {
@@ -125,6 +135,56 @@ mod tests {
     use crate::db::mails;
     use crate::state::{DbState, SyncLocks};
     use crate::test_helpers::{make_mail, setup_db};
+
+    #[test]
+    fn test_only_the_gui_pushes_flags_in_the_background() {
+        // CLI は dispatch 直後にプロセスを終えるため、投げっぱなしの反映は実行されず
+        // 次回同期のフラグ再同期でローカルの変更が戻る
+        assert!(push_in_background(crate::usecase::Driver::Ui));
+        for driver in [
+            crate::usecase::Driver::CliInteractive,
+            crate::usecase::Driver::CliAutomated,
+            crate::usecase::Driver::Mcp,
+            crate::usecase::Driver::Agent,
+        ] {
+            assert!(!push_in_background(driver), "{driver:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_waiting_push_completes_before_returning() {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        crate::commands::mail_commands::run_server_push(false, "t".into(), async move {
+            tokio::task::yield_now().await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_waiting_push_reports_the_server_failure() {
+        // CLI / MCP が成功（終了コード 0）を返すと、次回同期で変更が戻ることに気づけない
+        let result = crate::commands::mail_commands::run_server_push(false, "t".into(), async {
+            Err(AppError::Imap("offline".into()))
+        })
+        .await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("サーバーへの反映に失敗"), "{message}");
+        assert!(message.contains("offline"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_background_push_does_not_fail_the_operation() {
+        let result = crate::commands::mail_commands::run_server_push(true, "t".into(), async {
+            Err(AppError::Imap("offline".into()))
+        })
+        .await;
+        assert!(result.is_ok());
+    }
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (

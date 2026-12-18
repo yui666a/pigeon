@@ -2,13 +2,15 @@ import { memo, useState } from "react";
 import type { Project } from "../../types/project";
 import type { ProjectDirectory } from "../../types/directory";
 import { useDragStore } from "../../stores/dragStore";
+import { RowMenuButton } from "../common/RowMenuButton";
 import { useProjectRenameContext } from "./ProjectRenameContext";
 
 interface ProjectListItemProps {
   project: Project;
   selected: boolean;
   onSelect: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
+  /** 操作メニューを指定の画面座標に開く（右クリックと「⋯」で共通） */
+  onOpenMenu: (x: number, y: number) => void;
   onDrop: (projectId: string) => void;
   directory?: ProjectDirectory | null;
   scanning?: boolean;
@@ -19,7 +21,7 @@ export const ProjectListItem = memo(function ProjectListItem({
   project,
   selected,
   onSelect,
-  onContextMenu,
+  onOpenMenu,
   onDrop,
   directory,
   scanning,
@@ -61,8 +63,9 @@ export const ProjectListItem = memo(function ProjectListItem({
   }
 
   return (
-    <li>
+    <li className="group relative">
       <button
+        tabIndex={0}
         onClick={() => {
           if (!isDragging) onSelect();
         }}
@@ -78,8 +81,11 @@ export const ProjectListItem = memo(function ProjectListItem({
             onDrop(project.id);
           }
         }}
-        onContextMenu={onContextMenu}
-        className={`w-full px-4 py-2 text-left text-sm hover:bg-gray-100 ${
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onOpenMenu(e.clientX, e.clientY);
+        }}
+        className={`w-full py-2 pl-4 pr-6 text-left text-sm hover:bg-gray-100 ${
           selected ? "bg-blue-50 font-semibold text-blue-700" : ""
         } ${isHovered ? "bg-blue-100 ring-2 ring-blue-400 ring-inset" : ""}`}
       >
@@ -119,6 +125,7 @@ export const ProjectListItem = memo(function ProjectListItem({
           </span>
         </div>
       </button>
+      <RowMenuButton label={`${project.name}のメニュー`} onOpen={onOpenMenu} />
     </li>
   );
 });

@@ -54,8 +54,6 @@ impl usecase::ProgressSink for TauriProgressSink {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // cwd 起点で見つからなければ実行ファイル位置から上方探索する。
-    // `open` 起動の .app（cwd=/）でも開発時の .env を拾えるようにする（env_config）。
     env_config::load_dotenv();
 
     let data_dir = match bootstrap::resolve_data_dir() {
@@ -248,8 +246,6 @@ pub fn run() {
                         return;
                     }
                     let secure_store_state = app_handle.state::<SecureStoreState>();
-                    // SecureStore の解決は DB ロックを取る「前」に済ませる
-                    // （ADR 0006 決定 3: DB ロックを保持したまま他のロックを待たない）。
                     // ここが初回アクセスなら、この時点で Stronghold が初期化される
                     let secure_store = match secure_store_state.get() {
                         Ok(s) => s,
@@ -258,15 +254,10 @@ pub fn run() {
                             return;
                         }
                     };
-                    let classifier = {
-                        let conn = match db.0.lock() {
-                            Ok(c) => c,
-                            Err(_) => return,
-                        };
-                        match classifier::factory::build_classifier(&conn, secure_store) {
-                            Ok(c) => c,
-                            Err(_) => return,
-                        }
+                    let classifier = match classifier::factory::build_classifier(&db, secure_store)
+                    {
+                        Ok(c) => c,
+                        Err(_) => return,
                     };
                     for project_id in targets {
                         if let Err(e) = project_context::rescan_project(

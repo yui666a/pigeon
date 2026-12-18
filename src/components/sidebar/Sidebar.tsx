@@ -31,7 +31,6 @@ export function Sidebar() {
   const removeAccount = useAccountStore((s) => s.removeAccount);
   const selectAccount = useAccountStore((s) => s.selectAccount);
   const startReauth = useAccountStore((s) => s.startReauth);
-  const initDeepLinkListener = useAccountStore((s) => s.initDeepLinkListener);
   const createProject = useProjectStore((s) => s.createProject);
   const linkDirectory = useProjectStore((s) => s.linkDirectory);
   const rescanProject = useProjectStore((s) => s.rescanProject);
@@ -69,16 +68,6 @@ export function Sidebar() {
   useEffect(() => {
     fetchAccounts();
   }, [fetchAccounts]);
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    initDeepLinkListener().then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [initDeepLinkListener]);
 
   const handleSubmit = async (req: CreateAccountRequest) => {
     if (await createAccount(req)) setShowForm(false);
