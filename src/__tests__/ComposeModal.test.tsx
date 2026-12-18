@@ -177,6 +177,12 @@ describe("ComposeModal", () => {
     expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
   });
 
+  it("モーダルのダイアログとして開く", () => {
+    useComposeStore.setState({ isOpen: true, mode: "new" });
+    render(<ComposeModal />);
+    expect(screen.getByRole("dialog", { name: "新規作成" })).toHaveAttribute("aria-modal", "true");
+  });
+
   it("closes on Escape", () => {
     useComposeStore.setState({ isOpen: true });
     render(<ComposeModal />);
