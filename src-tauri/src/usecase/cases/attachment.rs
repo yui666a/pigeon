@@ -34,9 +34,9 @@ impl UseCase for ListAttachmentsUseCase {
 
     /// 画面でメールを開くたびに呼ばれるので、サーバーへ取りに行くときだけ監査に残す
     fn risk(&self, input: &Self::Input, ctx: &Ctx) -> Result<Risk, AppError> {
-        Ok(match cached_attachments(ctx, &input.mail_id)? {
-            Some(_) => Risk::Read,
-            None => Risk::Reversible,
+        Ok(match locate(ctx, &input.mail_id)? {
+            Source::Local(_) => Risk::Read,
+            Source::Server { .. } => Risk::Reversible,
         })
     }
 
@@ -46,28 +46,40 @@ impl UseCase for ListAttachmentsUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let mail_id = input.mail_id.as_str();
-        if let Some(cached) = cached_attachments(ctx, mail_id)? {
-            return Ok(cached);
-        }
-        let (location, account) = ctx.with_conn(|conn| {
-            let location = mails::get_server_location(conn, mail_id)?;
-            ensure_raw_fetchable(&location.folder, location.uid_confirmed)?;
-            let mail = mails::get_mail_by_id(conn, mail_id)?;
-            Ok((location, accounts::get_account(conn, &mail.account_id)?))
-        })?;
+        let (location, account) = match locate(ctx, mail_id)? {
+            Source::Local(attachments) => return Ok(attachments),
+            Source::Server { location, account } => (location, account),
+        };
         let raw = fetch_raw_mail(ctx, &account, location).await?;
         ctx.with_conn(|conn| cache_attachments(conn, &attachments_cache_root(), mail_id, &raw))
     }
 }
 
-/// サーバーに触れずに返せる添付。取得が要るなら None。
-fn cached_attachments(ctx: &Ctx, mail_id: &str) -> Result<Option<Vec<Attachment>>, AppError> {
+/// 添付をどこから得るか。
+enum Source {
+    /// 手元にある（添付の無いメールは空）
+    Local(Vec<Attachment>),
+    Server {
+        location: ServerLocation,
+        account: Account,
+    },
+}
+
+/// 添付の在りかを調べる。手元に無く、サーバーからも取得できないメール（アーカイブ済み・
+/// uid 未確定）はエラーにする。`risk` と `run` の両方で使い、判定を揃える。
+fn locate(ctx: &Ctx, mail_id: &str) -> Result<Source, AppError> {
     ctx.with_conn(|conn| {
-        if mails::get_mail_by_id(conn, mail_id)?.has_attachments {
-            load_cached_attachments(conn, mail_id)
-        } else {
-            Ok(Some(Vec::new()))
+        let mail = mails::get_mail_by_id(conn, mail_id)?;
+        if !mail.has_attachments {
+            return Ok(Source::Local(Vec::new()));
         }
+        if let Some(cached) = load_cached_attachments(conn, mail_id)? {
+            return Ok(Source::Local(cached));
+        }
+        let location = mails::get_server_location(conn, mail_id)?;
+        ensure_raw_fetchable(&location.folder, location.uid_confirmed)?;
+        let account = accounts::get_account(conn, &mail.account_id)?;
+        Ok(Source::Server { location, account })
     })
 }
 
@@ -104,6 +116,7 @@ mod tests {
 
     use super::*;
     use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+    use crate::models::mail::Mail;
     use crate::state::{DbState, SecureStoreState, SyncLocks};
     use crate::test_helpers::setup_db;
     use crate::usecase::{dispatch, InMemoryAuditSink};
@@ -128,22 +141,22 @@ mod tests {
         JVBERi0xLjQK\r\n\
         --BOUNDARY--\r\n";
 
-    /// メール m1（添付あり）の添付を求め、結果と監査に残った Risk を返す。
-    /// SecureStore を開こうとしたら失敗する（サーバーへ取りに行かないことの確認）。
+    /// 添付のあるメール m1 の添付を求め、結果と監査に残った Risk を返す。
+    /// サーバーへ取りに行こうとすると、SecureStore を開けずに Stronghold エラーになる。
     async fn list(
-        folder: &str,
+        edit: impl FnOnce(&mut Mail),
         cache: Option<&std::path::Path>,
     ) -> (Result<Value, AppError>, Vec<Risk>) {
         let conn = setup_db();
         let mut mail = crate::test_helpers::make_mail("m1", "<m1@e>", "S", "2026-07-12T10:00:00Z");
         mail.has_attachments = true;
-        mail.folder = folder.into();
+        edit(&mut mail);
         mails::insert_mail(&conn, &mail).expect("mail");
         if let Some(dir) = cache {
             cache_attachments(&conn, dir, "m1", MULTIPART_EMAIL).expect("cache");
         }
         let db = DbState(Mutex::new(conn));
-        let store = SecureStoreState::lazy(|| panic!("サーバーへ取りに行かないなら開かない"));
+        let store = SecureStoreState::lazy(|| Err(AppError::Stronghold("closed".into())));
         let (pending, batches, locks) = (
             PendingClassifications::new(),
             ClassifyBatches::new(),
@@ -163,7 +176,7 @@ mod tests {
     async fn test_cached_attachments_are_returned_without_contacting_the_server() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        let (result, audited) = list("INBOX", Some(dir.path())).await;
+        let (result, audited) = list(|_| {}, Some(dir.path())).await;
 
         let attachments: Vec<Attachment> =
             serde_json::from_value(result.expect("list")).expect("deserialize");
@@ -173,10 +186,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_archived_mail_without_cache_is_refused_before_opening_the_secure_store() {
-        let (result, audited) = list("Archive", None).await;
+    async fn test_fetching_from_the_server_is_audited() {
+        let (result, audited) = list(|_| {}, None).await;
 
-        assert!(matches!(result, Err(AppError::Validation(_))));
-        assert_eq!(audited, [Risk::Reversible], "取りに行こうとしたことは残る");
+        assert!(matches!(result, Err(AppError::Stronghold(_))), "{result:?}");
+        assert_eq!(audited, [Risk::Reversible]);
+    }
+
+    #[tokio::test]
+    async fn test_unfetchable_mail_is_refused_before_contacting_the_server() {
+        let archived = |mail: &mut Mail| mail.folder = "Archive".into();
+        let unconfirmed = |mail: &mut Mail| mail.uid_confirmed = false;
+        for (result, audited) in [list(archived, None).await, list(unconfirmed, None).await] {
+            assert!(matches!(result, Err(AppError::Validation(_))), "{result:?}");
+            assert!(audited.is_empty(), "サーバーに触れないので監査に残さない");
+        }
     }
 }
