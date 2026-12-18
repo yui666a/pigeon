@@ -69,6 +69,31 @@ fn is_inline_body_part(part: &mail_parser::MessagePart) -> bool {
         .is_some_and(|ct| ct.ctype().eq_ignore_ascii_case("text"))
 }
 
+/// 同期・バックフィルで FETCH した 1 通を Mail にする。サイズ上限を超えてヘッダだけ
+/// 取得したメールは、本文未取得の印（body_omitted）と、添付をオンデマンド取得
+/// できるよう has_attachments を立て、raw_size に実サイズを残す。
+pub fn parse_fetched(
+    fetched: &crate::mail_sync::imap_client::FetchedMail,
+    account_id: &str,
+    folder: &str,
+) -> Option<Mail> {
+    let mut mail = parse_mime(
+        &fetched.body,
+        account_id,
+        folder,
+        fetched.uid,
+        fetched.is_read,
+        fetched.is_flagged,
+        fetched.flags.clone(),
+    )?;
+    if let Some(size) = fetched.full_size {
+        mail.body_omitted = true;
+        mail.has_attachments = true;
+        mail.raw_size = Some(i64::from(size));
+    }
+    Some(mail)
+}
+
 /// `Name <addr>` を組み立てる。表示名に RFC 5322 の specials（`,` `<` `"` など）が
 /// あれば quoted-string にする。そのままだと返信時に宛先リストとして読むとき
 /// 表示名のカンマで割れたり、表示名の `<...>` が宛先として解釈されたりする。
@@ -156,7 +181,9 @@ pub fn parse_mime(
         .map(format_mail_date)
         .unwrap_or_else(|| format_mail_date(chrono::Utc::now()));
 
-    let has_attachments = message.attachment_count() > 0;
+    // 抽出（extract_attachments）と同じ述語で数える。違うと抽出 0 件なのに true になり、
+    // 添付キャッシュが永久にミスして開くたびに全文を取りに行く
+    let has_attachments = message.attachments().any(|part| !is_inline_body_part(part));
 
     Some(Mail {
         id: Uuid::new_v4().to_string(),
@@ -185,6 +212,7 @@ pub fn parse_mime(
         assigned_by: None,
         confidence: None,
         assigned_project_id: None,
+        body_omitted: false,
     })
 }
 
@@ -572,6 +600,67 @@ mod tests {
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0].filename.as_deref(), Some("invite.ics"));
         assert_eq!(atts[0].mime_type, "application/ics");
+    }
+
+    #[test]
+    fn test_inline_calendar_only_invite_has_no_attachments() {
+        // has_attachments が抽出と違う述語だと、抽出 0 件なのに true になり、
+        // 開くたびに IMAP で全文を取りに行く（キャッシュが永久にミスする）
+        let raw = b"From: organizer@example.com\r\n\
+            To: recipient@example.com\r\n\
+            Subject: Invitation\r\n\
+            MIME-Version: 1.0\r\n\
+            Content-Type: multipart/alternative; boundary=\"ALT\"\r\n\
+            \r\n\
+            --ALT\r\n\
+            Content-Type: text/plain; charset=UTF-8\r\n\
+            \r\n\
+            You are invited.\r\n\
+            --ALT\r\n\
+            Content-Type: text/calendar; charset=UTF-8; method=REQUEST\r\n\
+            \r\n\
+            BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n\
+            --ALT--\r\n";
+        assert!(extract_attachments(raw).is_empty());
+        let mail = parse_mime(raw, "acc1", "INBOX", 1, false, false, None).unwrap();
+        assert!(!mail.has_attachments);
+    }
+
+    #[test]
+    fn test_parse_fetched_marks_header_only_mail_for_on_demand_fetch() {
+        // 上限超でヘッダだけ取得したメールは、本文未取得の印を立て、
+        // 添付のオンデマンド取得の経路を開ける
+        let fetched = crate::mail_sync::imap_client::FetchedMail {
+            uid: 7,
+            is_read: false,
+            is_flagged: false,
+            flags: None,
+            body: b"From: a@example.com\r\nSubject: big\r\nContent-Type: multipart/mixed; boundary=\"X\"\r\n\r\n".to_vec(),
+            full_size: Some(30 * 1024 * 1024),
+        };
+        let mail = parse_fetched(&fetched, "acc1", "INBOX").unwrap();
+        assert!(mail.body_omitted);
+        assert!(mail.has_attachments);
+        assert_eq!(mail.raw_size, Some(30 * 1024 * 1024));
+        assert_eq!(mail.uid, 7);
+    }
+
+    #[test]
+    fn test_parse_fetched_full_mail_is_not_marked_as_body_omitted() {
+        // RFC822.SIZE が不明で全文を取った 25MB 超のメールも、本文はある
+        let mut body = b"From: a@example.com\r\nSubject: x\r\n\r\n".to_vec();
+        body.extend_from_slice(b"body");
+        let fetched = crate::mail_sync::imap_client::FetchedMail {
+            uid: 8,
+            is_read: false,
+            is_flagged: false,
+            flags: None,
+            body,
+            full_size: None,
+        };
+        let mail = parse_fetched(&fetched, "acc1", "INBOX").unwrap();
+        assert!(!mail.body_omitted);
+        assert!(!mail.has_attachments);
     }
 
     #[test]

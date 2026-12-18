@@ -142,6 +142,7 @@ mod tests {
             assigned_by: None,
             confidence: None,
             assigned_project_id: None,
+            body_omitted: false,
         }
     }
 

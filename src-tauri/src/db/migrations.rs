@@ -179,6 +179,7 @@ const MIGRATIONS: &[Migration] = &[
     (23, migrate_v23),
     (24, migrate_v24),
     (25, migrate_v25),
+    (26, migrate_v26),
     (27, migrate_v27),
 ];
 
@@ -747,6 +748,13 @@ fn migrate_v25(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// サイズ上限を超えてヘッダだけを保存した行の印。raw_size などからの推測では、
+/// サイズ不明で全文を取った行や送信行と区別できない。既存行は 0（本文あり）とみなす。
+fn migrate_v26(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch("ALTER TABLE mails ADD COLUMN body_omitted INTEGER NOT NULL DEFAULT 0;")?;
+    Ok(())
+}
+
 /// フォルダごとの UIDVALIDITY（RFC 3501 §2.3.1.1）。変わったらそのフォルダの uid は
 /// 別メールを指しうるため、照合用に保存する。message_id の索引は、UIDVALIDITY が
 /// 変わった後に message_id で uid を付け直す取り込みで 1 通ごとに引くため。
@@ -936,8 +944,13 @@ mod tests {
              INSERT INTO projects (id, account_id, name) VALUES ('p2', 'acc1', '音響');",
         )
         .unwrap();
-        let m = crate::test_helpers::make_mail("m1", "<m1@ex>", "S", "2026-07-18T10:00:00");
-        crate::db::mails::insert_mail(&conn, &m).unwrap();
+        // 現行の insert_mail は最新スキーマの列を書くため、v19 時点の列だけで入れる
+        conn.execute(
+            "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr, subject, date, uid)
+             VALUES ('m1', 'acc1', 'INBOX', '<m1@ex>', 'a@e', 'b@e', 'S', '2026-07-18T10:00:00', 1)",
+            [],
+        )
+        .unwrap();
         conn.execute_batch(
             "INSERT INTO correction_log (mail_id, from_project, to_project) VALUES ('m1', 'p1', 'p2');
              INSERT INTO correction_log (mail_id, from_project, to_project) VALUES ('m1', NULL, 'p2');
@@ -2417,6 +2430,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1, "既存の未読行は索引追加後も引ける");
+    }
+
+    #[test]
+    fn test_migration_v26_adds_body_omitted_defaulting_to_false() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let before: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v < 26)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &before).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('a1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr,
+                                subject, date, uid, fetched_at, is_read)
+             VALUES ('m1', 'a1', 'INBOX', '<m1@e.com>', 'a@e.com', 'b@e.com',
+                     'S', '2026-07-20T10:00:00Z', 1, 'x', 0)",
+            [],
+        )
+        .unwrap();
+
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+
+        // 既存行は本文を取得済みとみなす（修正前のヘッダのみの行は区別できない）
+        let omitted: bool = conn
+            .query_row("SELECT body_omitted FROM mails WHERE id = 'm1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!omitted);
     }
 
     #[test]

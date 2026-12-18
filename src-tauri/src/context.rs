@@ -159,11 +159,12 @@ impl<'a> Ctx<'a> {
         self.db
     }
 
-    /// 添付の送信許可リスト。send_mail use case のみが要求する。
-    pub fn approved_attachments(&self) -> Result<&ApprovedAttachments, AppError> {
-        self.approved_attachments.ok_or_else(|| {
-            AppError::Validation("approved attachments not configured in this context".into())
-        })
+    /// 送信添付の許可リスト（send_mail use case のみが要求する）。ファイル選択ダイアログを持たない driver（CLI / MCP）は
+    /// 空のリストになり、添付は常に拒否される（添付が無い送信は通る）。
+    pub fn approved_attachments(&self) -> &ApprovedAttachments {
+        static NONE_APPROVED: std::sync::LazyLock<ApprovedAttachments> =
+            std::sync::LazyLock::new(ApprovedAttachments::new);
+        self.approved_attachments.unwrap_or(&NONE_APPROVED)
     }
 
     pub fn pending(&self) -> &PendingClassifications {
