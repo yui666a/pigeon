@@ -246,6 +246,23 @@ impl ApprovedAttachments {
     }
 }
 
+/// 案件への紐付けを許可したディレクトリの集合。`ApprovedAttachments` と同じ方式で、
+/// `pick_project_directory`（ネイティブダイアログ）で選ばれたパスだけが入る。
+/// 型を分けるのは、添付に選んだパスを紐付けに（またはその逆に）使わせないため。
+#[derive(Default)]
+pub struct ApprovedDirectories(Mutex<HashSet<String>>);
+
+impl ApprovedDirectories {
+    pub fn approve(&self, path: String) -> Result<(), AppError> {
+        self.0.lock().map_err(AppError::lock_err)?.insert(path);
+        Ok(())
+    }
+
+    pub fn contains(&self, path: &str) -> Result<bool, AppError> {
+        Ok(self.0.lock().map_err(AppError::lock_err)?.contains(path))
+    }
+}
+
 /// アカウント毎の IMAP IDLE 監視タスク（mail_sync::idle）の管理。
 /// 開始（insert）・停止（stop）を account_id 単位で行う。
 /// 起動時・アカウント追加・OAuth 完了時に開始し、アカウント削除時に停止する

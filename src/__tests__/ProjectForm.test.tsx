@@ -1,11 +1,12 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ProjectForm } from "../components/sidebar/ProjectForm";
+import { useErrorStore } from "../stores/errorStore";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: vi.fn(),
+const mockInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
-import { open } from "@tauri-apps/plugin-dialog";
 
 describe("ProjectForm", () => {
   const mockOnSubmit = vi.fn();
@@ -53,7 +54,7 @@ describe("ProjectForm", () => {
   });
 
   it("picks a folder and passes it to onSubmit", async () => {
-    vi.mocked(open).mockResolvedValue("/tmp/stage-a");
+    mockInvoke.mockResolvedValue("/tmp/stage-a");
     const onSubmit = vi.fn();
     render(<ProjectForm onSubmit={onSubmit} onCancel={vi.fn()} />);
 
@@ -66,6 +67,17 @@ describe("ProjectForm", () => {
     fireEvent.submit(screen.getByRole("button", { name: "作成" }).closest("form")!);
 
     expect(onSubmit).toHaveBeenCalledWith("春公演", undefined, "#6b7280", "/tmp/stage-a");
+  });
+
+  it("notifies when the folder dialog fails and keeps the form usable", async () => {
+    useErrorStore.setState({ toasts: [] });
+    mockInvoke.mockRejectedValue("dialog failed");
+    render(<ProjectForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /フォルダを選択/ }));
+
+    await vi.waitFor(() => expect(useErrorStore.getState().toasts).toHaveLength(1));
+    expect(screen.getByRole("button", { name: "作成" })).toBeInTheDocument();
   });
 
   it("submits without folder when none picked", () => {

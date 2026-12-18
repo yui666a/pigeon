@@ -1,19 +1,29 @@
-use tauri::State;
+use tauri::{Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::classifier::factory::build_classifier;
 use crate::db::{cloud_rules, directories, project_contexts, project_files};
 use crate::error::AppError;
 use crate::models::directory::{CloudRule, ProjectContext, ProjectDirectory, ProjectFile};
 use crate::project_context::{self, RescanOutcome};
-use crate::state::{DbState, SecureStoreState};
+use crate::state::{ApprovedDirectories, DbState, SecureStoreState};
 use rusqlite::Connection;
 
 /// パスを検証して紐付ける（コマンド本体から分離してテスト可能に）。
+/// `approved` に無いパスは紐付けない。紐付けたディレクトリの中身はスキャンされ、LLM へ
+/// 送られうるため、レンダラが侵害されても利用者が選んでいない場所を対象にさせない。
 pub(crate) fn validate_and_link(
     conn: &mut Connection,
+    approved: &ApprovedDirectories,
     project_id: &str,
     path: &str,
 ) -> Result<ProjectDirectory, AppError> {
+    if !approved.contains(path)? {
+        return Err(AppError::Validation(format!(
+            "許可されていないフォルダです（フォルダ選択ダイアログから選び直してください）: {}",
+            path
+        )));
+    }
     if !std::path::Path::new(path).is_absolute() {
         return Err(AppError::DirectoryScan(format!(
             "absolute path required: {}",
@@ -40,13 +50,44 @@ pub(crate) fn apply_cloud_rule(
     Ok(())
 }
 
+/// 案件フォルダをネイティブダイアログで選ばせ、選ばれたパスを紐付けの許可リスト
+/// （`ApprovedDirectories`）へ登録して返す。キャンセルなら None。
+#[tauri::command]
+pub async fn pick_project_directory(
+    app: tauri::AppHandle,
+    approved: State<'_, ApprovedDirectories>,
+) -> Result<Option<String>, AppError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_title("案件フォルダを選択");
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let Some(folder) = rx
+        .await
+        .map_err(|_| AppError::FileIo("フォルダ選択ダイアログが中断されました".into()))?
+    else {
+        return Ok(None);
+    };
+    let path = folder
+        .into_path()
+        .map_err(|e| AppError::FileIo(format!("選択パスの解決に失敗: {}", e)))?
+        .to_string_lossy()
+        .into_owned();
+    approved.approve(path.clone())?;
+    Ok(Some(path))
+}
+
 #[tauri::command]
 pub fn link_project_directory(
     db: State<DbState>,
+    approved: State<ApprovedDirectories>,
     project_id: String,
     path: String,
 ) -> Result<ProjectDirectory, AppError> {
-    db.with_conn_mut(|conn| validate_and_link(conn, &project_id, &path))
+    db.with_conn_mut(|conn| validate_and_link(conn, &approved, &project_id, &path))
 }
 
 #[tauri::command]
@@ -119,6 +160,8 @@ pub fn get_project_context(
 #[cfg(test)]
 mod tests {
     use crate::db::{cloud_rules, directories};
+    use crate::error::AppError;
+    use crate::state::ApprovedDirectories;
     use crate::test_helpers::setup_db;
 
     #[test]
@@ -182,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn test_link_rejects_a_directory_not_picked_in_the_dialog() {
+        let mut conn = setup_db();
+        let result = super::validate_and_link(
+            &mut conn,
+            &ApprovedDirectories::default(),
+            "p1",
+            "/Users/someone/.ssh",
+        );
+        assert!(matches!(result, Err(AppError::Validation(_))));
+    }
+
+    #[test]
     fn test_link_validates_path_is_absolute() {
         let mut conn = setup_db();
         conn.execute(
@@ -189,7 +244,9 @@ mod tests {
             [],
         )
         .unwrap();
-        let result = super::validate_and_link(&mut conn, "p1", "relative/path");
+        let approved = ApprovedDirectories::default();
+        approved.approve("relative/path".into()).unwrap();
+        let result = super::validate_and_link(&mut conn, &approved, "p1", "relative/path");
         assert!(result.is_err(), "相対パスは拒否する");
     }
 }

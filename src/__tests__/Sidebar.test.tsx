@@ -11,10 +11,6 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(() => Promise.resolve(() => {})),
 }));
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: vi.fn(),
-}));
-
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(),
 }));
@@ -23,8 +19,6 @@ const mockInvoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
-
-import { open } from "@tauri-apps/plugin-dialog";
 
 const account: Account = {
   id: "acc1",
@@ -84,6 +78,8 @@ describe("Sidebar - handleProjectSubmit", () => {
           return Promise.resolve([]);
         case "create_project":
           return Promise.resolve(project);
+        case "pick_project_directory":
+          return Promise.resolve("/tmp/some-dir");
         case "link_project_directory":
           return Promise.reject("Directory error");
         default:
@@ -93,8 +89,6 @@ describe("Sidebar - handleProjectSubmit", () => {
   });
 
   it("closes the project form even when linkDirectory fails, and does not double-create the project", async () => {
-    vi.mocked(open).mockResolvedValue("/tmp/some-dir");
-
     render(<Sidebar />);
 
     fireEvent.click(await screen.findByText("+ 案件を作成"));

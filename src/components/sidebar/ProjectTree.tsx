@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ask, open } from "@tauri-apps/plugin-dialog";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useMailStore } from "../../stores/mailStore";
@@ -101,6 +101,7 @@ function ProjectListInner({
   const scanningProjects = useProjectStore((s) => s.scanningProjects);
   const rescanProject = useProjectStore((s) => s.rescanProject);
   const unlinkDirectory = useProjectStore((s) => s.unlinkDirectory);
+  const pickDirectory = useProjectStore((s) => s.pickDirectory);
   const linkDirectory = useProjectStore((s) => s.linkDirectory);
   const expandedIds = useProjectStore((s) => s.expandedIds);
   const toggleExpanded = useProjectStore((s) => s.toggleExpanded);
@@ -142,12 +143,8 @@ function ProjectListInner({
   };
 
   const handleLinkDirectory = async (projectId: string) => {
-    const selected = await open({
-      directory: true,
-      multiple: false,
-      title: "案件フォルダを選択",
-    });
-    if (typeof selected === "string") {
+    const selected = await pickDirectory();
+    if (selected) {
       try {
         await linkDirectory(projectId, selected);
         void rescanProject(projectId); // 紐付け直後に初回スキャン

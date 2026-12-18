@@ -12,6 +12,9 @@ export const directoryApi = {
   fetchDirectory: (projectId: string) =>
     invokeCommand<ProjectDirectory | null>("get_project_directory", { projectId }),
 
+  /** ネイティブダイアログで選ばせる。紐付けられるのはここで選ばれたパスだけ */
+  pickDirectory: () => invokeCommand<string | null>("pick_project_directory"),
+
   linkDirectory: (projectId: string, path: string) =>
     invokeCommand<ProjectDirectory>("link_project_directory", { projectId, path }),
 
