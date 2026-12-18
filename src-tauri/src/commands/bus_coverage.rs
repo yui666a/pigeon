@@ -70,8 +70,6 @@ const PENDING: &[&str] = &[
     "list_attachments",
     "get_inline_images",
     "fetch_external_images",
-    "create_account",
-    "remove_account",
     "set_llm_settings",
 ];
 

@@ -1,18 +1,18 @@
-use std::path::Path;
+//! アカウントの command。作成と削除の本体は usecase::cases::account。
 
+use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 
-use crate::attachment_cache::{attachments_cache_root, remove_attachment_cache};
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::commands::blocking::run_blocking;
+use crate::commands::bus;
 use crate::context::Ctx;
-use crate::credentials::{delete_account_secrets, save_password};
-use crate::db::accounts;
+use crate::credentials::password_entry;
 use crate::error::AppError;
 use crate::mail_sync::idle;
 use crate::models::account::{Account, AuthType, CreateAccountRequest};
-use crate::secure_store::SecureStore;
 use crate::state::{DbState, SecureStoreState, SyncLocks};
+use crate::usecase::cases::account::CreateAccountInput;
 use crate::usecase::{dispatch, Registry};
 
 #[tauri::command]
@@ -21,11 +21,9 @@ pub async fn create_account(
     request: CreateAccountRequest,
 ) -> Result<Account, AppError> {
     let account = run_blocking(app.clone(), move |app| {
-        insert_account_with_password(
-            &app.state::<DbState>(),
-            &app.state::<SecureStoreState>(),
-            &request,
-        )
+        save_password_then_create(&app.state::<SecureStoreState>(), request, |input| {
+            tauri::async_runtime::block_on(bus::dispatch(app, "create_account", input))
+        })
     })
     .await?;
 
@@ -55,14 +53,9 @@ pub async fn get_accounts(
 pub async fn remove_account(app: AppHandle, id: String) -> Result<(), AppError> {
     // 削除するアカウントの IDLE 監視を停止する
     idle::stop_watching(&app, &id);
-    let account_id = id.clone();
+    let input = json!({ "account_id": id });
     let result = run_blocking(app.clone(), move |app| {
-        delete_account_and_local_data(
-            &app.state::<DbState>(),
-            app.state::<SecureStoreState>().get()?,
-            &attachments_cache_root(),
-            &account_id,
-        )
+        tauri::async_runtime::block_on(bus::dispatch(app, "remove_account", input))
     })
     .await;
     if result.is_err() {
@@ -72,62 +65,70 @@ pub async fn remove_account(app: AppHandle, id: String) -> Result<(), AppError> 
     result
 }
 
-/// パスワードを保存してからアカウントの行を作る。逆順だと、保存に失敗したときに
-/// パスワードの無い行が残り、同じメールアドレスで作り直すと重複する。
-fn insert_account_with_password(
-    db: &DbState,
+/// パスワードを保存してから、残りの入力で `create` を呼ぶ。逆順だと、保存に失敗した
+/// ときにパスワードの無い行が残り、同じメールアドレスで作り直すと重複する。
+/// `create` が失敗したらパスワードも消す。行が無いので、残すと消す手段が無い。
+fn save_password_then_create(
     secure_store: &SecureStoreState,
-    request: &CreateAccountRequest,
+    request: CreateAccountRequest,
+    create: impl FnOnce(Value) -> Result<Account, AppError>,
 ) -> Result<Account, AppError> {
     let id = uuid::Uuid::new_v4().to_string();
-    let password = match request.auth_type {
-        AuthType::Plain => request.password.as_deref(),
-        AuthType::Oauth2 => None,
-    };
-    if let Some(password) = password {
-        save_password(secure_store.get()?, &id, password)?;
+    let password = request.password.filter(|p| !p.is_empty());
+    let input = serde_json::to_value(CreateAccountInput {
+        id: id.clone(),
+        account_name: request.name,
+        email: request.email,
+        imap_host: request.imap_host,
+        imap_port: request.imap_port,
+        smtp_host: request.smtp_host,
+        smtp_port: request.smtp_port,
+        auth_type: request.auth_type.clone(),
+        provider: request.provider,
+    })
+    .map_err(|e| AppError::Validation(format!("failed to serialize account: {e}")))?;
+    match (request.auth_type, password) {
+        (AuthType::Oauth2, _) => create(input),
+        (AuthType::Plain, Some(password)) => {
+            let (key, value) = password_entry(&id, &password);
+            secure_store
+                .get()?
+                .insert_then(&[(key.as_str(), value)], || create(input))
+        }
+        // 画面では必須の項目。作ると、どこにも接続できないアカウントになる
+        (AuthType::Plain, None) => Err(AppError::Validation("password is required".into())),
     }
-    db.with_conn(|conn| accounts::insert_account_with_id(conn, &id, request))
-        .inspect_err(|_| {
-            if password.is_some() {
-                // 行が無いので、残すと消す手段の無い秘密になる
-                if let Err(e) = secure_store
-                    .get()
-                    .and_then(|store| delete_account_secrets(store, &id))
-                {
-                    eprintln!("[warn] create_account: failed to remove the saved password: {e}");
-                }
-            }
-        })
-}
-
-/// 秘密を消してからアカウントの行を消す。逆順だと、秘密の削除に失敗したときに
-/// 行が無くなっていて、残った秘密を消し直す手段が無い。
-/// 添付キャッシュは行を消した後に消す（失敗しても削除は成功とし、警告だけ残す）。
-fn delete_account_and_local_data(
-    db: &DbState,
-    secure_store: &SecureStore,
-    cache_root: &Path,
-    account_id: &str,
-) -> Result<(), AppError> {
-    delete_account_secrets(secure_store, account_id)?;
-    // 数千件の CASCADE・FTS・ベクトルの削除が走る
-    let mail_ids = db.with_conn(|conn| accounts::delete_account(conn, account_id))?;
-    for mail_id in &mail_ids {
-        remove_attachment_cache(cache_root, mail_id);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::{load_password, save_oauth_token};
-    use crate::models::account::{AccountProvider, OAuthTokenData};
-    use crate::test_helpers::setup_db;
+    use crate::credentials::{load_password, save_password};
+    use crate::db::accounts;
+    use crate::models::account::AccountProvider;
+    use crate::secure_store::SecureStore;
+    use crate::test_helpers::{dispatch_as, setup_db};
+    use crate::usecase::{AuditEntry, Driver, Risk};
 
     fn db() -> DbState {
         DbState(std::sync::Mutex::new(setup_db()))
+    }
+
+    /// acc1（setup_db のアカウント）のパスワードだけが入った SecureStore。
+    fn store_with_acc1() -> SecureStoreState {
+        let store = SecureStore::in_memory();
+        save_password(&store, "acc1", "acc1-pw").unwrap();
+        SecureStoreState::ready(store)
+    }
+
+    fn assert_only_acc1_is_stored(state: &SecureStoreState) {
+        let store = state.get().unwrap();
+        assert_eq!(store.as_in_memory().unwrap().lock_for_test().len(), 1);
+        assert_eq!(load_password(store, "acc1").unwrap(), "acc1-pw");
+    }
+
+    fn account_count(db: &DbState) -> usize {
+        db.with_conn(accounts::list_accounts).unwrap().len()
     }
 
     fn plain_request() -> CreateAccountRequest {
@@ -140,129 +141,124 @@ mod tests {
             smtp_port: 587,
             auth_type: AuthType::Plain,
             provider: AccountProvider::Other,
-            password: Some("pw".into()),
+            password: Some("SECRET-pw".into()),
         }
     }
 
-    fn stored_keys(store: &SecureStore) -> usize {
-        store.as_in_memory().unwrap().lock_for_test().len()
+    /// command と同じ手順で作る。バスを `driver` として呼ぶところだけが違う。
+    fn create(
+        driver: Driver,
+        db: &DbState,
+        state: &SecureStoreState,
+        request: CreateAccountRequest,
+    ) -> (Result<Account, AppError>, Vec<AuditEntry>) {
+        let mut audit = Vec::new();
+        let account = save_password_then_create(state, request, |input| {
+            let (out, entries) =
+                dispatch_as(driver, db, state.get().unwrap(), "create_account", input);
+            audit = entries;
+            Ok(serde_json::from_value(out?).unwrap())
+        });
+        (account, audit)
     }
 
     #[test]
-    fn test_created_account_has_its_password() {
+    fn test_created_account_has_its_password_and_leaves_no_personal_data_in_the_audit() {
         let db = db();
-        let state = SecureStoreState::ready(SecureStore::in_memory());
+        let state = store_with_acc1();
 
-        let account = insert_account_with_password(&db, &state, &plain_request()).unwrap();
+        let (account, audit) = create(Driver::Ui, &db, &state, plain_request());
 
+        let account = account.unwrap();
+        assert_eq!(account.name, "Work");
+        assert_eq!(account.email, "work@example.com");
         assert_eq!(
             load_password(state.get().unwrap(), &account.id).unwrap(),
-            "pw"
+            "SECRET-pw"
         );
         assert!(db
             .with_conn(|conn| accounts::get_account(conn, &account.id))
             .is_ok());
+
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].risk, Risk::Reversible);
+        let summary = &audit[0].input_summary;
+        assert!(summary.contains(&account.id), "{summary}");
+        assert!(summary.contains("imap.example.com"), "{summary}");
+        for hidden in ["SECRET", "work@", "Work"] {
+            assert!(!summary.contains(hidden), "{hidden}: {summary}");
+        }
     }
 
     #[test]
     fn test_no_account_row_is_left_when_the_password_cannot_be_saved() {
         let db = db();
-        let before = db.with_conn(accounts::list_accounts).unwrap().len();
+        let before = account_count(&db);
         let state = SecureStoreState::lazy(|| Err(AppError::Stronghold("keychain denied".into())));
 
-        assert!(insert_account_with_password(&db, &state, &plain_request()).is_err());
+        let err = save_password_then_create(&state, plain_request(), |_| {
+            panic!("パスワードを保存できないうちは行を作らない")
+        })
+        .unwrap_err();
 
-        assert_eq!(db.with_conn(accounts::list_accounts).unwrap().len(), before);
+        assert_eq!(err.to_string(), "Stronghold error: keychain denied");
+        assert_eq!(account_count(&db), before);
     }
 
     #[test]
     fn test_no_password_is_left_when_the_account_row_cannot_be_created() {
-        let db = db();
-        db.with_conn(|conn| {
-            Ok(conn.execute_batch(
-                "CREATE TRIGGER fail_insert BEFORE INSERT ON accounts
-                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
-            )?)
-        })
-        .unwrap();
-        let state = SecureStoreState::ready(SecureStore::in_memory());
+        // 行の追加の失敗と、追加した行を読み直せない失敗（追加も取り消される）
+        for trigger in [
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON accounts
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            "CREATE TRIGGER break_row AFTER INSERT ON accounts
+             BEGIN UPDATE accounts SET imap_port = 'x' WHERE id = NEW.id; END;",
+        ] {
+            let db = db();
+            let before: i64 = count_rows(&db);
+            db.with_conn(|conn| Ok(conn.execute_batch(trigger)?))
+                .unwrap();
+            let state = store_with_acc1();
 
-        assert!(insert_account_with_password(&db, &state, &plain_request()).is_err());
+            let (account, _) = create(Driver::Ui, &db, &state, plain_request());
 
-        assert_eq!(stored_keys(state.get().unwrap()), 0);
-    }
-
-    /// acc1 のメール m1 と、別アカウントのメール（other）に添付キャッシュを作る。
-    fn cached_attachments(db: &DbState) -> tempfile::TempDir {
-        crate::test_helpers::insert_test_mail(&db.0.lock().unwrap(), "m1", "S");
-        let cache = tempfile::tempdir().unwrap();
-        for mail_id in ["m1", "other"] {
-            std::fs::create_dir_all(cache.path().join(mail_id)).unwrap();
-            std::fs::write(cache.path().join(mail_id).join("a.pdf"), b"x").unwrap();
+            assert!(account.is_err());
+            assert_eq!(count_rows(&db), before);
+            assert_only_acc1_is_stored(&state);
         }
-        cache
     }
 
-    #[test]
-    fn test_deleting_an_account_removes_its_attachment_cache() {
-        let db = db();
-        let cache = cached_attachments(&db);
-
-        delete_account_and_local_data(&db, &SecureStore::in_memory(), cache.path(), "acc1")
-            .unwrap();
-
-        assert!(!cache.path().join("m1").exists());
-        assert!(
-            cache.path().join("other/a.pdf").exists(),
-            "ほかのアカウントの添付は残す"
-        );
-    }
-
-    #[test]
-    fn test_attachment_cache_is_kept_when_the_account_cannot_be_deleted() {
-        let db = db();
-        let cache = cached_attachments(&db);
+    fn count_rows(db: &DbState) -> i64 {
         db.with_conn(|conn| {
-            Ok(conn.execute_batch(
-                "CREATE TRIGGER fail_delete BEFORE DELETE ON accounts
-                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
-            )?)
+            Ok(conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))?)
         })
-        .unwrap();
-
-        assert!(delete_account_and_local_data(
-            &db,
-            &SecureStore::in_memory(),
-            cache.path(),
-            "acc1"
-        )
-        .is_err());
-
-        assert!(cache.path().join("m1/a.pdf").exists());
+        .unwrap()
     }
 
     #[test]
-    fn test_deleting_an_account_removes_only_its_own_secrets() {
+    fn test_no_password_is_left_when_the_bus_refuses() {
         let db = db();
-        let store = SecureStore::in_memory();
-        let token = OAuthTokenData {
-            access_token: "at".into(),
-            refresh_token: "rt".into(),
-            expires_at: 9999999999,
-            email: "test@gmail.com".into(),
-        };
-        save_password(&store, "acc1", "pw").unwrap();
-        save_oauth_token(&store, "acc1", &token).unwrap();
-        save_password(&store, "acc2", "other").unwrap();
+        let before = account_count(&db);
+        let state = store_with_acc1();
 
-        let cache = tempfile::tempdir().unwrap();
+        let (account, _) = create(Driver::Mcp, &db, &state, plain_request());
 
-        delete_account_and_local_data(&db, &store, cache.path(), "acc1").unwrap();
+        assert!(account.is_err());
+        assert_eq!(account_count(&db), before);
+        assert_only_acc1_is_stored(&state);
+    }
 
-        assert_eq!(stored_keys(&store), 1);
-        assert_eq!(load_password(&store, "acc2").unwrap(), "other");
-        assert!(db
-            .with_conn(|conn| accounts::get_account(conn, "acc1"))
-            .is_err());
+    #[test]
+    fn test_password_account_without_a_password_is_not_created() {
+        for password in [None, Some(String::new())] {
+            let state = store_with_acc1();
+            let request = CreateAccountRequest {
+                password,
+                ..plain_request()
+            };
+            let out = save_password_then_create(&state, request, |_| panic!("作らない"));
+            assert!(out.is_err());
+            assert_only_acc1_is_stored(&state);
+        }
     }
 }
