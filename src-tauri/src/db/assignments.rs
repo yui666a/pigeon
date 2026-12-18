@@ -1,6 +1,7 @@
 use crate::db::mails::{self, row_to_mail, MAIL_COLUMNS_PREFIXED};
 use crate::error::AppError;
 use crate::models::mail::Mail;
+use crate::threading::{Correspondents, ThreadMailMeta};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
@@ -418,6 +419,9 @@ pub fn move_mail_to_project(
 /// AI 割り当てだけ。要確認（⚠）の推測や、追従で入った割り当て（確信度なし）から
 /// 広げると、確認を経ない推測がスレッド全体と将来の返信へ伝わる。
 ///
+/// 追従させるのは、送信者がスレッドの既存の参加者であるメールだけ
+/// （`mails_from_participants`）。それ以外は未分類に残す。
+///
 /// 判定は `mails::build_threads` と同じロジック（In-Reply-To/References + 件名フォールバック）
 /// をアカウント全フォルダのメールに対して適用する。設計:
 /// docs/archive/specs/2026-07-13-thread-follow-classify-design.md
@@ -429,13 +433,19 @@ pub fn move_mail_to_project(
 /// 戻り値は追従割り当てしたメールIDの一覧。呼び出し側が保留中の分類提案
 /// （`PendingClassifications`）の掃除などの後処理に使う。
 pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<String>, AppError> {
-    // 読み出しは3クエリに固定する: 軽量メタ（本文カラムを読まない）・割り当てマップ・除外集合。
+    // 読み出しは4クエリに固定する: 軽量メタ（本文カラムを読まない）・割り当てマップ・除外集合・
+    // 自分のアドレス。
     // 以前は本文込み全メールのロード + メール毎の get_assignment_info 発行（N+1）だった
     let metas = mails::get_thread_metas_by_account(conn, account_id)?;
     let thread_mail_ids = mails::group_mail_ids_into_threads(&metas);
     let assigned = get_assignment_map_by_account(conn, account_id)?;
     // ユーザーが却下したメールは追従の対象外（トゥームストーン）
     let excluded = get_follow_exclusions(conn, account_id)?;
+    let own_address = crate::db::accounts::get_account(conn, account_id)?
+        .email
+        .to_ascii_lowercase();
+    let metas_by_id: HashMap<&str, &ThreadMailMeta> =
+        metas.iter().map(|m| (m.id.as_str(), m)).collect();
 
     // 追従の書き込みは1トランザクションに束ねる。本処理は一覧取得のたびに再実行される
     // 冪等な処理のため部分成功でも次回リカバリはされるが、単一コミットにすることで
@@ -460,18 +470,68 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
             None => continue,
         };
 
-        for mail_id in mail_ids {
-            // 却下済み（除外トゥームストーンあり）のメールは黙って再割り当てしない。
-            // 割り当て済みのメールもスキップ（スレッドは互いに素なので先読みマップで判定できる）
-            if excluded.contains(mail_id) || assigned.contains_key(mail_id) {
+        // 却下済み（除外トゥームストーンあり）のメールは黙って再割り当てしない
+        let thread: Vec<&ThreadMailMeta> = mail_ids
+            .iter()
+            .filter(|id| !excluded.contains(*id))
+            .filter_map(|id| metas_by_id.get(id.as_str()).copied())
+            .collect();
+        for mail_id in mails_from_participants(&thread, &assigned, &own_address) {
+            // 割り当て済みのメールはスキップ（スレッドは互いに素なので先読みマップで判定できる）
+            if assigned.contains_key(mail_id) {
                 continue;
             }
             assign_mail(&tx, mail_id, target_project, "ai", None)?;
-            followed.push(mail_id.clone());
+            followed.push(mail_id.to_string());
         }
     }
     tx.commit()?;
     Ok(followed)
+}
+
+/// スレッドのうち、既存の参加者が送ったメールの ID を返す。
+///
+/// In-Reply-To / References は送信者が自由に書けるので、スレッドにつながっただけでは
+/// やり取りの相手とみなせない。参加者は、自分と、追従元のメールの送受信者から始め、
+/// 参加者が送ったメールの宛先を加えて広げる（途中で CC に加わった人の返信も追従させる）。
+/// スレッド内の全メールの送受信者を参加者としないのは、部外者の 1 通目が、同じ人の
+/// 2 通目を参加者にしてしまうため。追従済みのメールも、送信者を確かめてから使う。
+fn mails_from_participants<'a>(
+    thread: &[&'a ThreadMailMeta],
+    assigned: &HashMap<String, Assignment>,
+    own_address: &str,
+) -> Vec<&'a str> {
+    let mut participants = HashSet::from([own_address.to_string()]);
+    let mut rest = Vec::new();
+    for meta in thread {
+        let people = Correspondents::of(*meta);
+        if assigned.get(&meta.id).is_some_and(|a| a.is_follow_source()) {
+            participants.extend(people.from);
+            participants.extend(people.recipients);
+        } else {
+            rest.push((meta.id.as_str(), people));
+        }
+    }
+
+    // 日時は送信者が書けて順序の根拠にならないので、増えなくなるまで繰り返す
+    let mut sent_by_participants = Vec::new();
+    loop {
+        let before = rest.len();
+        rest.retain(|(id, people)| {
+            let known = people
+                .from
+                .as_ref()
+                .is_some_and(|from| participants.contains(from));
+            if known {
+                participants.extend(people.recipients.iter().cloned());
+                sent_by_participants.push(*id);
+            }
+            !known
+        });
+        if rest.len() == before {
+            return sent_by_participants;
+        }
+    }
 }
 
 /// スレッド追従の判定に使う割り当ての要約。
@@ -1372,6 +1432,107 @@ mod tests {
                 "{assigned_by} {confidence:?}"
             );
         }
+    }
+
+    /// 確定済みの m1（client → 自分）のスレッドに、(id, from, to) のメールを返信として足す。
+    fn confirmed_thread_with(replies: &[(&str, &str, &str)]) -> Connection {
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        let mut m1 = make_mail("m1", "acc1", "Re: Test", "2026-04-13T10:00:00");
+        m1.message_id = "<m1@example.com>".into();
+        m1.from_addr = "Client <client@example.com>".into();
+        insert_mail(&conn, &m1);
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+        for (i, (id, from, to)) in replies.iter().enumerate() {
+            let mut m = make_mail(
+                id,
+                "acc1",
+                "Re: Test",
+                &format!("2026-04-13T{}:00:00", 11 + i),
+            );
+            m.in_reply_to = Some("<m1@example.com>".into());
+            m.from_addr = from.to_string();
+            m.to_addr = to.to_string();
+            insert_mail(&conn, &m);
+        }
+        conn
+    }
+
+    #[test]
+    fn test_auto_follow_leaves_mail_from_outsider_unclassified() {
+        // Message-ID を知る部外者が、返信を装って案件へ入り込めない。
+        // 2 通送っても、宛先に参加者を並べても、表示名で参加者を名乗っても同じ
+        let conn = confirmed_thread_with(&[
+            (
+                "x1",
+                "evil@attacker.com",
+                "client@example.com, evil@attacker.com",
+            ),
+            ("x2", "evil@attacker.com", "client@example.com"),
+            (
+                "x3",
+                r#""x, client@example.com, y" <evil@attacker.com>"#,
+                "client@example.com",
+            ),
+        ]);
+
+        assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_auto_follow_does_not_trust_already_followed_mail_from_outsider() {
+        // 判定を入れる前に追従で入った部外者のメールを、参加者の根拠にしない
+        let conn = confirmed_thread_with(&[
+            ("x1", "evil@attacker.com", "client@example.com"),
+            ("x2", "evil@attacker.com", "client@example.com"),
+        ]);
+        assign_mail(&conn, "x1", "proj1", "ai", None).unwrap();
+
+        assert!(auto_follow_threads(&conn, "acc1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_auto_follow_includes_person_added_by_participant() {
+        // 参加者が宛先に加えた人の返信は追従する（日時の前後によらない）
+        let conn = confirmed_thread_with(&[
+            ("m2", "New <new@example.com>", "client@example.com"),
+            ("m3", "CLIENT@example.com", "new@example.com"),
+        ]);
+
+        let mut followed = auto_follow_threads(&conn, "acc1").unwrap();
+        followed.sort();
+        assert_eq!(followed, ["m2", "m3"]);
+    }
+
+    #[test]
+    fn test_auto_follow_keeps_following_person_added_by_followed_mail() {
+        // 追従は一覧を開くたびに走る。前回追従したメールで加わった人も参加者のまま
+        let conn = confirmed_thread_with(&[
+            ("m2", "client@example.com", "new@example.com"),
+            ("m3", "new@example.com", "client@example.com"),
+        ]);
+        assign_mail(&conn, "m2", "proj1", "ai", None).unwrap();
+
+        assert_eq!(auto_follow_threads(&conn, "acc1").unwrap(), ["m3"]);
+    }
+
+    #[test]
+    fn test_auto_follow_includes_own_reply_to_mailing_list() {
+        // メーリングリスト宛てのメールには自分のアドレスが載らない
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_reply_pair(&conn);
+        let own = accounts::get_account(&conn, "acc1").unwrap().email;
+        conn.execute(
+            "UPDATE mails SET from_addr = 'a@example.com', to_addr = 'list@example.com' WHERE id = 'm1'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE mails SET from_addr = ?1 WHERE id = 'm2'", [own])
+            .unwrap();
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+
+        assert_eq!(auto_follow_threads(&conn, "acc1").unwrap(), ["m2"]);
     }
 
     #[test]

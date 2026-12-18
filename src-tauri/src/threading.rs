@@ -104,21 +104,32 @@ fn has_fallback_subject(normalized: &str) -> bool {
     !normalized.is_empty() && normalized != NO_SUBJECT
 }
 
-/// 件名フォールバックで「同じやり取りか」を見るための送受信者。
-struct Correspondents {
-    from: Option<String>,
-    recipients: Vec<String>,
+/// 件名フォールバックとスレッド追従で「同じやり取りか」を見るための送受信者。
+pub(crate) struct Correspondents {
+    pub(crate) from: Option<String>,
+    pub(crate) recipients: Vec<String>,
 }
 
 impl Correspondents {
-    fn of<T: ThreadSource>(item: &T) -> Self {
+    pub(crate) fn of<T: ThreadSource>(item: &T) -> Self {
         let mut recipients = addresses(item.to_header());
         recipients.extend(item.cc_header().map(addresses).unwrap_or_default());
         Self {
-            from: addresses(item.sender_header()).into_iter().next(),
+            from: sender_address(item.sender_header()),
             recipients,
         }
     }
+}
+
+/// 差出人のアドレスを小文字で取り出す。表示名は送信者が自由に書けるので、カンマで
+/// 分割しない（`"x, victim@a, y" <real@b>` が victim@a を名乗れてしまう）。
+fn sender_address(header: &str) -> Option<String> {
+    let addr = match (header.rfind('<'), header.rfind('>')) {
+        (Some(l), Some(r)) if l < r => &header[l + 1..r],
+        _ => header,
+    };
+    let addr = addr.trim();
+    addr.contains('@').then(|| addr.to_ascii_lowercase())
 }
 
 /// アドレスのヘッダ値（"Name <a@b>, c@d" など）からアドレスだけを小文字で取り出す。
@@ -325,6 +336,19 @@ fn normalize_subject(subject: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_helpers::make_mail;
+
+    #[test]
+    fn test_sender_address_ignores_addresses_in_display_name() {
+        for (header, expected) in [
+            ("Real@B.com", Some("real@b.com")),
+            ("Name <real@b.com>", Some("real@b.com")),
+            (r#""x, victim@a.com, y" <real@b.com>"#, Some("real@b.com")),
+            (r#""<victim@a.com>" <real@b.com>"#, Some("real@b.com")),
+            ("", None),
+        ] {
+            assert_eq!(sender_address(header).as_deref(), expected, "{header}");
+        }
+    }
 
     #[test]
     fn test_build_threads_by_in_reply_to() {
