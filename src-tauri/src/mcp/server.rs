@@ -3,7 +3,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::cli::runtime::CliRuntime;
 use crate::error::AppError;
+use crate::mcp::egress;
 use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse, INTERNAL_ERROR, METHOD_NOT_FOUND};
+use crate::models::classifier::BODY_PREVIEW_CHARS;
 use crate::usecase::{cases, dispatch, Driver, Registry, UseCaseInfo};
 
 /// UseCase 情報を MCP の tool 定義に変換する。
@@ -15,17 +17,42 @@ pub fn to_tool_definition(info: &UseCaseInfo) -> Value {
     })
 }
 
+/// 出力に無いものを「メールに無い」と誤解させないための、クライアントへの説明。
+///
+/// このサーバーが動いているあいだ GUI は排他ロックのため起動できず、提案は終了すると
+/// 消える。そのため、提案をアプリで承認するよう案内しても利用者は実行できない。
+fn instructions() -> String {
+    format!(
+        "Mail content is limited for privacy. body_text holds at most the first \
+         {BODY_PREVIEW_CHARS} characters, and body_text_truncated is true when it was cut. \
+         HTML bodies, recipients (To/Cc/Bcc), search snippets, classification reasons and \
+         details of some errors are never returned. The Pigeon app cannot start while this \
+         server is in use, so to read a full mail the user must quit this MCP client first \
+         and then open the mail in the app.\n\
+         When classify_batch returns status \"paused\", Pigeon proposes a new project for \
+         proposal.mail_id, but the proposed name and description are not returned. Either \
+         ask the user for a project name, create it with create_project and assign the mail \
+         with bulk_move_mails, or leave the mail unclassified; the user can classify it \
+         again in the app after quitting this client. Calling classify_batch again \
+         continues with the next mail."
+    )
+}
+
 /// tools/call の結果を MCP の CallToolResult に変換する。
 /// UseCase のエラーは JSON-RPC のエラーではなく `isError: true` の
 /// 成功レスポンスで返す（プロトコルエラーと UseCase エラーは別物）。
-pub fn to_call_tool_result(outcome: Result<Value, String>) -> Value {
+///
+/// 出力を ADR 0002 の境界に収めるのもここで行う。use case の結果をクライアントへ
+/// 返す経路はこの関数だけなので、use case ごとに制限を呼び忘れることがない。
+pub fn to_call_tool_result(outcome: Result<Value, AppError>) -> Value {
     match outcome {
         Ok(out) => {
+            let out = egress::restrict(out);
             let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string());
             serde_json::json!({ "content": [{ "type": "text", "text": text }] })
         }
-        Err(message) => serde_json::json!({
-            "content": [{ "type": "text", "text": message }],
+        Err(e) => serde_json::json!({
+            "content": [{ "type": "text", "text": egress::error_message(&e) }],
             "isError": true
         }),
     }
@@ -119,7 +146,8 @@ async fn handle_request(
             serde_json::json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "pigeon", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "pigeon", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": instructions()
             }),
         ),
         "tools/list" => {
@@ -149,14 +177,12 @@ async fn handle_request(
             let runtime = match state.runtime() {
                 Ok(r) => r,
                 Err(e) => {
-                    return JsonRpcResponse::failure(id, INTERNAL_ERROR, e.to_string());
+                    return JsonRpcResponse::failure(id, INTERNAL_ERROR, egress::error_message(&e));
                 }
             };
             // progress は設定しない = NoOpProgressSink。stdout を汚さない。
             let ctx = runtime.ctx();
-            let outcome = dispatch(runtime.registry(), &name, args, &ctx)
-                .await
-                .map_err(|e| e.to_string());
+            let outcome = dispatch(runtime.registry(), &name, args, &ctx).await;
             JsonRpcResponse::success(id, to_call_tool_result(outcome))
         }
         other => JsonRpcResponse::failure(
@@ -188,20 +214,135 @@ mod tests {
 
     #[test]
     fn test_call_tool_result_success_has_no_is_error() {
-        let result = to_call_tool_result(Ok(serde_json::json!({"count": 3})));
+        let result = to_call_tool_result(Ok(serde_json::json!({"mail_count": 3})));
         assert_eq!(result["content"][0]["type"], "text");
         assert!(result["content"][0]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("count")));
+            .is_some_and(|t| t.contains("mail_count")));
         assert!(result.get("isError").is_none());
     }
 
     #[test]
     fn test_call_tool_result_error_is_success_with_is_error_flag() {
         // UseCase のエラーは JSON-RPC エラーではなく isError で返す
-        let result = to_call_tool_result(Err("approval required".to_string()));
+        let result = to_call_tool_result(Err(AppError::Validation("approval required".into())));
         assert_eq!(result["isError"], true);
-        assert_eq!(result["content"][0]["text"], "approval required");
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("approval required")));
+    }
+
+    /// メールを返す tool は、どれも本文の続き・HTML・宛先を返さない（ADR 0002）。
+    #[tokio::test]
+    async fn test_mail_tools_return_only_what_adr_0002_allows() {
+        use std::sync::Mutex;
+
+        use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+        use crate::context::Ctx;
+        use crate::db::{assignments, mails, projects};
+        use crate::state::{DbState, SyncLocks};
+        use crate::test_helpers::{make_mail, setup_db};
+
+        let conn = setup_db();
+        projects::insert_project_with_id(&conn, "p1", "acc1", "案件", None, None, None)
+            .expect("project");
+        for id in ["assigned", "unassigned"] {
+            let subject = format!("見積 {id}");
+            let mut mail = make_mail(id, &format!("<{id}@x>"), &subject, "2026-04-13T10:00:00");
+            mail.body_text = Some(format!("{}TAILSECRET", "あ".repeat(BODY_PREVIEW_CHARS)));
+            mail.body_html = Some("<p>HTMLSECRET</p>".into());
+            mail.to_addr = "to-secret@example.com".into();
+            mail.cc_addr = Some("cc-secret@example.com".into());
+            mails::insert_mail(&conn, &mail).expect("mail");
+        }
+        assignments::assign_mail(&conn, "assigned", "p1", "user", None).expect("assign");
+
+        let db = DbState(Mutex::new(conn));
+        let (pending, batches, locks) = (
+            PendingClassifications::new(),
+            ClassifyBatches::new(),
+            SyncLocks::new(),
+        );
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_driver(Driver::Mcp);
+        let state = ServerState::new();
+
+        for (name, args) in [
+            (
+                "get_threads",
+                serde_json::json!({ "account_id": "acc1", "folder": "INBOX" }),
+            ),
+            (
+                "get_threads_by_project",
+                serde_json::json!({ "project_id": "p1" }),
+            ),
+            (
+                "get_unclassified_threads",
+                serde_json::json!({ "account_id": "acc1" }),
+            ),
+            (
+                // 抜粋は一致した位置の前後なので、冒頭より後ろの本文を含みうる
+                "search_mails",
+                serde_json::json!({ "account_id": "acc1", "query": "TAILSECRET" }),
+            ),
+        ] {
+            let result = to_call_tool_result(dispatch(&state.registry, name, args, &ctx).await);
+            let text = result["content"][0]["text"].as_str().expect("text");
+            assert!(result.get("isError").is_none(), "{name}: {text}");
+            assert!(text.contains("見積"), "{name} はメールを返す: {text}");
+            assert!(text.contains("sender@example.com"), "{name}: {text}");
+            assert!(text.contains("\"body_text_truncated\": true"), "{name}");
+            for secret in ["SECRET", "secret@"] {
+                assert!(
+                    !text.contains(secret),
+                    "{name} が {secret} を返した: {text}"
+                );
+            }
+        }
+    }
+
+    /// `instructions` で案内する手順が、承認を求められずに通る。
+    #[tokio::test]
+    async fn test_proposed_mail_can_be_filed_without_the_app() {
+        use std::sync::Mutex;
+
+        use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+        use crate::context::Ctx;
+        use crate::state::{DbState, SyncLocks};
+        use crate::test_helpers::{insert_test_mail, setup_db};
+
+        let conn = setup_db();
+        insert_test_mail(&conn, "m1", "件名");
+        let db = DbState(Mutex::new(conn));
+        let (pending, batches, locks) = (
+            PendingClassifications::new(),
+            ClassifyBatches::new(),
+            SyncLocks::new(),
+        );
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_driver(Driver::Mcp);
+        let registry = ServerState::new().registry;
+
+        let project = dispatch(
+            &registry,
+            "create_project",
+            serde_json::json!({ "account_id": "acc1", "name": "利用者が答えた名前" }),
+            &ctx,
+        )
+        .await
+        .expect("create_project");
+        let project_id = egress::restrict(project)["id"].clone();
+        dispatch(
+            &registry,
+            "bulk_move_mails",
+            serde_json::json!({ "mail_ids": ["m1"], "project_id": project_id }),
+            &ctx,
+        )
+        .await
+        .expect("bulk_move_mails");
+
+        let unclassified = db
+            .with_conn(|conn| crate::db::assignments::get_unclassified_mail_ids(conn, "acc1"))
+            .expect("unclassified");
+        assert!(unclassified.is_empty(), "{unclassified:?}");
     }
 
     /// tool 一覧はランタイム（DB / SecureStore）に触らず導出できる。
