@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useAccountStore } from "../../stores/accountStore";
 import { useClassifyStore } from "../../stores/classifyStore";
-import { useMailStore } from "../../stores/mailStore";
+import { selectUnclassifiedCount, useMailStore } from "../../stores/mailStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useSelectionStore } from "../../stores/selectionStore";
 import { ClassifyButton } from "./ClassifyButton";
@@ -24,7 +24,7 @@ export function UnclassifiedList() {
     (s) => s.rejectClassification,
   );
   const removeUnclassifiedMail = useMailStore((s) => s.removeUnclassifiedMail);
-  const unclassifiedMails = useMailStore((s) => s.unclassifiedMails);
+  const unclassifiedCount = useMailStore(selectUnclassifiedCount);
   const unclassifiedThreads = useMailStore((s) => s.unclassifiedThreads);
   const fetchUnclassified = useMailStore((s) => s.fetchUnclassified);
   const selectThread = useMailStore((s) => s.selectThread);
@@ -95,7 +95,7 @@ export function UnclassifiedList() {
       <div className="shrink-0 border-b">
         <div className="flex items-center justify-between px-4 py-2">
           <h3 className="text-sm font-medium text-gray-700">
-            未分類メール ({unclassifiedMails.length})
+            未分類メール ({unclassifiedCount})
           </h3>
           <button
             onClick={() => void openEmbeddingMapWindow()}
