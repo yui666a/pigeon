@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ThreadList } from "../components/thread-list/ThreadList";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
+import { useSyncStore } from "../stores/syncStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useSelectionStore } from "../stores/selectionStore";
 
@@ -33,6 +34,8 @@ describe("ThreadList fetch triggers", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
+    });
+    useSyncStore.setState({
       syncingAccounts: {},
       reauthAccounts: {},
       syncProgress: null,
@@ -81,14 +84,14 @@ describe("ThreadList fetch triggers", () => {
     render(<ThreadList viewMode="threads" />);
     await act(async () => {});
 
-    expect(useMailStore.getState().reauthAccounts.acc1).toBe(true);
+    expect(useSyncStore.getState().reauthAccounts.acc1).toBe(true);
     // 先行のキャッシュ取得のみ。再認証が必要なら同期後の再取得はしない
     expect(callsOf("get_threads")).toHaveLength(1);
   });
 
   it("does not show the reauth prompt for another account's reauth error", async () => {
     // 別アカウント（acc2）の再認証エラーで、表示中の acc1 に再ログインを出さない
-    useMailStore.setState({ reauthAccounts: { acc2: true } });
+    useSyncStore.setState({ reauthAccounts: { acc2: true } });
 
     render(<ThreadList viewMode="threads" />);
     await act(async () => {});

@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { useAccountStore } from "../../stores/accountStore";
 import { useComposeStore } from "../../stores/composeStore";
 import { useMailStore } from "../../stores/mailStore";
+import { useSyncStore } from "../../stores/syncStore";
 import { useProjectStore } from "../../stores/projectStore";
 import { useSearchStore } from "../../stores/searchStore";
 import { useUiStore } from "../../stores/uiStore";
@@ -35,8 +36,8 @@ export function Sidebar() {
   const linkDirectory = useProjectStore((s) => s.linkDirectory);
   const rescanProject = useProjectStore((s) => s.rescanProject);
   const selectedProjectId = useProjectStore((s) => s.selectedProjectId);
-  const backfillAccount = useMailStore((s) => s.backfillAccount);
-  const backfillExhausted = useMailStore((s) => s.backfillExhausted);
+  const backfillAccount = useSyncStore((s) => s.backfillAccount);
+  const backfillExhausted = useSyncStore((s) => s.backfillExhausted);
   const openCompose = useComposeStore((s) => s.openCompose);
   const runSearch = useSearchStore((s) => s.runSearch);
   const clearSearch = useSearchStore((s) => s.clearSearch);
