@@ -31,7 +31,6 @@ pub async fn set_flagged(
 }
 
 /// メールを未読に戻す。dispatch バス経由。
-#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn mark_unread(
     registry: State<'_, Registry>,

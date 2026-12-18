@@ -160,7 +160,6 @@ async fn backfill_account_locked(
 /// メールを既読にする。DB は即時更新し、IMAP への \Seen 反映は
 /// バックグラウンドでベストエフォート実行する（失敗してもエラーにしない。
 /// サーバー側の状態は次回同期のフラグ再同期で収束する）。
-#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn mark_read(
     registry: State<'_, Registry>,
@@ -183,7 +182,6 @@ pub async fn mark_read(
 }
 
 /// メールを削除する（単体）。dispatch バス経由（プラン依存 Risk + 監査）。
-#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn delete_mail(
     registry: State<'_, Registry>,
@@ -206,7 +204,6 @@ pub async fn delete_mail(
 }
 
 /// メールをアーカイブする（単体）。dispatch バス経由（プラン依存 Risk + 監査）。
-#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn archive_mail(
     registry: State<'_, Registry>,
@@ -232,7 +229,6 @@ pub async fn archive_mail(
 /// v1 ではローカル更新のみ: アーカイブ時に COPY 先の UID（COPYUID）を保存して
 /// おらずサーバー上のメールを特定できないため、サーバー反映は行わない
 /// （設計書「アーカイブ解除」参照。サーバー側はアーカイブ済みのまま残る）。
-#[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
 pub async fn unarchive_mail(
     registry: State<'_, Registry>,
