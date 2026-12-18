@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::classifier::service::PendingClassifications;
 use crate::context::Ctx;
-use crate::db::assignments;
+use crate::db::assignment_review;
 use crate::error::AppError;
 use crate::usecase::{BulkResult, Registry, Risk, UseCase};
 
@@ -52,7 +52,7 @@ fn move_mail_inner(
     mail_id: &str,
     project_id: &str,
 ) -> Result<(), AppError> {
-    assignments::move_mail_to_project(conn, mail_id, project_id)?;
+    assignment_review::move_mail_to_project(conn, mail_id, project_id)?;
     // 割り当てが確定したので、残っている提案があれば除去する
     pending.remove(mail_id)
 }
@@ -67,7 +67,7 @@ mod tests {
 
     use super::*;
     use crate::classifier::service::ClassifyBatches;
-    use crate::db::{mails, projects};
+    use crate::db::{assignments, mails, projects};
     use crate::models::classifier::{ClassifyAction, ClassifyResult};
     use crate::models::project::CreateProjectRequest;
     use crate::models::project::Project;
@@ -201,7 +201,7 @@ mod tests {
         let proj_b = projects::insert_project(&conn, &req2).unwrap();
 
         assignments::assign_mail(&conn, "m1", &proj_a.id, "ai", Some(0.9)).unwrap();
-        assignments::move_mail_to_project(&conn, "m1", &proj_b.id).unwrap();
+        assignment_review::move_mail_to_project(&conn, "m1", &proj_b.id).unwrap();
 
         let mails_a = assignments::get_mails_by_project(&conn, &proj_a.id).unwrap();
         let mails_b = assignments::get_mails_by_project(&conn, &proj_b.id).unwrap();
@@ -264,7 +264,7 @@ mod tests {
 
         let mut result = BulkResult::new();
         for mail_id in ["m1", "m2"] {
-            let outcome = assignments::move_mail_to_project(&conn, mail_id, &proj.id);
+            let outcome = assignment_review::move_mail_to_project(&conn, mail_id, &proj.id);
             result.push(mail_id.to_string(), outcome);
         }
 
@@ -341,7 +341,7 @@ mod tests {
 
         let mut result = BulkResult::new();
         for mail_id in ["m1", "m2"] {
-            let outcome = assignments::move_mail_to_project(&conn, mail_id, &proj.id);
+            let outcome = assignment_review::move_mail_to_project(&conn, mail_id, &proj.id);
             result.push(mail_id.to_string(), outcome);
         }
 

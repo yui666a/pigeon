@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod approval_queue;
+pub mod assignment_review;
 pub mod assignments;
 pub mod attachments;
 pub mod audit_log;

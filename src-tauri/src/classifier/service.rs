@@ -439,8 +439,11 @@ pub async fn classify_one(
         // cached_context を注入する（スペック§5不変条件2）。判定は呼び出し元に
         // 任せず、LLM へ送る入力を組むこの場所で強制する
         let for_cloud = classifier.is_cloud();
-        let project_summaries =
-            projects::build_project_summaries(&conn, &mail.account_id, for_cloud)?;
+        let project_summaries = crate::classifier::project_summaries::build_project_summaries(
+            &conn,
+            &mail.account_id,
+            for_cloud,
+        )?;
         let corrections =
             assignments::get_recent_corrections(&conn, &mail.account_id, CORRECTION_HISTORY_LIMIT)?;
         (
