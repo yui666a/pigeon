@@ -125,6 +125,17 @@ fn emit_new_mail(app: &AppHandle, account_id: &str) {
     }
 }
 
+/// 再認証が要るので監視をやめ、画面に再ログインの案内を出させる。
+/// 監視は OAuth 完了時の start_watching で再開する。
+fn stop_until_reauth(app: &AppHandle, account_id: &str) -> SessionOutcome {
+    eprintln!("[info] idle: reauth required for {account_id}, stopping watch until re-auth");
+    let event = serde_json::json!({ "account_id": account_id });
+    if let Err(e) = app.emit("reauth-required", event) {
+        eprintln!("[warn] idle: failed to emit reauth-required for {account_id}: {e}");
+    }
+    SessionOutcome::Stop
+}
+
 /// 1回の監視セッション: 接続 → CAPABILITY 確認 → SELECT INBOX → IDLE ループ。
 /// IDLE 非対応サーバーでは 15 分間隔のポーリング（検知イベントのみ）に
 /// フォールバックする。終了理由を SessionOutcome で返す
@@ -167,14 +178,7 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
     };
     let credentials = match resolve_imap_credentials(&account, secure_store).await {
         Ok(creds) => creds,
-        Err(AppError::ReauthRequired(_)) => {
-            // 再認証が必要。OAuth 完了時に start_watching で再スタートされる
-            eprintln!(
-                "[info] idle: reauth required for {}, stopping watch until re-auth",
-                account_id
-            );
-            return SessionOutcome::Stop;
-        }
+        Err(AppError::ReauthRequired(_)) => return stop_until_reauth(app, account_id),
         Err(e) => {
             eprintln!(
                 "[warn] idle: credential resolution failed for {}: {}",
@@ -192,6 +196,7 @@ async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome 
     .await
     {
         Ok(s) => s,
+        Err(AppError::ReauthRequired(_)) => return stop_until_reauth(app, account_id),
         Err(e) => {
             eprintln!("[warn] idle: connect failed for {}: {}", account_id, e);
             return SessionOutcome::ConnectFailed;

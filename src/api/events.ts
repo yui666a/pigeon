@@ -5,6 +5,7 @@ import type {
   MailAssignedEvent,
   NewMailEvent,
   NewMailImportedEvent,
+  ReauthRequiredEvent,
   SyncProgress,
 } from "../types/events";
 
@@ -13,6 +14,7 @@ export interface AppEvents {
   "sync-progress": SyncProgress;
   "backfill-progress": SyncProgress;
   "new-mail-detected": NewMailEvent;
+  "reauth-required": ReauthRequiredEvent;
   "new-mail-imported": NewMailImportedEvent;
   "mail-assigned": MailAssignedEvent;
   "classify-progress": ClassifyProgressEvent;

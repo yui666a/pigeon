@@ -40,6 +40,7 @@ where
 
     let account_id = pending.account_id.clone();
     let (token_response, email) = redeem(pending, code).await?;
+    oauth::ensure_mail_scope(&token_response)?;
 
     // Build token data
     let token_data = oauth::build_token_data(&token_response, &email, None)?;
@@ -271,6 +272,35 @@ mod tests {
             load_oauth_token(&store, "acc-new").unwrap().refresh_token,
             "rt"
         );
+    }
+
+    #[tokio::test]
+    async fn test_login_without_the_mail_permission_is_rejected_and_saves_nothing() {
+        // 同意画面でメールのチェックを外しても、Google はトークンを発行する
+        for (scope, accepted) in [
+            (
+                Some("openid https://www.googleapis.com/auth/userinfo.email"),
+                false,
+            ),
+            (Some("openid https://mail.google.com/"), true),
+            (None, true),
+        ] {
+            let (db, store, oauth_store) = states(oauth::current_timestamp());
+            let result =
+                complete_oauth(&db, &store, &oauth_store, CALLBACK, |pending, code| async {
+                    let (mut response, email) = redeem_ok(pending, code).await?;
+                    response.scope = scope.map(Into::into);
+                    Ok((response, email))
+                })
+                .await;
+
+            assert_eq!(result.is_ok(), accepted, "{scope:?}: {result:?}");
+            let saved = store.as_in_memory().unwrap().lock_for_test().len();
+            assert_eq!(saved > 0, accepted, "{scope:?}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("メール"), "{e}");
+            }
+        }
     }
 
     #[tokio::test]

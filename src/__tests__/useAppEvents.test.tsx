@@ -24,6 +24,7 @@ describe("useAppEvents", () => {
         "mail-assigned",
         "new-mail-detected",
         "new-mail-imported",
+        "reauth-required",
         "sync-progress",
       ]),
     );

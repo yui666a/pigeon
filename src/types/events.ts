@@ -10,6 +10,11 @@ export interface SyncProgress {
   total: number;
 }
 
+/** "reauth-required" イベント（再認証が要るため IMAP IDLE の監視が止まった）のペイロード */
+export interface ReauthRequiredEvent {
+  account_id: string;
+}
+
 /** "new-mail-detected" イベント（IMAP IDLE の新着検知）のペイロード */
 export interface NewMailEvent {
   account_id: string;

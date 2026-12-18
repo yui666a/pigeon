@@ -19,6 +19,7 @@ vi.mock("../../utils/notifyNewMail", () => ({
 let syncProgressHandler: ((event: { payload: unknown }) => void) | null = null;
 let newMailHandler: ((event: { payload: unknown }) => void) | null = null;
 let newMailImportedHandler: ((event: { payload: unknown }) => void) | null = null;
+let reauthHandler: ((event: { payload: unknown }) => void) | null = null;
 let backfillProgressHandler: ((event: { payload: unknown }) => void) | null = null;
 const mockUnlisten = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({
@@ -26,6 +27,7 @@ vi.mock("@tauri-apps/api/event", () => ({
     if (name === "sync-progress") syncProgressHandler = handler;
     if (name === "new-mail-detected") newMailHandler = handler;
     if (name === "new-mail-imported") newMailImportedHandler = handler;
+    if (name === "reauth-required") reauthHandler = handler;
     if (name === "backfill-progress") backfillProgressHandler = handler;
     return Promise.resolve(mockUnlisten);
   }),
@@ -380,6 +382,14 @@ describe("syncStore", () => {
     });
   });
 
+  it("guides to re-login when the new mail watch stops for it", async () => {
+    await useSyncStore.getState().initReauthListener();
+
+    reauthHandler?.({ payload: { account_id: "acc2" } });
+
+    expect(useSyncStore.getState().reauthAccounts).toEqual({ acc2: true });
+  });
+
   describe("backfillAccount", () => {
     it("sets backfilling state, invokes backfill_account with the given limit, and refetches lists", async () => {
       mockInvoke.mockImplementation((cmd: unknown) => {
@@ -435,6 +445,20 @@ describe("syncStore", () => {
       await useSyncStore.getState().backfillAccount("acc1", 5000);
 
       expect(mockInvoke).not.toHaveBeenCalledWith("get_threads", expect.anything());
+    });
+
+    it.each([
+      { error: "Reauth required: acc1", guides: true },
+      { error: "IMAP error: connection lost", guides: false },
+    ])("guides to re-login only when the failure needs it ($error)", async ({ error, guides }) => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "backfill_account" ? Promise.reject(error) : Promise.resolve([]),
+      );
+
+      await useSyncStore.getState().backfillAccount("acc1", 5000);
+
+      expect(useSyncStore.getState().reauthAccounts["acc1"] === true).toBe(guides);
+      expect(useErrorStore.getState().toasts.length > 0).toBe(!guides);
     });
 
     it("does not start another backfill while one is in flight", async () => {
