@@ -4,11 +4,12 @@ use crate::context::Ctx;
 use crate::db::approval_queue;
 use crate::error::AppError;
 use crate::usecase::gate::GateOutcome;
-use crate::usecase::{confirm, gate, AuditEntry, Registry, Risk};
+use crate::usecase::{confirm, gate, AuditEntry, Driver, Registry, Risk};
 
 /// 単一の chokepoint。3 driver すべてがこの 1 関数を通る（特権的な裏口なし）。
 /// lookup → risk 判定 → ゲート → 監査 → 実行 のパイプライン（ADR 0004 D5）。
 ///
+/// - UI 専用の use case は、UI 以外の driver には未登録と同じエラーを返す
 /// - ゲートが RequireConfirmation を返した場合は `Ctx` の Confirmer で人に尋ね、
 ///   承認されなければ実行しない
 /// - ゲートが RequireApproval を返した場合は実行せず承認キューへ積み、
@@ -23,6 +24,7 @@ pub async fn dispatch(
 ) -> Result<Value, AppError> {
     let uc = registry
         .lookup(name)
+        .filter(|uc| ctx.driver() == Driver::Ui || !uc.ui_only())
         .ok_or_else(|| AppError::Validation(format!("unknown use case: {name}")))?;
 
     let risk = uc.risk_json(&input, ctx)?;
@@ -108,6 +110,7 @@ mod tests {
     struct ProbeUseCase {
         name: &'static str,
         risk: Risk,
+        ui_only: bool,
         ran: Arc<AtomicBool>,
     }
     #[async_trait::async_trait]
@@ -119,6 +122,9 @@ mod tests {
         }
         fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
             Ok(self.risk)
+        }
+        fn ui_only(&self) -> bool {
+            self.ui_only
         }
         async fn run(&self, _input: Self::Input, _ctx: &Ctx) -> Result<Self::Output, AppError> {
             self.ran.store(true, Ordering::SeqCst);
@@ -141,9 +147,69 @@ mod tests {
         reg.register(ProbeUseCase {
             name: "probe",
             risk,
+            ui_only: false,
+            ran: Arc::clone(ran),
+        });
+        reg.register(ProbeUseCase {
+            name: "ui_probe",
+            risk,
+            ui_only: true,
             ran: Arc::clone(ran),
         });
         reg
+    }
+
+    #[tokio::test]
+    async fn test_ui_only_use_case_looks_unregistered_to_other_drivers() {
+        for driver in [
+            Driver::CliInteractive,
+            Driver::CliAutomated,
+            Driver::Mcp,
+            Driver::Agent,
+        ] {
+            let (db, pending, batches, locks) = build_states();
+            let confirmer = FakeConfirmer::answering(true);
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks)
+                .with_driver(driver)
+                .with_confirmer(&confirmer);
+            let ran = Arc::new(AtomicBool::new(false));
+            let reg = build_registry(Risk::Sensitive, &ran);
+
+            let err = dispatch(&reg, "ui_probe", json!({}), &ctx)
+                .await
+                .expect_err("UI 以外からは実行できない");
+
+            assert!(err.to_string().contains("unknown use case"), "{err}");
+            assert!(!ran.load(Ordering::SeqCst), "{driver:?}");
+            assert!(confirmer.shown().is_empty(), "{driver:?}");
+            let queued = db
+                .with_conn(crate::db::approval_queue::list_pending)
+                .unwrap();
+            assert!(queued.is_empty(), "承認キューにも積まない: {driver:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ui_only_use_case_runs_from_ui_with_audit() {
+        let (db, pending, batches, locks) = build_states();
+        let sink = InMemoryAuditSink::new();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_audit_sink(&sink);
+        let ran = Arc::new(AtomicBool::new(false));
+        let reg = build_registry(Risk::Reversible, &ran);
+
+        dispatch(&reg, "ui_probe", json!({}), &ctx)
+            .await
+            .expect("UI からは実行できる");
+
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(sink.entries().len(), 1);
+    }
+
+    #[test]
+    fn test_ui_only_use_case_is_not_described_to_other_drivers() {
+        let reg = build_registry(Risk::Read, &Arc::new(AtomicBool::new(false)));
+        let described: Vec<_> = reg.describe().iter().map(|info| info.name).collect();
+        assert_eq!(described, ["echo", "probe"]);
     }
 
     #[tokio::test]

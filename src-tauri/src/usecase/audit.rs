@@ -27,8 +27,11 @@ impl AuditEntry {
     }
 }
 
+/// 利用者が書いた本文のキー。切り詰めでは短い本文が全文残るため、文字数だけにする。
+const CONTENT_KEYS: &[&str] = &["body_text", "body_html"];
+
 /// 監査ログ用の入力要約。対象の特定（mail_id 等）には十分で、
-/// 本文のような長い値は切り詰める（DB への重複保存を避ける）。
+/// 長い値は切り詰め、本文は残さない（DB への重複保存を避ける）。
 pub fn summarize_input(input: &Value) -> String {
     const MAX_STR: usize = 64;
     const MAX_TOTAL: usize = 1000;
@@ -42,7 +45,15 @@ pub fn summarize_input(input: &Value) -> String {
             Value::Array(items) => Value::Array(items.iter().map(truncate_values).collect()),
             Value::Object(map) => Value::Object(
                 map.iter()
-                    .map(|(k, v)| (k.clone(), truncate_values(v)))
+                    .map(|(k, v)| {
+                        let v = match v {
+                            Value::String(s) if CONTENT_KEYS.contains(&k.as_str()) => {
+                                Value::String(format!("（{} 文字）", s.chars().count()))
+                            }
+                            other => truncate_values(other),
+                        };
+                        (k.clone(), v)
+                    })
                     .collect(),
             ),
             other => other.clone(),
@@ -137,6 +148,21 @@ mod tests {
         assert!(summary.contains("m1"), "対象の特定に必要な短い値は残る");
         assert!(!summary.contains(&body), "長い値は切り詰める");
         assert!(summary.len() < 300);
+    }
+
+    #[test]
+    fn test_summarize_keeps_only_the_length_of_short_bodies() {
+        let summary = summarize_input(&json!({
+            "draft": {
+                "subject": "ご連絡",
+                "body_text": "暗証番号は1234です",
+                "body_html": "<p>暗証番号は1234です</p>"
+            },
+            "reply": { "body_text": null }
+        }));
+        assert!(!summary.contains("1234"), "{summary}");
+        assert!(summary.contains("（11 文字）"), "{summary}");
+        assert!(summary.contains("ご連絡"), "{summary}");
     }
 
     #[test]

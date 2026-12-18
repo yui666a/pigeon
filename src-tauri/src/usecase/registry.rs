@@ -34,12 +34,13 @@ impl Registry {
         names
     }
 
-    /// 登録済み UseCase の名前と入力スキーマを昇順で返す。
+    /// UI 以外の driver に公開する UseCase の名前と入力スキーマを昇順で返す。
     pub fn describe(&self) -> Vec<UseCaseInfo> {
         self.names()
             .into_iter()
             .filter_map(|name| {
-                self.map.get(name).map(|uc| UseCaseInfo {
+                let uc = self.map.get(name).filter(|uc| !uc.ui_only())?;
+                Some(UseCaseInfo {
                     name,
                     input_schema: uc.input_schema(),
                 })
