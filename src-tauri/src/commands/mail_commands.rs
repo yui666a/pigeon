@@ -10,7 +10,7 @@ use crate::error::AppError;
 use crate::mail_sync::sync_service;
 use crate::mail_sync::{imap_client, oauth};
 use crate::models::account::{Account, AccountProvider, AuthType};
-use crate::models::mail::{Mail, ThreadPage, UnreadCounts};
+use crate::models::mail::{Mail, ServerLocation, ThreadPage, UnreadCounts};
 use crate::state::{DbState, SecureStoreState, SyncLocks};
 
 /// embed-progress イベントの payload（同期後に走る埋め込みパスの進捗）
@@ -260,9 +260,9 @@ pub(crate) async fn mark_read_service(
     account_id: &str,
     mail_id: &str,
 ) -> Result<(), AppError> {
-    let (folder, uid) = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
+    let location = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
 
-    if crate::commands::mail_policy::is_local_only_folder(&folder) {
+    if crate::commands::mail_policy::is_local_only(&location.folder, location.uid_confirmed) {
         return Ok(());
     }
 
@@ -278,15 +278,14 @@ pub(crate) async fn mark_read_service(
             &auth_type,
             &username,
             &credential,
-            &folder,
-            uid,
+            &location,
             RemoteFlagOp::SetSeen,
         )
         .await
         {
             eprintln!(
                 "[warn] mark_read: failed to set \\Seen on server (mail {}, uid {}): {}",
-                mail_id, uid, e
+                mail_id, location.uid, e
             );
         }
     });
@@ -309,8 +308,7 @@ pub(crate) async fn push_flag_remote(
     auth_type: &AuthType,
     username: &str,
     credential: &str,
-    folder: &str,
-    uid: u32,
+    location: &ServerLocation,
     op: RemoteFlagOp,
 ) -> Result<(), AppError> {
     let mut session = imap_client::connect(
@@ -322,13 +320,11 @@ pub(crate) async fn push_flag_remote(
     )
     .await?;
     let store_result = match op {
-        RemoteFlagOp::SetSeen => imap_client::store_seen_flag(&mut session, folder, uid).await,
-        RemoteFlagOp::RemoveSeen => imap_client::remove_seen_flag(&mut session, folder, uid).await,
-        RemoteFlagOp::SetFlagged => {
-            imap_client::store_flagged(&mut session, folder, uid, true).await
-        }
+        RemoteFlagOp::SetSeen => imap_client::store_seen_flag(&mut session, location).await,
+        RemoteFlagOp::RemoveSeen => imap_client::remove_seen_flag(&mut session, location).await,
+        RemoteFlagOp::SetFlagged => imap_client::store_flagged(&mut session, location, true).await,
         RemoteFlagOp::RemoveFlagged => {
-            imap_client::store_flagged(&mut session, folder, uid, false).await
+            imap_client::store_flagged(&mut session, location, false).await
         }
     };
     if let Err(e) = session.logout().await {
@@ -367,9 +363,9 @@ pub(crate) async fn delete_mail_inner(
     mail_id: &str,
 ) -> Result<(), AppError> {
     // サーバー処理中は DB ロックを保持しない
-    let mail = state.with_conn(|conn| mails::get_mail_by_id(conn, mail_id))?;
+    let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
 
-    if plan_delete(&mail.folder) == DeletePlan::Server {
+    if plan_delete(&location.folder, location.uid_confirmed) == DeletePlan::Server {
         let (auth_type, username, credential) = creds
             .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
             .await?;
@@ -379,8 +375,7 @@ pub(crate) async fn delete_mail_inner(
             auth_type,
             username,
             credential,
-            &mail.folder,
-            mail.uid,
+            &location,
         )
         .await?;
     }
@@ -428,9 +423,14 @@ pub(crate) async fn archive_mail_inner(
     creds: &tokio::sync::OnceCell<ImapCredentials>,
     mail_id: &str,
 ) -> Result<(), AppError> {
-    let mail = state.with_conn(|conn| mails::get_mail_by_id(conn, mail_id))?;
+    let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
 
-    let plan = plan_archive(&account.provider, &mail.folder, archive_folder);
+    let plan = plan_archive(
+        &account.provider,
+        &location.folder,
+        location.uid_confirmed,
+        archive_folder,
+    );
     if plan != ArchivePlan::LocalOnly {
         let copy_dest = match &plan {
             ArchivePlan::CopyThenDelete(dest) => Some(dest.as_str()),
@@ -445,8 +445,7 @@ pub(crate) async fn archive_mail_inner(
             auth_type,
             username,
             credential,
-            &mail.folder,
-            mail.uid,
+            &location,
             copy_dest,
         )
         .await?;
@@ -679,6 +678,10 @@ mod tests {
 
         let updated = mails::get_mail_by_id(&conn, "m1").unwrap();
         assert_eq!(updated.folder, "INBOX");
+        assert!(
+            !updated.uid_confirmed,
+            "INBOX での uid は分からないので、サーバー操作に使わせない"
+        );
     }
 
     #[test]

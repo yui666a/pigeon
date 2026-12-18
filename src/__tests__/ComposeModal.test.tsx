@@ -48,6 +48,7 @@ describe("ComposeModal", () => {
       format: "plain",
       attachments: [],
       sending: false,
+      outcomeUnknown: false,
       replyToMailId: null,
       accountId: "acc1",
     });
@@ -74,6 +75,25 @@ describe("ComposeModal", () => {
     expect(
       screen.getByRole("button", { name: "破棄" }),
     ).toBeInTheDocument();
+  });
+
+  it("送信結果が不明なら警告を出し続け、送信ボタンを再送と分かる文言にする", () => {
+    useComposeStore.setState({ isOpen: true, outcomeUnknown: true });
+    render(<ComposeModal />);
+    expect(screen.getByRole("alert")).toHaveTextContent("届いている可能性があります");
+    expect(screen.getByRole("button", { name: "再送" })).toBeInTheDocument();
+  });
+
+  it("送信結果が不明なときの再送は確認で取り消せる", async () => {
+    vi.mocked(ask).mockResolvedValue(false);
+    useComposeStore.setState({ isOpen: true, outcomeUnknown: true, to: "a@ex.com" });
+    render(<ComposeModal />);
+
+    fireEvent.click(screen.getByRole("button", { name: "再送" }));
+    await vi.waitFor(() => expect(vi.mocked(ask)).toHaveBeenCalled());
+    await Promise.resolve();
+
+    expect(mockInvoke).not.toHaveBeenCalledWith("send_mail", expect.anything());
   });
 
   it("送信元アカウントのアドレスを From に表示する", () => {
@@ -155,6 +175,12 @@ describe("ComposeModal", () => {
     useComposeStore.setState({ isOpen: true, to: "a@ex.com", accountId: null });
     render(<ComposeModal />);
     expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
+  });
+
+  it("モーダルのダイアログとして開く", () => {
+    useComposeStore.setState({ isOpen: true, mode: "new" });
+    render(<ComposeModal />);
+    expect(screen.getByRole("dialog", { name: "新規作成" })).toHaveAttribute("aria-modal", "true");
   });
 
   it("closes on Escape", () => {

@@ -13,6 +13,18 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 use crate::error::AppError;
 use crate::models::account::AuthType;
+use crate::models::mail::ServerLocation;
+
+/// async-imap がストリームに求める境界。メールを操作する関数をこれで受けるのは、
+/// 「照合に失敗したら何も送らない」ことを TLS 無しの偽サーバーで検証するため。
+pub trait ImapStream:
+    futures::AsyncRead + futures::AsyncWrite + Unpin + std::fmt::Debug + Send
+{
+}
+impl<T: futures::AsyncRead + futures::AsyncWrite + Unpin + std::fmt::Debug + Send> ImapStream
+    for T
+{
+}
 
 pub(crate) type ImapSession = Session<TlsStream<Compat<InactivityTimeout<TcpStream>>>>;
 
@@ -592,22 +604,39 @@ pub async fn fetch_flag_map(
         .collect())
 }
 
+/// 保存済みの uid でメールを操作・取得する前の SELECT。UIDVALIDITY が uid を取り込んだ
+/// ときから変わっていたら、同じ uid は別のメールを指す（RFC 3501 §2.3.1.1）ので止める。
+/// ローカルの行の未確定化は次の同期に任せる（ここでは何も操作しないだけで安全側に倒れる）。
+async fn select_location(
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
+) -> Result<(), AppError> {
+    let mailbox = session
+        .select(&location.folder)
+        .await
+        .map_err(|e| AppError::Imap(format!("Select folder failed: {}", e)))?;
+    match (location.uid_validity, mailbox.uid_validity) {
+        (Some(stored), Some(current)) if stored != current => Err(AppError::Imap(format!(
+            "サーバー側で {} のメール番号が振り直されたため中止しました。同期してから再度お試しください",
+            location.folder
+        ))),
+        // どちらかが無ければ照合できない（未記録・UIDVALIDITY を返さないサーバー）
+        _ => Ok(()),
+    }
+}
+
 /// 指定 UID のメールに指定フラグ（例: "\\Seen"）を付与・除去する（STORE の共通処理）。
 /// mark_read / mark_unread / set_flagged のサーバー反映がすべてこの形なので集約する。
 async fn store_flag_delta(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
     flag: &str,
     add: bool,
 ) -> Result<(), AppError> {
-    session
-        .select(folder)
-        .await
-        .map_err(|e| AppError::Imap(format!("Select folder failed: {}", e)))?;
+    select_location(session, location).await?;
     let query = format!("{}FLAGS.SILENT ({})", if add { "+" } else { "-" }, flag);
     let _updates: Vec<_> = session
-        .uid_store(uid.to_string(), &query)
+        .uid_store(location.uid.to_string(), &query)
         .await
         .map_err(|e| AppError::Imap(format!("UID STORE failed: {}", e)))?
         .try_collect()
@@ -618,30 +647,27 @@ async fn store_flag_delta(
 
 /// 指定 UID のメールに \Seen フラグを付ける（既読のサーバー反映）。
 pub async fn store_seen_flag(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
 ) -> Result<(), AppError> {
-    store_flag_delta(session, folder, uid, "\\Seen", true).await
+    store_flag_delta(session, location, "\\Seen", true).await
 }
 
 /// 指定 UID のメールから \Seen フラグを外す（未読に戻すサーバー反映）。
 pub async fn remove_seen_flag(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
 ) -> Result<(), AppError> {
-    store_flag_delta(session, folder, uid, "\\Seen", false).await
+    store_flag_delta(session, location, "\\Seen", false).await
 }
 
 /// 指定 UID のメールの \Flagged を付与・除去する（スター/フラグのサーバー反映）。
 pub async fn store_flagged(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
     flagged: bool,
 ) -> Result<(), AppError> {
-    store_flag_delta(session, folder, uid, "\\Flagged", flagged).await
+    store_flag_delta(session, location, "\\Flagged", flagged).await
 }
 
 /// UID 指定で元メール（RFC822 全文）を1通取得する。
@@ -663,18 +689,14 @@ fn ensure_raw_fetch_size(uid: u32, size: Option<u32>) -> Result<(), AppError> {
 }
 
 pub async fn fetch_mail_raw(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
 ) -> Result<Vec<u8>, AppError> {
-    session
-        .select(folder)
-        .await
-        .map_err(|e| AppError::Imap(format!("Select folder failed: {}", e)))?;
+    select_location(session, location).await?;
 
     // 全量取得の前にサイズだけを軽量取得して上限を検査する
     let size_messages: Vec<_> = session
-        .uid_fetch(uid.to_string(), FETCH_ITEMS_SIZE)
+        .uid_fetch(location.uid.to_string(), FETCH_ITEMS_SIZE)
         .await
         .map_err(|e| AppError::Imap(format!("Size fetch failed: {}", e)))?
         .try_collect()
@@ -682,12 +704,12 @@ pub async fn fetch_mail_raw(
         .map_err(|e| AppError::Imap(format!("Size stream failed: {}", e)))?;
     let size = size_messages
         .iter()
-        .find(|m| m.uid == Some(uid))
+        .find(|m| m.uid == Some(location.uid))
         .and_then(|m| m.size);
-    ensure_raw_fetch_size(uid, size)?;
+    ensure_raw_fetch_size(location.uid, size)?;
 
     let messages: Vec<_> = session
-        .uid_fetch(uid.to_string(), FETCH_ITEMS_RAW)
+        .uid_fetch(location.uid.to_string(), FETCH_ITEMS_RAW)
         .await
         .map_err(|e| AppError::Imap(format!("Mail fetch failed: {}", e)))?
         .try_collect()
@@ -696,10 +718,10 @@ pub async fn fetch_mail_raw(
 
     messages
         .iter()
-        .find(|m| m.uid == Some(uid))
+        .find(|m| m.uid == Some(location.uid))
         .and_then(|m| m.body())
         .map(|b| b.to_vec())
-        .ok_or_else(|| AppError::Imap(format!("Mail not found on server (uid={})", uid)))
+        .ok_or_else(|| AppError::Imap(format!("Mail not found on server (uid={})", location.uid)))
 }
 
 /// 送信済みメールを指定フォルダへ保存する（IMAP APPEND）。
@@ -727,7 +749,7 @@ pub async fn append_message(
 /// EXPUNGE を実行する。UIDPLUS 対応サーバーでは UID EXPUNGE で対象 UID のみを
 /// 削除し、非対応なら通常 EXPUNGE にフォールバックする（設計書
 /// 2026-07-12-mail-delete-archive-design.md「EXPUNGE の方式」参照）。
-async fn expunge_uid(session: &mut ImapSession, uid: u32) -> Result<(), AppError> {
+async fn expunge_uid(session: &mut Session<impl ImapStream>, uid: u32) -> Result<(), AppError> {
     let supports_uidplus = session
         .capabilities()
         .await
@@ -756,37 +778,33 @@ async fn expunge_uid(session: &mut ImapSession, uid: u32) -> Result<(), AppError
 /// 指定 UID のメールをフォルダから完全に削除する
 /// （SELECT → \Deleted 付与 → EXPUNGE）。
 pub async fn delete_message(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
 ) -> Result<(), AppError> {
-    session
-        .select(folder)
-        .await
-        .map_err(|e| AppError::Imap(format!("Select folder failed: {}", e)))?;
+    select_location(session, location).await?;
     let _updates: Vec<_> = session
-        .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+        .uid_store(location.uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
         .await
         .map_err(|e| AppError::Imap(format!("UID STORE failed: {}", e)))?
         .try_collect()
         .await
         .map_err(|e| AppError::Imap(format!("UID STORE stream failed: {}", e)))?;
-    expunge_uid(session, uid).await
+    expunge_uid(session, location.uid).await
 }
 
 /// 指定 UID のメールを dest フォルダへ UID COPY する。
 /// フォルダ不在等で COPY が失敗した場合は CREATE を試みて 1 回だけ再試行する。
 pub async fn copy_message(
-    session: &mut ImapSession,
-    folder: &str,
-    uid: u32,
+    session: &mut Session<impl ImapStream>,
+    location: &ServerLocation,
     dest: &str,
 ) -> Result<(), AppError> {
-    session
-        .select(folder)
+    select_location(session, location).await?;
+    if session
+        .uid_copy(location.uid.to_string(), dest)
         .await
-        .map_err(|e| AppError::Imap(format!("Select folder failed: {}", e)))?;
-    if session.uid_copy(uid.to_string(), dest).await.is_ok() {
+        .is_ok()
+    {
         return Ok(());
     }
     // アーカイブフォルダが未作成の可能性: CREATE して再試行
@@ -795,7 +813,7 @@ pub async fn copy_message(
         eprintln!("[warn] CREATE {} failed (may already exist): {}", dest, e);
     }
     session
-        .uid_copy(uid.to_string(), dest)
+        .uid_copy(location.uid.to_string(), dest)
         .await
         .map_err(|e| AppError::Imap(format!("UID COPY to {} failed: {}", dest, e)))
 }
@@ -835,8 +853,7 @@ pub async fn delete_message_remote(
     auth_type: &AuthType,
     username: &str,
     credential: &str,
-    folder: &str,
-    uid: u32,
+    location: &ServerLocation,
 ) -> Result<(), AppError> {
     let mut session = connect(host, port, auth_type, username, credential).await?;
     let result = {
@@ -844,13 +861,13 @@ pub async fn delete_message_remote(
         // 危険（ゴミ箱移動のつもりが復元不能になる）ためエラーとして返す
         match find_trash_folder(&mut session).await {
             Err(e) => Err(e),
-            Ok(Some(trash)) if trash != folder => {
-                match copy_message(&mut session, folder, uid, &trash).await {
-                    Ok(()) => delete_message(&mut session, folder, uid).await,
+            Ok(Some(trash)) if trash != location.folder => {
+                match copy_message(&mut session, location, &trash).await {
+                    Ok(()) => delete_message(&mut session, location).await,
                     Err(e) => Err(e),
                 }
             }
-            Ok(_) => delete_message(&mut session, folder, uid).await,
+            Ok(_) => delete_message(&mut session, location).await,
         }
     };
     if let Err(e) = session.logout().await {
@@ -869,18 +886,17 @@ pub async fn archive_message_remote(
     auth_type: &AuthType,
     username: &str,
     credential: &str,
-    folder: &str,
-    uid: u32,
+    location: &ServerLocation,
     copy_dest: Option<&str>,
 ) -> Result<(), AppError> {
     let mut session = connect(host, port, auth_type, username, credential).await?;
     let result = {
         let copy_result = match copy_dest {
-            Some(dest) => copy_message(&mut session, folder, uid, dest).await,
+            Some(dest) => copy_message(&mut session, location, dest).await,
             None => Ok(()),
         };
         match copy_result {
-            Ok(()) => delete_message(&mut session, folder, uid).await,
+            Ok(()) => delete_message(&mut session, location).await,
             Err(e) => Err(e),
         }
     };
@@ -926,6 +942,87 @@ pub async fn list_folders(session: &mut ImapSession) -> Result<Vec<String>, AppE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- UIDVALIDITY の照合（振り直し後の uid は別メールを指す） ---
+
+    /// SELECT に UIDVALIDITY 200 を返し、ほかのコマンドはすべて OK にするサーバーへの
+    /// session と、サーバーが受け取ったコマンド行。
+    async fn session_with_uid_validity_200() -> (
+        Session<Compat<tokio::io::DuplexStream>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(4096);
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = received.clone();
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server);
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap();
+                let untagged = if command.starts_with("SELECT") {
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 200] valid\r\n"
+                } else {
+                    ""
+                };
+                let reply = format!("{untagged}{tag} OK done\r\n");
+                log.lock().unwrap().push(command.to_string());
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client.compat());
+        client.read_response().await.unwrap();
+        let session = client.login("u", "p").await.unwrap();
+        received.lock().unwrap().clear();
+        (session, received)
+    }
+
+    fn inbox_location(uid_validity: Option<u32>) -> ServerLocation {
+        ServerLocation {
+            folder: "INBOX".into(),
+            uid: 5,
+            uid_confirmed: true,
+            uid_validity,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_changed_uid_validity_stops_every_operation_before_touching_mail() {
+        let (mut session, received) = session_with_uid_validity_200().await;
+        let stale = inbox_location(Some(100));
+
+        assert!(delete_message(&mut session, &stale).await.is_err());
+        assert!(copy_message(&mut session, &stale, "Archive").await.is_err());
+        assert!(store_seen_flag(&mut session, &stale).await.is_err());
+        assert!(remove_seen_flag(&mut session, &stale).await.is_err());
+        assert!(store_flagged(&mut session, &stale, true).await.is_err());
+        assert!(fetch_mail_raw(&mut session, &stale).await.is_err());
+
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 6);
+        assert!(
+            received.iter().all(|c| c.starts_with("SELECT")),
+            "SELECT 以外を送ってはならない: {received:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_same_or_unknown_uid_validity_lets_the_operation_through() {
+        let (mut session, received) = session_with_uid_validity_200().await;
+        for validity in [Some(200), None] {
+            store_seen_flag(&mut session, &inbox_location(validity))
+                .await
+                .unwrap();
+        }
+        let stores = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("UID STORE 5"))
+            .count();
+        assert_eq!(stores, 2);
+    }
 
     // --- 無通信タイムアウト（応答しないサーバーで同期・IDLE が止まらない） ---
 
