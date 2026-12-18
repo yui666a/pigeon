@@ -57,14 +57,14 @@ pub(crate) async fn set_flagged_service(
     let (auth_type, username, credential) =
         resolve_imap_credentials(&account, secure_store).await?;
 
-    let mail_id = mail_id.to_string();
     let op = if flagged {
         RemoteFlagOp::SetFlagged
     } else {
         RemoteFlagOp::RemoveFlagged
     };
-    run_server_push(background, async move {
-        if let Err(e) = push_flag_remote(
+    let label = format!("set_flagged (mail {mail_id}, uid {uid})");
+    run_server_push(background, label, async move {
+        push_flag_remote(
             &account,
             &auth_type,
             &username,
@@ -74,15 +74,8 @@ pub(crate) async fn set_flagged_service(
             op,
         )
         .await
-        {
-            eprintln!(
-                "[warn] set_flagged: failed to set \\Flagged on server (mail {}, uid {}): {}",
-                mail_id, uid, e
-            );
-        }
     })
-    .await;
-    Ok(())
+    .await
 }
 
 /// メールを未読に戻す。dispatch バス経由。
@@ -128,9 +121,9 @@ pub(crate) async fn mark_unread_service(
     let (auth_type, username, credential) =
         resolve_imap_credentials(&account, secure_store).await?;
 
-    let mail_id = mail_id.to_string();
-    run_server_push(background, async move {
-        if let Err(e) = push_flag_remote(
+    let label = format!("mark_unread (mail {mail_id}, uid {uid})");
+    run_server_push(background, label, async move {
+        push_flag_remote(
             &account,
             &auth_type,
             &username,
@@ -140,13 +133,6 @@ pub(crate) async fn mark_unread_service(
             RemoteFlagOp::RemoveSeen,
         )
         .await
-        {
-            eprintln!(
-                "[warn] mark_unread: failed to remove \\Seen on server (mail {}, uid {}): {}",
-                mail_id, uid, e
-            );
-        }
     })
-    .await;
-    Ok(())
+    .await
 }

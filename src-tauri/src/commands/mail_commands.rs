@@ -235,17 +235,27 @@ pub async fn mark_read(
 }
 
 /// サーバー反映（既読・未読・スター）を、`background` なら投げっぱなしで、
-/// そうでなければ完了まで待って実行する。どちらでも失敗はログだけで、DB の更新は
-/// 戻さない（次回同期のフラグ再同期で収束する）。
+/// そうでなければ完了まで待って実行する。投げっぱなしの失敗は返す相手がいないので
+/// ログだけにし、待つ場合は呼び出し側が結果を知るために待っているので Err で返す。
+/// どちらでも DB の更新は戻さない（次回同期のフラグ再同期で収束する）。
 pub(crate) async fn run_server_push(
     background: bool,
-    push: impl std::future::Future<Output = ()> + Send + 'static,
-) {
-    if background {
-        tauri::async_runtime::spawn(push);
-    } else {
-        push.await;
+    label: String,
+    push: impl std::future::Future<Output = Result<(), AppError>> + Send + 'static,
+) -> Result<(), AppError> {
+    if !background {
+        return push.await.map_err(|e| {
+            AppError::Imap(format!(
+                "サーバーへの反映に失敗しました。ローカルの変更は次回の同期でサーバーの状態に戻ります: {e}"
+            ))
+        });
     }
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = push.await {
+            eprintln!("[warn] {label}: failed to update the flag on server: {e}");
+        }
+    });
+    Ok(())
 }
 
 /// mark_read の本体（Ctx 非依存な service 関数。use case と command が共用）。
@@ -269,9 +279,9 @@ pub(crate) async fn mark_read_service(
         resolve_imap_credentials(&account, secure_store).await?;
 
     // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
-    let mail_id = mail_id.to_string();
-    run_server_push(background, async move {
-        if let Err(e) = push_flag_remote(
+    let label = format!("mark_read (mail {mail_id}, uid {uid})");
+    run_server_push(background, label, async move {
+        push_flag_remote(
             &account,
             &auth_type,
             &username,
@@ -281,15 +291,8 @@ pub(crate) async fn mark_read_service(
             RemoteFlagOp::SetSeen,
         )
         .await
-        {
-            eprintln!(
-                "[warn] mark_read: failed to set \\Seen on server (mail {}, uid {}): {}",
-                mail_id, uid, e
-            );
-        }
     })
-    .await;
-    Ok(())
+    .await
 }
 
 /// バックグラウンドで反映するフラグ操作の種別。

@@ -155,12 +155,35 @@ mod tests {
     async fn test_waiting_push_completes_before_returning() {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = done.clone();
-        crate::commands::mail_commands::run_server_push(false, async move {
+        crate::commands::mail_commands::run_server_push(false, "t".into(), async move {
             tokio::task::yield_now().await;
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_waiting_push_reports_the_server_failure() {
+        // CLI / MCP が成功（終了コード 0）を返すと、次回同期で変更が戻ることに気づけない
+        let result = crate::commands::mail_commands::run_server_push(false, "t".into(), async {
+            Err(AppError::Imap("offline".into()))
         })
         .await;
-        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("サーバーへの反映に失敗"), "{message}");
+        assert!(message.contains("offline"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_background_push_does_not_fail_the_operation() {
+        let result = crate::commands::mail_commands::run_server_push(true, "t".into(), async {
+            Err(AppError::Imap("offline".into()))
+        })
+        .await;
+        assert!(result.is_ok());
     }
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
