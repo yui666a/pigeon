@@ -37,13 +37,11 @@ pub async fn run_embedding_pass(
         if batch.is_empty() {
             break;
         }
-        db.with_conn(|conn| {
-            for (mail_id, subject, body) in &batch {
-                let pieces = chunk_mail(subject, body.as_deref());
-                chunks::insert_chunks(conn, mail_id, &pieces)?;
-            }
-            Ok(())
-        })?;
+        // 分割はロックの外で行い、ロックは 1 通の書き込みごとに手放す
+        for (mail_id, subject, body) in &batch {
+            let pieces = chunk_mail(subject, body.as_deref());
+            db.with_conn(|conn| chunks::insert_chunks(conn, mail_id, &pieces))?;
+        }
     }
 
     // 2. 埋め込み: キューが尽きるか接続エラーまで
