@@ -68,14 +68,16 @@ CREATE TABLE classification_log (
     account_id    TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     -- AI が選んだ行動: 'assign' | 'create' | 'unclassified'
     action        TEXT NOT NULL CHECK(action IN ('assign', 'create', 'unclassified')),
-    -- assign のとき提案先の案件。case は残すが案件削除で参照は切れる
+    -- assign のとき提案先の案件。case は残すが案件削除で参照は切れる。
+    -- LLM が存在しない・他アカウントの案件 ID を返したときは NULL（判断だけ残す）
     project_id    TEXT REFERENCES projects(id) ON DELETE SET NULL,
     -- 提案時点の案件パスのスナップショット（案件が消えても意味を保つ）
     project_path  TEXT,
     -- create のとき提案された案件名
     proposed_name TEXT,
     confidence    REAL NOT NULL,
-    -- 確信度ゲートを通過して実際に mail_project_assignments へ書かれたか
+    -- 実際に mail_project_assignments へ書かれたか（確信度ゲートを通過しても、
+    -- 案件の帰属検証で未分類に戻したものは 0）
     persisted     INTEGER NOT NULL CHECK(persisted IN (0, 1)),
     -- 判断に使ったモデル（プロバイダ:モデル名）。キャリブレーション比較の軸
     model         TEXT,
