@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useAccountStore } from "../stores/accountStore";
 import { useClassifyStore } from "../stores/classifyStore";
 import { useMailStore } from "../stores/mailStore";
+import { useSyncStore } from "../stores/syncStore";
 
 /**
  * Tauri イベントの購読はここ（App 直下で1回）に集める。
@@ -10,10 +11,11 @@ import { useMailStore } from "../stores/mailStore";
 export function useAppEvents() {
   useEffect(() => {
     const mail = useMailStore.getState();
+    const sync = useSyncStore.getState();
     const subscriptions = [
-      mail.initSyncListener(),
-      mail.initBackfillListener(),
-      mail.initNewMailListener(),
+      sync.initSyncListener(),
+      sync.initBackfillListener(),
+      sync.initNewMailListener(),
       mail.initMailAssignedListener(),
       useClassifyStore.getState().initProgressListener(),
       useAccountStore.getState().initDeepLinkListener(),

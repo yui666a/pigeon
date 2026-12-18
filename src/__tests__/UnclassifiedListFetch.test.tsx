@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { UnclassifiedList } from "../components/thread-list/UnclassifiedList";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
+import { useSyncStore } from "../stores/syncStore";
 import { useClassifyStore } from "../stores/classifyStore";
 import { useProjectStore } from "../stores/projectStore";
 
@@ -25,10 +26,13 @@ describe("UnclassifiedList fetch triggers", () => {
     useMailStore.setState({
       unclassifiedThreads: [],
       threads: [],
-      syncingAccounts: {},
-      reauthAccounts: {},
       selectedThread: null,
       selectedMail: null,
+    
+    });
+    useSyncStore.setState({
+      syncingAccounts: {},
+      reauthAccounts: {},
       syncProgress: null,
     });
     useClassifyStore.setState({

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { UnclassifiedList } from "../components/thread-list/UnclassifiedList";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
+import { useSyncStore } from "../stores/syncStore";
 import { useClassifyStore } from "../stores/classifyStore";
 import { useProjectStore } from "../stores/projectStore";
 import type { Mail, Thread } from "../types/mail";
@@ -60,10 +61,13 @@ describe("UnclassifiedList paging", () => {
       unclassifiedThreads: mails.map(threadOf),
       hasMoreUnclassified: true,
       threads: [],
-      syncingAccounts: {},
-      reauthAccounts: {},
       selectedThread: null,
       selectedMail: null,
+    
+    });
+    useSyncStore.setState({
+      syncingAccounts: {},
+      reauthAccounts: {},
       syncProgress: null,
     });
     useClassifyStore.setState({

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ThreadList } from "../components/thread-list/ThreadList";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
+import { useSyncStore } from "../stores/syncStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useUiStore } from "../stores/uiStore";
 import type { Thread } from "../types/mail";
@@ -36,9 +37,12 @@ describe("ThreadList paging", () => {
     useMailStore.setState({
       threads: Array.from({ length: 200 }, (_, i) => thread(i)),
       hasMoreThreads: true,
+      selectedThread: null,
+    
+    });
+    useSyncStore.setState({
       syncingAccounts: {},
       reauthAccounts: {},
-      selectedThread: null,
       syncProgress: null,
     });
   });

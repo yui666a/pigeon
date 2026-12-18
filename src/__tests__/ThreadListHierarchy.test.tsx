@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ThreadList } from "../components/thread-list/ThreadList";
 import { useAccountStore } from "../stores/accountStore";
 import { useMailStore } from "../stores/mailStore";
+import { useSyncStore } from "../stores/syncStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useSelectionStore } from "../stores/selectionStore";
 import type { Project } from "../types/project";
@@ -50,6 +51,9 @@ describe("ThreadList hierarchy display", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
+    
+    });
+    useSyncStore.setState({
       syncingAccounts: {},
       reauthAccounts: {},
       syncProgress: null,

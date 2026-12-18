@@ -1,19 +1,15 @@
 import { create } from "zustand";
 import { listenTo } from "../api/events";
 import type { BulkResult, Mail, Thread, ThreadPage, UnreadCounts } from "../types/mail";
-import type {
-  MailAssignedEvent,
-  SyncProgress,
-} from "../types/events";
+import type { MailAssignedEvent } from "../types/events";
 import { mailApi } from "../api/mailApi";
-import { errorMessage, isReauthError } from "../api/errors";
+import { errorMessage } from "../api/errors";
 import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
 import { useProjectStore } from "./projectStore";
 import { useUiStore } from "./uiStore";
 import { buildProjectTree, collectSubtreeIds } from "./projectTree";
 import { getViewingProjectId } from "../utils/viewingProject";
-import { notifyNewMail } from "../utils/notifyNewMail";
 import { INBOX_FOLDER } from "../constants/folders";
 import { THREAD_PAGE_SIZE } from "../constants/paging";
 
@@ -21,18 +17,9 @@ interface MailState {
   threads: Thread[];
   selectedThread: Thread | null;
   selectedMail: Mail | null;
-  /** account_id -> 進行中の同期の数（同じアカウントの同期はバックエンドで直列に実行される） */
-  syncingAccounts: Record<string, number>;
-  /** account_id -> 再認証が必要か */
-  reauthAccounts: Record<string, boolean>;
   /** 未分類メール（スレッド単位）。メール単位の件数は selectUnclassifiedCount で導出する */
   unclassifiedThreads: Thread[];
-  syncProgress: SyncProgress | null;
   unreadCounts: UnreadCounts;
-  backfilling: boolean;
-  backfillProgress: SyncProgress | null;
-  /** account_id -> これ以上サーバーに古いメールが無いか（ボタン無効化の判定用） */
-  backfillExhausted: Record<string, boolean>;
   /** サーバ側にまだ後続スレッドがあるか（一覧の「もっと見る」の表示判定） */
   hasMoreThreads: boolean;
   /** 未分類一覧にまだ後続スレッドがあるか */
@@ -43,9 +30,6 @@ interface MailState {
   fetchMoreThreads: () => Promise<void>;
   /** 未分類一覧の続きを1ページ分追加取得する */
   fetchMoreUnclassified: (accountId: string) => Promise<void>;
-  /** notifyNewMail: IDLE の新着検知からの同期（取り込んだ新着をバックエンドが通知させる） */
-  syncAccount: (accountId: string, notifyNewMail?: boolean) => Promise<number>;
-  backfillAccount: (accountId: string, limit: number) => Promise<void>;
   setThreads: (threads: Thread[]) => void;
   selectThread: (thread: Thread | null) => void;
   selectMail: (mail: Mail | null) => void;
@@ -60,34 +44,14 @@ interface MailState {
   removeUnclassifiedMail: (mailId: string) => void;
   /** AI分類の確定を表示へ反映する。案件が変わった場合は現在の案件ビューから取り除く */
   applyAssignmentApproved: (mailId: string, projectId: string) => void;
-  initSyncListener: () => Promise<() => void>;
-  initNewMailListener: () => Promise<() => void>;
   /** 埋め込みマップでの手動割り当て（mail-assigned）を表示へ反映する */
   handleMailAssigned: (payload: MailAssignedEvent) => void;
   /** メールが案件へ移った後の表示反映の唯一の入口（一覧からの除去・未読の取り直し・移動先の再取得） */
   onMailsMoved: (mailIds: string[], projectId: string) => void;
   initMailAssignedListener: () => Promise<() => void>;
-  initBackfillListener: () => Promise<() => void>;
   bulkDeleteMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkArchiveMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkMoveMails: (mailIds: string[], projectId: string) => Promise<BulkResult | null>;
-}
-
-/** そのアカウントの同期が進行中か */
-export function isSyncing(state: Pick<MailState, "syncingAccounts">, accountId: string): boolean {
-  return (state.syncingAccounts[accountId] ?? 0) > 0;
-}
-
-function addCount(counts: Record<string, number>, key: string, delta: number) {
-  const next = (counts[key] ?? 0) + delta;
-  if (next > 0) return { ...counts, [key]: next };
-  return omitKey(counts, key);
-}
-
-function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in record)) return record;
-  const { [key]: _removed, ...rest } = record;
-  return rest;
 }
 
 /** スレッドからメールを除去する。空になったら null（スレッドごと除去） */
@@ -195,14 +159,8 @@ export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
   selectedMail: null,
-  syncingAccounts: {},
-  reauthAccounts: {},
   unclassifiedThreads: [],
-  syncProgress: null,
   unreadCounts: { by_project: {}, unclassified: 0 },
-  backfilling: false,
-  backfillProgress: null,
-  backfillExhausted: {},
   hasMoreThreads: false,
   hasMoreUnclassified: false,
 
@@ -219,7 +177,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   // 案件ビューのスレッド一覧を取得する。取得中に別案件へ切り替わった場合は
-  // 反映しない（sync-progress リスナーの「表示中のみ反映」方針と同じ）
+  // 反映しない（syncStore の「表示中のみ反映」方針と同じ）
   fetchThreadsByProject: async (projectId) => {
     const seq = ++threadsSeq;
     try {
@@ -279,67 +237,6 @@ export const useMailStore = create<MailState>((set, get) => ({
         hasMoreUnclassified: page.has_more,
       }));
     } catch (e) {
-      useErrorStore.getState().addError(errorMessage(e));
-    }
-  },
-
-  syncAccount: async (accountId, notifyNewMail = false) => {
-    // 同期中でも捨てずに invoke する。バックエンドが進行中の同期への再実行要求に
-    // まとめるため、同期中に届いた新着（IDLE）も取りこぼさない
-    set((state) => ({
-      syncingAccounts: addCount(state.syncingAccounts, accountId, 1),
-    }));
-    try {
-      const count = await mailApi.syncAccount(accountId, notifyNewMail);
-      set((state) => ({
-        syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
-        reauthAccounts: omitKey(state.reauthAccounts, accountId),
-        syncProgress: null,
-      }));
-      // 同期でフラグ再同期（他クライアントの既読変更）が反映されるため取り直す
-      void get().fetchUnreadCounts(accountId);
-      return count;
-    } catch (e) {
-      const isReauth = isReauthError(e);
-      set((state) => ({
-        syncingAccounts: addCount(state.syncingAccounts, accountId, -1),
-        reauthAccounts: isReauth
-          ? { ...state.reauthAccounts, [accountId]: true }
-          : state.reauthAccounts,
-        syncProgress: null,
-      }));
-      if (!isReauth) {
-        useErrorStore.getState().addError(errorMessage(e));
-      }
-      return 0;
-    }
-  },
-
-  // ローカル最古メールより古いメールを、新しい→古いの順に limit 件まで遡って取得する
-  // （バックログ項目8）。バックエンドの SyncLocks を通常同期と共有しているため多重実行は
-  // 防がれるが、無駄な invoke を出さない前段ガードとして backfilling フラグも見る
-  // （syncAccount と同型）
-  backfillAccount: async (accountId, limit) => {
-    if (get().backfilling) return;
-    set({ backfilling: true });
-    try {
-      const outcome = await mailApi.backfillAccount(accountId, limit);
-      set((state) => ({
-        backfilling: false,
-        backfillProgress: null,
-        backfillExhausted: { ...state.backfillExhausted, [accountId]: outcome.exhausted },
-      }));
-      // 表示中アカウント・ビューのみ再取得する（syncAccount の sync-progress
-      // リスナーと同じ「別アカウント表示中は上書きしない」方針）
-      const selectedAccountId = useAccountStore.getState().selectedAccountId;
-      if (selectedAccountId === accountId) {
-        if (useUiStore.getState().viewMode === "threads") {
-          void get().fetchThreads(accountId, INBOX_FOLDER);
-        }
-        void get().fetchUnclassified(accountId);
-      }
-    } catch (e) {
-      set({ backfilling: false, backfillProgress: null });
       useErrorStore.getState().addError(errorMessage(e));
     }
   },
@@ -518,51 +415,6 @@ export const useMailStore = create<MailState>((set, get) => ({
     set((state) => patchMail(state, mailId, { assigned_by: "user" }));
   },
 
-  initSyncListener: async () => {
-    const unlisten = await listenTo("sync-progress", (event) => {
-      const p = event.payload;
-      set({ syncProgress: p });
-      // 一覧への順次反映は500件ごと（=5バッチに1回）と完了時のみ。
-      // 毎バッチのDB再読込を避ける
-      if (p.done % 500 === 0 || p.done === p.total) {
-        // 同期中アカウントを表示している場合のみ一覧へ順次反映する。
-        // 別アカウント・案件ビュー・検索を見ているときに INBOX で上書きしない
-        const selectedAccountId = useAccountStore.getState().selectedAccountId;
-        if (selectedAccountId !== p.account_id) return;
-        if (useUiStore.getState().viewMode === "threads") {
-          void get().fetchThreads(p.account_id, INBOX_FOLDER);
-        }
-        void get().fetchUnclassified(p.account_id);
-      }
-    });
-    return unlisten;
-  },
-
-  initBackfillListener: async () => {
-    const unlisten = await listenTo("backfill-progress", (event) => {
-      set({ backfillProgress: event.payload });
-    });
-    return unlisten;
-  },
-
-  initNewMailListener: async () => {
-    // バックエンドの IMAP IDLE 監視が新着を検知したら、既存の同期経路で取り込む。
-    // 表示中アカウントと無関係に同期してよい（一覧への反映可否は sync-progress
-    // リスナーが判断する）。同じアカウントの同期はバックエンドの SyncLocks が直列にする
-    const unlistenDetected = await listenTo("new-mail-detected", (event) => {
-      void get().syncAccount(event.payload.account_id, true);
-    });
-    // 通知は同期の戻り値ではなく、実際に取り込んだ件数をバックエンドから受けて出す。
-    // 同期中に届いた新着は進行中の同期のもう 1 周で取り込まれ、呼び出し側には 0 が返るため
-    const unlistenImported = await listenTo("new-mail-imported", (event) => {
-      void notifyNewMail(event.payload.count, event.payload.account_id);
-    });
-    return () => {
-      unlistenDetected();
-      unlistenImported();
-    };
-  },
-
   onMailsMoved: (mailIds, projectId) => {
     if (mailIds.length === 0) return;
     const viewing = getViewingProjectId();
@@ -683,14 +535,6 @@ function reportBulkResult(result: BulkResult, actionLabel: string): void {
     useErrorStore.getState().addError(`${actionLabel}に失敗しました（${failed.length}件）`);
   }
 }
-
-// 再認証が済んだアカウントを同期し直す（成功すれば再ログイン表示も下りる）。accountStore から
-// 呼ばないのは、accountStore が本ストアを import すると循環し、先に accountStore を読み込んだとき
-// 下の subscribe が未初期化の useAccountStore に触れてロードに失敗するため。
-useAccountStore.subscribe((state, prev) => {
-  if (state.oauthStatus !== "success" || prev.oauthStatus === "success") return;
-  if (prev.reauthAccountId) void useMailStore.getState().syncAccount(prev.reauthAccountId);
-});
 
 // アカウントを切り替えたら前アカウントの一覧を即座に空にする。応答待ちの間や取得失敗時に
 // 前アカウントのメールが残ると、そのまま一括操作が「新アカウント × 前アカウントのメール」で
