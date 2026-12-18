@@ -411,20 +411,20 @@ mod tests {
         assert!(!pending.contains("m1").unwrap());
     }
 
-    // --- get_unclassified_mails flow ---
+    // --- get_unclassified_mail_ids flow ---
 
     #[test]
-    fn test_get_unclassified_mails_returns_unassigned() {
+    fn test_get_unclassified_mail_ids_returns_unassigned() {
         let conn = setup_db();
         insert_test_mail(&conn, "m1", "Unassigned Mail");
         insert_test_mail(&conn, "m2", "Also Unassigned");
 
-        let unclassified = assignments::get_unclassified_mails(&conn, "acc1").unwrap();
+        let unclassified = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
         assert_eq!(unclassified.len(), 2);
     }
 
     #[test]
-    fn test_get_unclassified_mails_excludes_sent_and_archive() {
+    fn test_get_unclassified_mail_ids_excludes_sent_and_archive() {
         // 自分の送信済み・アーカイブ済みは分類対象にしない（INBOXのみ）
         let conn = setup_db();
         insert_test_mail(&conn, "m1", "Inbox Mail");
@@ -445,9 +445,8 @@ mod tests {
         archived.folder = "Archive".into();
         crate::db::mails::insert_mail(&conn, &archived).unwrap();
 
-        let unclassified = assignments::get_unclassified_mails(&conn, "acc1").unwrap();
-        assert_eq!(unclassified.len(), 1);
-        assert_eq!(unclassified[0].id, "m1");
+        let unclassified = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
+        assert_eq!(unclassified, ["m1"]);
     }
 
     #[test]
@@ -473,13 +472,14 @@ mod tests {
         let proj = projects::insert_project(&conn, &req).unwrap();
         assignments::assign_mail(&conn, "m1", &proj.id, "user", Some(1.0)).unwrap();
 
-        let mails = assignments::get_unclassified_mails(&conn, "acc1").unwrap();
+        let ids = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
+        let mails = assignments::get_unclassified_mails_by_ids(&conn, &ids).unwrap();
         let threads_before = crate::db::mails::build_threads(&mails);
         assert_eq!(threads_before.len(), 1, "m2は追従前は未分類一覧に見える");
 
         // get_unclassified_threads相当の処理（auto_follow_threads → 再取得）を直接呼ぶ
         assignments::auto_follow_threads(&conn, "acc1").unwrap();
-        let mails_after = assignments::get_unclassified_mails(&conn, "acc1").unwrap();
+        let mails_after = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
         assert!(mails_after.is_empty(), "追従によりm2も未分類一覧から消える");
     }
 
@@ -498,7 +498,8 @@ mod tests {
         crate::db::mails::insert_mail(&conn, &m2).unwrap();
         insert_test_mail(&conn, "m3", "Unrelated");
 
-        let mails = assignments::get_unclassified_mails(&conn, "acc1").unwrap();
+        let ids = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
+        let mails = assignments::get_unclassified_mails_by_ids(&conn, &ids).unwrap();
         let threads = crate::db::mails::build_threads(&mails);
         assert_eq!(threads.len(), 2);
         let re_test = threads.iter().find(|t| t.mail_count == 2).unwrap();
@@ -506,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_unclassified_mails_excludes_assigned() {
+    fn test_get_unclassified_mail_ids_excludes_assigned() {
         let conn = setup_db();
         insert_test_mail(&conn, "m1", "Assigned Mail");
         insert_test_mail(&conn, "m2", "Unassigned Mail");
@@ -521,9 +522,8 @@ mod tests {
         let proj = projects::insert_project(&conn, &req).unwrap();
         assignments::assign_mail(&conn, "m1", &proj.id, "ai", Some(0.9)).unwrap();
 
-        let unclassified = assignments::get_unclassified_mails(&conn, "acc1").unwrap();
-        assert_eq!(unclassified.len(), 1);
-        assert_eq!(unclassified[0].id, "m2");
+        let unclassified = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
+        assert_eq!(unclassified, ["m2"]);
     }
 
     // --- move_mail flow ---
