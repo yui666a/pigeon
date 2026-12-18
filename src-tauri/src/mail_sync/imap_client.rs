@@ -914,7 +914,9 @@ pub(crate) fn has_sent_attribute(attrs: &[NameAttribute<'_>]) -> bool {
 /// LIST 応答から SPECIAL-USE (RFC 6154) の \Sent 属性を持つフォルダを探す。
 /// Gmail はロケールに依らずこの属性を返す（例: "[Gmail]/送信済みメール"）。
 /// 非対応サーバーでは None（呼び出し側が settings の sent_folder にフォールバックする）
-pub async fn find_sent_folder(session: &mut ImapSession) -> Result<Option<String>, AppError> {
+pub async fn find_sent_folder(
+    session: &mut Session<impl ImapStream>,
+) -> Result<Option<String>, AppError> {
     let folders: Vec<_> = session
         .list(None, Some("*"))
         .await
@@ -963,6 +965,9 @@ mod tests {
                 let (tag, command) = line.split_once(' ').unwrap();
                 let untagged = if command.starts_with("SELECT") {
                     "* 1 EXISTS\r\n* OK [UIDVALIDITY 200] valid\r\n"
+                } else if command.starts_with("LIST") {
+                    "* LIST (\\HasNoChildren) \"/\" \"Sent\"\r\n\
+                     * LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n"
                 } else {
                     ""
                 };
@@ -1004,6 +1009,28 @@ mod tests {
         assert!(
             received.iter().all(|c| c.starts_with("SELECT")),
             "SELECT 以外を送ってはならない: {received:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sent_rows_are_looked_up_in_the_server_side_sent_folder() {
+        // 同じ名前の "Sent" フォルダが別にあっても、\Sent 属性の付いた方を使う
+        let db = crate::state::DbState(std::sync::Mutex::new(crate::test_helpers::setup_db()));
+        let (mut session, received) = session_with_uid_validity_200().await;
+        use crate::mail_sync::sync_service::server_folder_for;
+
+        assert_eq!(
+            server_folder_for(&db, &mut session, "Sent").await.unwrap(),
+            "[Gmail]/Sent Mail"
+        );
+        received.lock().unwrap().clear();
+        assert_eq!(
+            server_folder_for(&db, &mut session, "INBOX").await.unwrap(),
+            "INBOX"
+        );
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "INBOX は問い合わせない"
         );
     }
 
