@@ -449,6 +449,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_rescan_result_reaches_the_caller_and_is_audited() {
+        let f = Fixture::new();
+        let store = crate::secure_store::SecureStore::in_memory();
+        let ctx = Ctx::new_for_test(&f.db, &f.pending, &f.batches, &f.locks)
+            .with_audit_sink(&f.audit)
+            .with_secure_store(&store);
+        let mut registry = Registry::new();
+        register_directory_cases(&mut registry);
+
+        // 紐付けが無ければ LLM を呼ばずに返る
+        let out = dispatch(
+            &registry,
+            "rescan_project_directory",
+            json!({ "project_id": "p1" }),
+            &ctx,
+        )
+        .await
+        .expect("rescan");
+
+        let outcome: RescanOutcome = serde_json::from_value(out).expect("deserialize");
+        assert_eq!(outcome.status, "unlinked");
+        assert_eq!(
+            f.audited(),
+            [("rescan_project_directory".to_string(), Risk::Reversible)]
+        );
+    }
+
+    #[tokio::test]
     async fn test_link_validates_path_is_absolute() {
         let f = Fixture::new();
         f.approved.approve("relative/path".into()).expect("approve");
