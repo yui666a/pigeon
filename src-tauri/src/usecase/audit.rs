@@ -46,14 +46,30 @@ const CONTENT_KEYS: &[&str] = &[
 /// 送信先が分かるスキーム・ホスト・ポートだけにする。
 const URL_KEYS: &[&str] = &["ollama_endpoint"];
 
+/// 利用者が入力したホスト名のキー。URL や `user:pass@host` を貼られることがあるので、
+/// ホスト名に無い文字を含む値は文字数だけにする。
+const HOST_KEYS: &[&str] = &["imap_host", "smtp_host"];
+
 fn length_only(s: &str) -> String {
     format!("（{} 文字）", s.chars().count())
 }
 
 fn origin_only(s: &str) -> String {
-    match url::Url::parse(s.trim()).map(|url| url.origin()) {
-        Ok(origin) if origin.is_tuple() => origin.ascii_serialization(),
+    match url::Url::parse(s.trim()) {
+        // ホストより後ろに @ が残る値は、認証情報の途中で区切られた疑いがある
+        // （`http://user:123#x@host` のホストは user、ポートは 123 と読まれる）
+        Ok(url) if url.origin().is_tuple() && !url[url::Position::BeforePath..].contains('@') => {
+            url.origin().ascii_serialization()
+        }
         _ => length_only(s),
+    }
+}
+
+fn plain_host_only(s: &str) -> String {
+    if s.contains(['@', '/']) {
+        length_only(s)
+    } else {
+        s.to_string()
     }
 }
 
@@ -79,6 +95,9 @@ pub fn summarize_input(input: &Value) -> String {
                             }
                             Value::String(s) if URL_KEYS.contains(&k.as_str()) => {
                                 Value::String(origin_only(s))
+                            }
+                            Value::String(s) if HOST_KEYS.contains(&k.as_str()) => {
+                                truncate_values(&Value::String(plain_host_only(s)))
                             }
                             other => truncate_values(other),
                         };
@@ -204,10 +223,30 @@ mod tests {
                 "https://llm.example.com:8443",
             ),
             ("user:SECRET@llm.example.com", "（27 文字）"),
+            // 区切りの文字がパスワードにあると、@ より前がホストとポートに読まれる
+            ("http://SECRET:123#abc@host", "（26 文字）"),
+            ("http://SECRET:123?abc@host", "（26 文字）"),
+            ("http://SECRET:123/abc@host", "（26 文字）"),
+            ("http://SECRET:123\\abc@host", "（26 文字）"),
             ("", "（0 文字）"),
         ] {
             let summary = summarize_input(&json!({ "ollama_endpoint": endpoint }));
             assert_eq!(summary, json!({ "ollama_endpoint": kept }).to_string());
+        }
+    }
+
+    #[test]
+    fn test_summarize_keeps_server_hosts_unless_they_may_hold_credentials() {
+        for key in ["imap_host", "smtp_host"] {
+            for (host, kept) in [
+                ("imap.example.com", "imap.example.com"),
+                ("::1", "::1"),
+                ("user:SECRET@imap.example.com", "（28 文字）"),
+                ("imaps://imap.example.com", "（24 文字）"),
+            ] {
+                let summary = summarize_input(&json!({ key: host }));
+                assert_eq!(summary, json!({ key: kept }).to_string());
+            }
         }
     }
 
