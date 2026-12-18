@@ -42,7 +42,7 @@ export const useDraftStore = create<DraftState>((set, get) => ({
       set({ drafts });
       return saved;
     } catch (e) {
-      // 下書き保存はベストエフォート。失敗を理由に閉じる等の操作を妨げない
+      // 失敗は null で返す。呼び出し側（作成画面を閉じる処理）は null のとき閉じずに入力を保持する
       useErrorStore.getState().addError(errorMessage(e));
       return null;
     }

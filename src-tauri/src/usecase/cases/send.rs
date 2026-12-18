@@ -25,7 +25,7 @@ impl UseCase for SendMailUseCase {
         send_mail_service(
             ctx.db(),
             ctx.secure_store()?,
-            ctx.approved_attachments()?,
+            ctx.approved_attachments(),
             input,
         )
         .await
@@ -79,15 +79,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_mail_requires_approved_attachments_in_ctx() {
-        // テスト用 Ctx は許可リスト未設定 → SMTP に触れる前に構成エラーで止まる
+    async fn test_send_without_attachments_does_not_need_an_approved_list() {
+        // CLI など許可リストを持たない Ctx でも、添付が無ければ送信の手前まで進む
         let (db, pending, batches, locks) = build_states();
-        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+        let store = crate::secure_store::SecureStore::in_memory();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
 
         let err = SendMailUseCase
             .run(make_request(), &ctx)
             .await
-            .expect_err("ctx without approved attachments must be rejected");
-        assert!(matches!(err, AppError::Validation(_)));
+            .expect_err("資格情報が無いので SMTP の手前で止まる");
+        assert!(
+            !err.to_string().contains("approved attachments"),
+            "許可リストの未設定で止まってはならない: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_attachments_are_rejected_without_an_approved_list() {
+        // ダイアログを経ない driver からは任意のパスを添付させない
+        let (db, pending, batches, locks) = build_states();
+        let store = crate::secure_store::SecureStore::in_memory();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
+        let req = SendMailRequest {
+            attachments: vec!["/etc/passwd".into()],
+            ..make_request()
+        };
+
+        let err = SendMailUseCase.run(req, &ctx).await.expect_err("rejected");
+        assert!(matches!(err, AppError::FileIo(_)), "{err}");
     }
 }
