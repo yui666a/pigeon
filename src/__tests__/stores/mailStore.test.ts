@@ -1096,6 +1096,7 @@ describe("mailStore", () => {
       const s = useMailStore.getState();
       expect(s.threads[0].mails[0].is_read).toBe(true);
       expect(s.selectedMail?.id).toBe("m1");
+      expect(s.selectedMail?.is_read).toBe(true);
     });
   });
 

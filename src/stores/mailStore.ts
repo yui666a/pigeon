@@ -444,9 +444,8 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   // アーカイブ解除。一覧からは除かない（アーカイブ済みが見える案件ビュー・検索に
-  // 解除後も表示し続けるのが自然なため）。v1 はローカルの folder 更新のみ（サーバー反映はバック
-  // エンドが行わない: UID を追跡できないため。設計書「アーカイブ解除」参照）。
-  // 成功時のみ folder を 'INBOX' へ更新する（除去はしない）
+  // 解除後も表示し続けるのが自然なため）。v1 はローカルの folder 更新のみで、
+  // サーバー反映はしない（UID を追跡できないため。設計書「アーカイブ解除」参照）
   unarchiveMail: async (mail) => {
     if (acquireMailIds([mail.id]).length === 0) return;
     try {
