@@ -7,10 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use tauri::State;
 
-use crate::commands::attachment_commands::{
-    attachments_cache_root, cache_attachments, fetch_raw_mail, load_cached_attachments,
-};
-use crate::db::{accounts, mails};
+use crate::commands::attachment_commands::load_or_fetch_attachments;
 use crate::error::AppError;
 use crate::models::attachment::Attachment;
 use crate::state::{DbState, SecureStoreState};
@@ -62,28 +59,7 @@ pub async fn get_inline_images(
     secure_store: State<'_, SecureStoreState>,
     mail_id: String,
 ) -> Result<Vec<InlineImage>, AppError> {
-    let (location, account) = {
-        let conn = state.0.lock().map_err(AppError::lock_err)?;
-        let mail = mails::get_mail_by_id(&conn, &mail_id)?;
-        if !mail.has_attachments {
-            return Ok(Vec::new());
-        }
-        if let Some(cached) = load_cached_attachments(&conn, &mail_id)? {
-            return Ok(to_inline_images(&cached));
-        }
-        let location = mails::get_server_location(&conn, &mail_id)?;
-        crate::commands::mail_policy::ensure_raw_fetchable(
-            &location.folder,
-            location.uid_confirmed,
-        )?;
-        let account = accounts::get_account(&conn, &mail.account_id)?;
-        (location, account)
-    };
-
-    let raw = fetch_raw_mail(&state, secure_store.get()?, &account, location).await?;
-
-    let attachments = state
-        .with_conn(|conn| cache_attachments(conn, &attachments_cache_root(), &mail_id, &raw))?;
+    let attachments = load_or_fetch_attachments(&state, &secure_store, &mail_id).await?;
     Ok(to_inline_images(&attachments))
 }
 

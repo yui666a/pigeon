@@ -104,21 +104,58 @@ fn has_fallback_subject(normalized: &str) -> bool {
     !normalized.is_empty() && normalized != NO_SUBJECT
 }
 
-/// 件名フォールバックで「同じやり取りか」を見るための送受信者。
-struct Correspondents {
-    from: Option<String>,
-    recipients: Vec<String>,
+/// 件名フォールバックとスレッド追従で「同じやり取りか」を見るための送受信者。
+pub(crate) struct Correspondents {
+    pub(crate) from: Option<String>,
+    pub(crate) recipients: Vec<String>,
 }
 
 impl Correspondents {
-    fn of<T: ThreadSource>(item: &T) -> Self {
+    pub(crate) fn of<T: ThreadSource>(item: &T) -> Self {
         let mut recipients = addresses(item.to_header());
         recipients.extend(item.cc_header().map(addresses).unwrap_or_default());
         Self {
-            from: addresses(item.sender_header()).into_iter().next(),
+            from: sender_address(item.sender_header()),
             recipients,
         }
     }
+}
+
+/// 差出人のアドレスを小文字で取り出す。形の崩れたアドレスは None（差出人不明）にする。
+///
+/// 差出人は送信者が自由に書ける。`addresses` のようにカンマで分割したり、最後の `<...>`
+/// だけを見たりすると、`"x, victim@a, y" <real@b>` や `<"<victim@a>"@b>` が、実際の
+/// ドメインのまま victim@a を名乗れてしまう。そのため保存形式
+/// （`mime_parser::format_mailbox`）のとおりに、引用した表示名を飛ばして読む。
+fn sender_address(header: &str) -> Option<String> {
+    let header = header.trim();
+    let rest = match header.strip_prefix('"') {
+        Some(quoted) => after_closing_quote(quoted)?,
+        None => header,
+    };
+    let addr = match rest.split_once('<') {
+        Some((_, bracketed)) => bracketed.strip_suffix('>')?,
+        None => rest,
+    };
+    let (local, domain) = addr.split_once('@')?;
+    let well_formed = !local.is_empty()
+        && !domain.is_empty()
+        && !addr.contains(|c: char| c.is_whitespace() || "<>\",".contains(c));
+    well_formed.then(|| addr.to_ascii_lowercase())
+}
+
+/// 引用文字列の中身の先頭から読み、閉じる引用符の後ろを返す（`\\` はエスケープ）。
+fn after_closing_quote(quoted: &str) -> Option<&str> {
+    let mut escaped = false;
+    for (i, c) in quoted.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return Some(&quoted[i + 1..]),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// アドレスのヘッダ値（"Name <a@b>, c@d" など）からアドレスだけを小文字で取り出す。
@@ -325,6 +362,54 @@ fn normalize_subject(subject: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_helpers::make_mail;
+
+    #[test]
+    fn test_sender_address_of_received_mail_is_never_a_decoy() {
+        // From を偽装せず（実際のドメインは attacker.com のまま）別人に見せる書き方
+        for from in [
+            r#""x, victim@a.com, y" <evil@attacker.com>"#,
+            r#""<victim@a.com>" <evil@attacker.com>"#,
+            r#""<victim@a.com>"@attacker.com"#,
+            r#"Name <"<victim@a.com>"@attacker.com>"#,
+            r#"Name <"x <victim@a.com>"@attacker.com>"#,
+            r#"<victim@a.com>@attacker.com"#,
+            "evil@attacker.com (<victim@a.com>)",
+            "=?utf-8?q?=3Cvictim=40a=2Ecom=3E?= <evil@attacker.com>",
+        ] {
+            let raw = format!("From: {from}\r\nTo: me@b.com\r\nSubject: s\r\n\r\nbody");
+            let mail = crate::mail_sync::mime_parser::parse_mime(
+                raw.as_bytes(),
+                "acc1",
+                "INBOX",
+                1,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            let sender = sender_address(&mail.from_addr);
+            assert_ne!(
+                sender.as_deref(),
+                Some("victim@a.com"),
+                "{from} → {}",
+                mail.from_addr
+            );
+        }
+    }
+
+    #[test]
+    fn test_sender_address_ignores_addresses_in_display_name() {
+        for (header, expected) in [
+            ("Real@B.com", Some("real@b.com")),
+            ("Name <real@b.com>", Some("real@b.com")),
+            (r#""Doe, \"J\" (x)" <real@b.com>"#, Some("real@b.com")),
+            (r#""x, victim@a.com, y" <real@b.com>"#, Some("real@b.com")),
+            (r#""<victim@a.com>" <real@b.com>"#, Some("real@b.com")),
+            ("", None),
+        ] {
+            assert_eq!(sender_address(header).as_deref(), expected, "{header}");
+        }
+    }
 
     #[test]
     fn test_build_threads_by_in_reply_to() {

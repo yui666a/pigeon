@@ -16,14 +16,11 @@ use crate::db::repository::{MailRepository, SqliteMailRepository};
 use crate::db::sent_sync::MergeOutcome;
 use crate::db::settings;
 use crate::error::AppError;
-use crate::mail_sync::imap_client::ImapStream;
+use crate::mail_sync::imap_client::{ImapCredentials, ImapStream};
 use crate::mail_sync::{imap_client, mime_parser};
-use crate::models::account::{Account, AuthType};
+use crate::models::account::Account;
 use crate::models::mail::Mail;
 use crate::state::DbState;
-
-/// IMAP 資格情報 (auth_type, username, credential)。
-pub type ImapCredentials = (AuthType, String, String);
 
 /// フォルダ取り込み時の DB 反映方式。
 /// INBOX は挿入（uid 未確定の行があれば付け直し）、Sent は message_id マージ
@@ -140,16 +137,8 @@ where
     let initial_limit =
         state.with_conn(|conn| settings::get_u32_or(conn, "initial_sync_limit", 5000))?;
 
-    let (auth_type, username, credential) = resolve_credentials().await?;
-
-    let mut session = imap_client::connect(
-        &account.imap_host,
-        account.imap_port,
-        &auth_type,
-        &username,
-        &credential,
-    )
-    .await?;
+    let credentials = resolve_credentials().await?;
+    let mut session = imap_client::connect(account, &credentials).await?;
 
     let fetch_result = sync_folder_into(
         state,
@@ -185,9 +174,7 @@ where
         count += sync_sent_folder(state, &mut session, account_id, initial_limit).await;
     }
 
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed: {}", e);
-    }
+    imap_client::close(session).await;
     fetch_result?;
     Ok(count)
 }
@@ -330,24 +317,14 @@ where
         });
     }
 
-    let (auth_type, username, credential) = resolve_credentials().await?;
-
-    let mut session = imap_client::connect(
-        &account.imap_host,
-        account.imap_port,
-        &auth_type,
-        &username,
-        &credential,
-    )
-    .await?;
+    let credentials = resolve_credentials().await?;
+    let mut session = imap_client::connect(account, &credentials).await?;
 
     let result =
         backfill_after_uid_validity_check(state, &mut session, account_id, limit, &mut on_progress)
             .await;
 
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed: {}", e);
-    }
+    imap_client::close(session).await;
     result
 }
 

@@ -243,22 +243,15 @@ fn mark_quarantined(path: &Path) {
 
 /// 添付・インライン画像の抽出元になる元メールをサーバーから取得する。
 /// `location` は取得してよいか（mail_policy::ensure_raw_fetchable）を確かめたもの。
-pub(crate) async fn fetch_raw_mail(
+async fn fetch_raw_mail(
     state: &DbState,
     secure_store: &crate::secure_store::SecureStore,
     account: &Account,
     mut location: ServerLocation,
 ) -> Result<Vec<u8>, AppError> {
-    let (auth_type, username, credential) =
+    let credentials =
         crate::commands::mail_commands::resolve_imap_credentials(account, secure_store).await?;
-    let mut session = imap_client::connect(
-        &account.imap_host,
-        account.imap_port,
-        &auth_type,
-        &username,
-        &credential,
-    )
-    .await?;
+    let mut session = imap_client::connect(account, &credentials).await?;
     let raw = match server_folder_for(state, &mut session, &location.folder).await {
         Ok(folder) => {
             location.folder = folder;
@@ -266,43 +259,50 @@ pub(crate) async fn fetch_raw_mail(
         }
         Err(e) => Err(e),
     };
-    if let Err(e) = session.logout().await {
-        eprintln!("[warn] IMAP logout failed: {}", e);
-    }
+    imap_client::close(session).await;
     raw
 }
 
-/// メールの添付一覧を返す。キャッシュが無ければ IMAP から元メールを取得して抽出する。
+/// メールの添付（本文中の cid 画像を含む）を返す。キャッシュが無ければ IMAP から
+/// 元メールを取得して抽出し、キャッシュする。
+pub(crate) async fn load_or_fetch_attachments(
+    state: &DbState,
+    secure_store: &SecureStoreState,
+    mail_id: &str,
+) -> Result<Vec<Attachment>, AppError> {
+    let (mail, cached) = state.with_conn(|conn| {
+        let mail = mails::get_mail_by_id(conn, mail_id)?;
+        let cached = if mail.has_attachments {
+            load_cached_attachments(conn, mail_id)?
+        } else {
+            Some(Vec::new())
+        };
+        Ok((mail, cached))
+    })?;
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+
+    let (location, account) = state.with_conn(|conn| {
+        let location = mails::get_server_location(conn, mail_id)?;
+        crate::commands::mail_policy::ensure_raw_fetchable(
+            &location.folder,
+            location.uid_confirmed,
+        )?;
+        Ok((location, accounts::get_account(conn, &mail.account_id)?))
+    })?;
+    let raw = fetch_raw_mail(state, secure_store.get()?, &account, location).await?;
+    state.with_conn(|conn| cache_attachments(conn, &attachments_cache_root(), mail_id, &raw))
+}
+
+/// メールの添付一覧を返す。
 #[tauri::command]
 pub async fn list_attachments(
     state: State<'_, DbState>,
     secure_store: State<'_, SecureStoreState>,
     mail_id: String,
 ) -> Result<Vec<Attachment>, AppError> {
-    // 1. メール情報の取得とキャッシュ確認（DBロック内・awaitなし）
-    let (location, account) = {
-        let conn = state.0.lock().map_err(AppError::lock_err)?;
-        let mail = mails::get_mail_by_id(&conn, &mail_id)?;
-        if !mail.has_attachments {
-            return Ok(Vec::new());
-        }
-        if let Some(cached) = load_cached_attachments(&conn, &mail_id)? {
-            return Ok(cached);
-        }
-        let location = mails::get_server_location(&conn, &mail_id)?;
-        crate::commands::mail_policy::ensure_raw_fetchable(
-            &location.folder,
-            location.uid_confirmed,
-        )?;
-        let account = accounts::get_account(&conn, &mail.account_id)?;
-        (location, account)
-    };
-
-    // 2. IMAP から元メールを取得（DBロックは保持しない）
-    let raw = fetch_raw_mail(&state, secure_store.get()?, &account, location).await?;
-
-    // 3. 抽出・キャッシュ保存・DB記録
-    state.with_conn(|conn| cache_attachments(conn, &attachments_cache_root(), &mail_id, &raw))
+    load_or_fetch_attachments(&state, &secure_store, &mail_id).await
 }
 
 /// キャッシュ済みの添付ファイルを保存する。保存先はバックエンドで開く
@@ -603,6 +603,40 @@ mod tests {
         // キャッシュファイルが消えたらミス扱い（再取得のトリガー）
         std::fs::remove_file(result[0].file_path.as_deref().unwrap()).unwrap();
         assert!(load_cached_attachments(&conn, "m1").unwrap().is_none());
+    }
+
+    /// SecureStore を開こうとしたら失敗させる（サーバーへ取りに行かないことの確認用）
+    fn unopenable_store() -> SecureStoreState {
+        SecureStoreState::lazy(|| panic!("サーバーへ取りに行かないなら開かない"))
+    }
+
+    #[tokio::test]
+    async fn test_cached_attachments_are_returned_without_contacting_the_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let mut mail = crate::test_helpers::make_mail("m1", "<m1@e>", "S", "2026-07-12T10:00:00Z");
+        mail.has_attachments = true;
+        mails::insert_mail(&conn, &mail).unwrap();
+        cache_attachments(&conn, tmp.path(), "m1", MULTIPART_EMAIL).unwrap();
+        let db = DbState(std::sync::Mutex::new(conn));
+
+        let attachments = load_or_fetch_attachments(&db, &unopenable_store(), "m1")
+            .await
+            .unwrap();
+        assert_eq!(attachments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_archived_mail_without_cache_is_refused_before_opening_the_secure_store() {
+        let conn = setup_db();
+        let mut mail = crate::test_helpers::make_mail("m1", "<m1@e>", "S", "2026-07-12T10:00:00Z");
+        mail.has_attachments = true;
+        mail.folder = "Archive".into();
+        mails::insert_mail(&conn, &mail).unwrap();
+        let db = DbState(std::sync::Mutex::new(conn));
+
+        let result = load_or_fetch_attachments(&db, &unopenable_store(), "m1").await;
+        assert!(matches!(result, Err(AppError::Validation(_))));
     }
 
     #[test]
