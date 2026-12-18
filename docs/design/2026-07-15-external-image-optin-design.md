@@ -56,7 +56,7 @@ pub async fn fetch_external_images(urls: Vec<String>) -> Result<Vec<FetchedImage
 | 項目 | 値 | 理由 |
 |---|---|---|
 | スキーム | http / https のみ | file:/カスタムスキームの読み出し禁止 |
-| ホスト | IPリテラルの private / loopback / link-local / unspecified / multicast（IPv4 は 0.0.0.0/8・100.64.0.0/10 も、IPv6 は ULA fc00::/7 と IPv4 射影を IPv4 として判定）と、`localhost`・`*.localhost` を拒否 | メール由来URLによる内部ネットワークのプローブ防止 |
+| ホスト | IPリテラルの private / loopback / link-local / unspecified / multicast（IPv4 は 0.0.0.0/8・100.64.0.0/10 も、IPv6 は ULA fc00::/7・6to4 2002::/16 も、IPv4 を埋め込む射影・互換・NAT64 64:ff9b::/96 は埋め込まれた IPv4 で判定）と、`localhost`・`*.localhost` を拒否 | メール由来URLによる内部ネットワークのプローブ防止 |
 | リダイレクト | 最大5回。各ホップを同じ検証に通す | 検証済みURL→内部アドレスへの迂回防止 |
 | 枚数 | 最大20 | 巨大メールでの資源枯渇防止 |
 | サイズ | 1枚 5MB（チャンク読みで超過時中断） | メモリ枯渇防止 |
