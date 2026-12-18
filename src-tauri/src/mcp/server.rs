@@ -29,9 +29,9 @@ fn instructions() -> String {
          details of some errors are never returned. The Pigeon app cannot start while this \
          server is in use, so to read a full mail the user must quit this MCP client first \
          and then open the mail in the app.\n\
-         When classify_batch returns status \"paused\", Pigeon proposes a new project for \
-         proposal.mail_id, but the proposed name and description are not returned. Either \
-         ask the user for a project name, create it with create_project and assign the mail \
+         When classify_batch returns status \"paused\", or classify_mail returns action \
+         \"create\", Pigeon proposes a new project for that mail (mail_id), but the proposed \
+         name and description are not returned. Either ask the user for a project name, create it with create_project and assign the mail \
          with bulk_move_mails, or leave the mail unclassified; the user can classify it \
          again in the app after quitting this client. Calling classify_batch again \
          continues with the next mail."

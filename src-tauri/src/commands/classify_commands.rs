@@ -1,9 +1,9 @@
+use serde_json::json;
 use tauri::{AppHandle, State};
 
-use crate::classifier::factory::build_classifier;
-use crate::classifier::service::{self, ClassifyBatches, PendingClassifications};
+use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+use crate::commands::bus;
 use crate::context::Ctx;
-use crate::db::{assignment_review, assignments, mails, projects};
 use crate::error::AppError;
 use crate::models::classifier::{ClassifyBatchOutcome, ClassifyResponse, ProjectSuggestion};
 use crate::models::project::Project;
@@ -14,27 +14,10 @@ use crate::usecase::{dispatch, Registry};
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-/// Classify a single mail by ID and persist the result.
-///
-/// ユースケースの本体（サマリ構築 → LLM実行 → 確信度ゲート → 振り分け）は
-/// `classifier::service::classify_one` にあり、ここでは分類器の構築と
-/// サービス呼び出しのみを行う。
-///
-/// 対象は一括分類と同じく「INBOX にあり未割り当て」のメールだけ。割り当て済み・
-/// INBOX 外のメールは LLM を呼ばず、反映しない旨の未分類を返す。
+/// メール 1 通を分類する。処理本体は ClassifyMailUseCase（usecase/cases/classify.rs）。
 #[tauri::command]
-pub async fn classify_mail(
-    db: State<'_, DbState>,
-    pending: State<'_, PendingClassifications>,
-    batches: State<'_, ClassifyBatches>,
-    sync_locks: State<'_, SyncLocks>,
-    secure_store: State<'_, SecureStoreState>,
-    mail_id: String,
-) -> Result<ClassifyResponse, AppError> {
-    let ctx = Ctx::new(&db, &secure_store, &pending, &batches, &sync_locks);
-    let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
-    classifier.health_check().await?;
-    service::classify_one(&db.0, classifier.as_ref(), ctx.pending(), &mail_id).await
+pub async fn classify_mail(app: AppHandle, mail_id: String) -> Result<ClassifyResponse, AppError> {
+    bus::dispatch(&app, "classify_mail", json!({ "mail_id": mail_id })).await
 }
 
 /// 未分類メールのバッチ分類を開始/再開する。
@@ -82,100 +65,39 @@ pub fn cancel_classification(
     batches.cancel(&account_id)
 }
 
-/// Approve an AI classification (user confirms the assigned project).
+/// AI の分類を承認する。処理本体は usecase/cases/classification_review.rs（下の 2 つも同じ）。
 #[tauri::command]
-pub fn approve_classification(
-    db: State<DbState>,
-    pending: State<PendingClassifications>,
+pub async fn approve_classification(
+    app: AppHandle,
     mail_id: String,
     project_id: String,
 ) -> Result<(), AppError> {
-    db.with_conn(|conn| approve_classification_inner(conn, &pending, &mail_id, &project_id))
+    let input = json!({ "mail_id": mail_id, "project_id": project_id });
+    bus::dispatch(&app, "approve_classification", input).await
 }
 
-fn approve_classification_inner(
-    conn: &rusqlite::Connection,
-    pending: &PendingClassifications,
-    mail_id: &str,
-    project_id: &str,
-) -> Result<(), AppError> {
-    assignment_review::approve_classification(conn, mail_id, project_id)?;
-    // 割り当てが確定したので、残っている提案があれば除去する
-    pending.remove(mail_id)
-}
-
-/// Approve a "create new project" suggestion: creates the project and assigns the mail.
+/// 新規案件の提案を承認し、作成した案件を返す。
 #[tauri::command]
-pub fn approve_new_project(
-    db: State<DbState>,
-    pending: State<PendingClassifications>,
+pub async fn approve_new_project(
+    app: AppHandle,
     mail_id: String,
     project_name: String,
     description: Option<String>,
     parent_project_id: Option<String>,
 ) -> Result<Project, AppError> {
-    db.with_conn_mut(|conn| {
-        approve_new_project_inner(
-            conn,
-            &pending,
-            &mail_id,
-            &project_name,
-            description.as_deref(),
-            parent_project_id.as_deref(),
-        )
-    })
+    let input = json!({
+        "mail_id": mail_id,
+        "project_name": project_name,
+        "description": description,
+        "parent_project_id": parent_project_id,
+    });
+    bus::dispatch(&app, "approve_new_project", input).await
 }
 
-fn approve_new_project_inner(
-    conn: &mut rusqlite::Connection,
-    pending: &PendingClassifications,
-    mail_id: &str,
-    project_name: &str,
-    description: Option<&str>,
-    parent_project_id: Option<&str>,
-) -> Result<Project, AppError> {
-    // 提案が残っていないのは、提案の後に手で振り分けられた（move_mail が提案を消す）か
-    // 再分類で置き換わったとき。古い提案の承認で今の割り当てを上書きしない
-    if !pending.contains(mail_id)? {
-        return Err(AppError::Validation(
-            "この新規案件の提案はもうありません（メールは振り分け済みです）".into(),
-        ));
-    }
-    let mail = mails::get_mail_by_id(conn, mail_id)?;
-    let tx = conn.transaction()?;
-    let project = projects::insert_project_with_id(
-        &tx,
-        &uuid::Uuid::new_v4().to_string(),
-        &mail.account_id,
-        project_name,
-        description,
-        None,
-        parent_project_id,
-    )?;
-    assignments::assign_mail(&tx, mail_id, &project.id, "user", Some(1.0))?;
-    tx.commit()?;
-    pending.remove(mail_id)?;
-    Ok(project)
-}
-
-/// Reject an AI classification (remove from pending or delete assignment).
+/// AI の分類、または新規案件の提案を却下する。
 #[tauri::command]
-pub fn reject_classification(
-    db: State<DbState>,
-    pending: State<PendingClassifications>,
-    mail_id: String,
-) -> Result<(), AppError> {
-    // Remove from pending map if present
-    pending.remove(&mail_id)?;
-
-    // Also remove from DB assignments if present
-    let result = db.with_conn(|conn| assignment_review::reject_classification(conn, &mail_id));
-    match result {
-        Ok(()) => Ok(()),
-        // MailNotFound means there was no assignment -- that's fine after removing from pending
-        Err(AppError::MailNotFound(_)) => Ok(()),
-        Err(e) => Err(e),
-    }
+pub async fn reject_classification(app: AppHandle, mail_id: String) -> Result<(), AppError> {
+    bus::dispatch(&app, "reject_classification", json!({ "mail_id": mail_id })).await
 }
 
 /// 未分類メールをスレッド単位で1ページ分返す（未分類一覧のスレッド表示用）。
@@ -220,34 +142,19 @@ pub async fn get_unclassified_threads(
 }
 
 /// 選択された複数メールから、新規案件の名前・説明を LLM に提案させる。
-/// 案件作成・メール移動はフロント側で既存の create_project / bulk_move_mails
-/// を合成して行うため、この command は「提案の取得」だけを担う。
+/// 処理本体は SuggestProjectUseCase（usecase/cases/classify.rs）。
 #[tauri::command]
 pub async fn suggest_project_from_mails(
-    db: State<'_, DbState>,
-    secure_store: State<'_, SecureStoreState>,
+    app: AppHandle,
     mail_ids: Vec<String>,
 ) -> Result<ProjectSuggestion, AppError> {
-    // --- メール要約の取得（ロック内） ---
-    let summaries: Vec<crate::models::classifier::MailSummary> = db.with_conn(|conn| {
-        let mut out = Vec::with_capacity(mail_ids.len());
-        for id in &mail_ids {
-            let mail = mails::get_mail_by_id(conn, id)?;
-            out.push(crate::models::classifier::MailSummary::from_mail(&mail));
-        }
-        Ok(out)
-    })?;
-
-    // --- LLM 実行（ロック外） ---
-    let classifier = build_classifier(&db, secure_store.get()?)?;
-    classifier.health_check().await?;
-    service::suggest_project_name(classifier.as_ref(), &summaries).await
+    let input = json!({ "mail_ids": mail_ids });
+    bus::dispatch(&app, "suggest_project_from_mails", input).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::models::classifier::{ClassifyAction, ClassifyResult};
+    use crate::db::{assignments, mails, projects};
     use crate::models::project::CreateProjectRequest;
     use crate::test_helpers::{insert_test_mail, setup_db};
 
@@ -296,109 +203,6 @@ mod tests {
                 .unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].name, "Project Alpha");
-    }
-
-    // --- approve_new_project flow ---
-
-    #[test]
-    fn test_approve_new_project_creates_project_and_assigns_mail() {
-        let mut conn = setup_db();
-        insert_test_mail(&conn, "m1", "New Deal");
-
-        // Simulate what approve_new_project does
-        let mail = mails::get_mail_by_id(&conn, "m1").unwrap();
-        let tx = conn.transaction().unwrap();
-        let req = CreateProjectRequest {
-            account_id: mail.account_id.clone(),
-            name: "New Project".into(),
-            description: Some("Auto-created".into()),
-            color: None,
-            parent_id: None,
-        };
-        let project = projects::insert_project(&tx, &req).unwrap();
-        assignments::assign_mail(&tx, "m1", &project.id, "user", Some(1.0)).unwrap();
-        tx.commit().unwrap();
-
-        // Verify project was created
-        let projs = projects::list_projects(&conn, "acc1").unwrap();
-        assert_eq!(projs.len(), 1);
-        assert_eq!(projs[0].name, "New Project");
-
-        // Verify mail was assigned
-        let assigned_mails = assignments::get_mails_by_project(&conn, &projs[0].id).unwrap();
-        assert_eq!(assigned_mails.len(), 1);
-        assert_eq!(assigned_mails[0].id, "m1");
-    }
-
-    #[test]
-    fn test_approve_new_project_transaction_rollback_on_error() {
-        let mut conn = setup_db();
-        // Don't insert mail — assign_mail will still succeed (no FK on mail_id in some schemas)
-        // but we can test that transaction rolls back if we manually drop it
-        let tx = conn.transaction().unwrap();
-        let req = CreateProjectRequest {
-            account_id: "acc1".into(),
-            name: "Will Rollback".into(),
-            description: None,
-            color: None,
-            parent_id: None,
-        };
-        let _project = projects::insert_project(&tx, &req).unwrap();
-        // Drop tx without committing — should rollback
-        drop(tx);
-
-        let projs = projects::list_projects(&conn, "acc1").unwrap();
-        assert!(projs.is_empty(), "Transaction should have been rolled back");
-    }
-
-    #[test]
-    fn test_approve_new_project_without_pending_proposal_changes_nothing() {
-        // 停止中に手で振り分けると提案は消える。古い提案の承認で手動の割り当てを上書きしない
-        let mut conn = setup_db();
-        insert_test_mail(&conn, "m1", "Subject");
-        let manual = projects::insert_project(
-            &conn,
-            &CreateProjectRequest {
-                account_id: "acc1".into(),
-                name: "Manual".into(),
-                description: None,
-                color: None,
-                parent_id: None,
-            },
-        )
-        .unwrap();
-        assignments::assign_mail(&conn, "m1", &manual.id, "user", Some(1.0)).unwrap();
-        let pending = PendingClassifications::new();
-
-        let res = approve_new_project_inner(&mut conn, &pending, "m1", "New", None, None);
-
-        assert!(matches!(res, Err(AppError::Validation(_))));
-        assert_eq!(projects::list_projects(&conn, "acc1").unwrap().len(), 1);
-        let (project_id, _, _) = assignments::get_assignment_info(&conn, "m1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(project_id, manual.id);
-    }
-
-    // --- reject_classification flow ---
-
-    #[test]
-    fn test_reject_removes_from_pending_map() {
-        let pending = PendingClassifications::new();
-        let result = ClassifyResult {
-            action: ClassifyAction::Create {
-                project_name: "Test".into(),
-                description: "desc".into(),
-                parent_project_id: None,
-            },
-            confidence: 0.8,
-            reason: "test".into(),
-        };
-        pending.insert("m1".into(), result).unwrap();
-
-        // Remove from pending
-        pending.remove("m1").unwrap();
-        assert!(!pending.contains("m1").unwrap());
     }
 
     // --- get_unclassified_mail_ids flow ---
@@ -514,49 +318,5 @@ mod tests {
 
         let unclassified = assignments::get_unclassified_mail_ids(&conn, "acc1").unwrap();
         assert_eq!(unclassified, ["m2"]);
-    }
-
-    // --- pending リーク防止: 割り当てが確定する全経路で提案が除去される ---
-
-    fn pending_create_result() -> ClassifyResult {
-        ClassifyResult {
-            action: ClassifyAction::Create {
-                project_name: "Suggested".into(),
-                description: "desc".into(),
-                parent_project_id: None,
-            },
-            confidence: 0.8,
-            reason: "test".into(),
-        }
-    }
-
-    fn insert_project_for(conn: &rusqlite::Connection, name: &str) -> Project {
-        let req = CreateProjectRequest {
-            account_id: "acc1".into(),
-            name: name.into(),
-            description: None,
-            color: None,
-            parent_id: None,
-        };
-        projects::insert_project(conn, &req).unwrap()
-    }
-
-    #[test]
-    fn test_approve_classification_removes_pending_entry() {
-        let conn = setup_db();
-        let pending = PendingClassifications::new();
-        insert_test_mail(&conn, "m1", "Subject");
-        let proj = insert_project_for(&conn, "Proj");
-        assignments::assign_mail(&conn, "m1", &proj.id, "ai", Some(0.9)).unwrap();
-        pending
-            .insert("m1".into(), pending_create_result())
-            .unwrap();
-
-        approve_classification_inner(&conn, &pending, "m1", &proj.id).unwrap();
-
-        assert!(
-            !pending.contains("m1").unwrap(),
-            "承認で確定したら提案は残らない"
-        );
     }
 }

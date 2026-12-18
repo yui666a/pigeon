@@ -3,6 +3,7 @@ pub mod attachment_commands;
 pub mod auth_commands;
 pub(crate) mod blocking;
 pub mod bulk_commands;
+pub(crate) mod bus;
 #[cfg(test)]
 mod bus_coverage;
 pub mod classify_commands;
