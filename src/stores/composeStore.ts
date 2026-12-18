@@ -3,7 +3,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import type { Draft, Mail, SendMailRequest } from "../types/mail";
 import type { ComposeAttachment, ComposeMode } from "../types/compose";
 import { mailApi } from "../api/mailApi";
-import { errorMessage } from "../api/errors";
+import { errorMessage, toApiError } from "../api/errors";
 import { buildPrefill, splitRecipients } from "../utils/composePrefill";
 import type { ComposeFormat } from "../utils/composeFormat";
 import { getDefaultComposeFormat } from "../utils/composeFormat";
@@ -48,9 +48,12 @@ interface ComposeState {
   addAttachments: (files: ComposeAttachment[]) => void;
   removeAttachment: (path: string) => void;
   send: () => Promise<void>;
+  /** 送信を打ち切ったことがあり、相手に届いたかが分からない（再送は二重送信になりうる） */
+  outcomeUnknown: boolean;
 }
 
 const EMPTY_FIELDS = {
+  outcomeUnknown: false,
   to: "",
   cc: "",
   bcc: "",
@@ -243,7 +246,12 @@ export const useComposeStore = create<ComposeState>((set, get) => ({
       useErrorStore.getState().addSuccess("メールを送信しました");
     } catch (e) {
       // 失敗時はモーダルを開いたまま入力内容を保持する
-      set({ sending: false });
+      // 一度「届いたか不明」になったら、次の試みが通常の失敗でも下ろさない
+      // （前の送信が届いている可能性は残ったまま）
+      set((s) => ({
+        sending: false,
+        outcomeUnknown: s.outcomeUnknown || toApiError(e).kind === "outcome_unknown",
+      }));
       useErrorStore.getState().addError(errorMessage(e));
     }
   },

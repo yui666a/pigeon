@@ -1,6 +1,6 @@
 use crate::db::assignments;
 use crate::error::AppError;
-use crate::models::mail::{Mail, Thread, ThreadPage, UnreadCounts};
+use crate::models::mail::{Mail, ServerLocation, Thread, ThreadPage, UnreadCounts};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -262,7 +262,9 @@ pub fn get_max_uid(conn: &Connection, account_id: &str, folder: &str) -> Result<
 /// （ここ未満の UID をサーバーへ遡って問い合わせる）に使う。
 pub fn get_min_uid(conn: &Connection, account_id: &str, folder: &str) -> Result<u32, AppError> {
     let uid: u32 = conn.query_row(
-        "SELECT COALESCE(MIN(uid), 0) FROM mails WHERE account_id = ?1 AND folder = ?2",
+        // 未確定の uid（UIDVALIDITY が変わる前の UID 体系）は起点にならない
+        "SELECT COALESCE(MIN(uid), 0) FROM mails
+         WHERE account_id = ?1 AND folder = ?2 AND uid_confirmed = 1",
         params![account_id, folder],
         |row| row.get(0),
     )?;
@@ -303,7 +305,7 @@ pub fn update_flag_state(
     {
         let mut stmt = tx.prepare(
             "UPDATE mails SET is_read = ?1, is_flagged = ?2
-             WHERE account_id = ?3 AND folder = ?4 AND uid = ?5
+             WHERE account_id = ?3 AND folder = ?4 AND uid = ?5 AND uid_confirmed = 1
                AND (is_read != ?1 OR is_flagged != ?2)",
         )?;
         for (uid, (is_seen, is_flagged)) in flags_by_uid {
@@ -312,6 +314,74 @@ pub fn update_flag_state(
     }
     tx.commit()?;
     Ok(updated)
+}
+
+/// 保存済みの UIDVALIDITY（RFC 3501 §2.3.1.1）。未記録なら None。
+pub fn get_uid_validity(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+) -> Result<Option<u32>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT uid_validity FROM folder_uid_validity WHERE account_id = ?1 AND folder = ?2",
+            params![account_id, folder],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// SELECT で得た UIDVALIDITY を保存済みの値と照合して記録する。変わっていたら
+/// そのフォルダの行の uid を未確定にし（サーバー操作を止め、同期で message_id から
+/// 付け直させる）、true を返す。初回の記録では既存行の uid を正しいとみなす。
+pub fn apply_uid_validity(
+    conn: &Connection,
+    account_id: &str,
+    folder: &str,
+    current: u32,
+) -> Result<bool, AppError> {
+    crate::db::tx::with_tx(conn, |conn| {
+        let stored = get_uid_validity(conn, account_id, folder)?;
+        let changed = stored.is_some_and(|v| v != current);
+        if changed {
+            conn.execute(
+                "UPDATE mails SET uid_confirmed = 0 WHERE account_id = ?1 AND folder = ?2",
+                params![account_id, folder],
+            )?;
+        }
+        if stored != Some(current) {
+            conn.execute(
+                "INSERT INTO folder_uid_validity (account_id, folder, uid_validity)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (account_id, folder) DO UPDATE SET uid_validity = excluded.uid_validity",
+                params![account_id, folder, current],
+            )?;
+        }
+        Ok(changed)
+    })
+}
+
+/// メールのサーバー上の位置を返す。uid と UIDVALIDITY を 1 文で読むのは、別々に読むと
+/// 間に入った同期で新旧の体系が混ざり、操作時の照合をすり抜けるため。
+pub fn get_server_location(conn: &Connection, mail_id: &str) -> Result<ServerLocation, AppError> {
+    conn.query_row(
+        "SELECT m.folder, m.uid, m.uid_confirmed, v.uid_validity
+           FROM mails m
+           LEFT JOIN folder_uid_validity v
+                  ON v.account_id = m.account_id AND v.folder = m.folder
+          WHERE m.id = ?1",
+        params![mail_id],
+        |row| {
+            Ok(ServerLocation {
+                folder: row.get(0)?,
+                uid: row.get(1)?,
+                uid_confirmed: row.get(2)?,
+                uid_validity: row.get(3)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))
 }
 
 /// メールの行を削除する。mail_project_assignments / mail_attachments /
@@ -332,9 +402,16 @@ pub fn delete_mail(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
 
 /// メールのフォルダを更新する（アーカイブ等）。行は残るため案件割り当て・
 /// スレッド・検索は維持される。対象が存在しなければ MailNotFound。
+/// uid は移動元フォルダの値で移動先では意味を持たない（COPYUID は読めない。ADR 0005）ため、
+/// 空き番号の未確定 uid に振り直す。元の値を残すと、移動先の同じ uid の行と UNIQUE 衝突する。
 pub fn update_folder(conn: &Connection, mail_id: &str, folder: &str) -> Result<(), AppError> {
     let affected = conn.execute(
-        "UPDATE mails SET folder = ?1 WHERE id = ?2",
+        "UPDATE mails
+            SET folder = ?1,
+                uid = (SELECT COALESCE(MAX(m.uid), 0) + 1 FROM mails m
+                        WHERE m.account_id = mails.account_id AND m.folder = ?1),
+                uid_confirmed = 0
+          WHERE id = ?2",
         params![folder, mail_id],
     )?;
     if affected == 0 {
@@ -369,29 +446,22 @@ fn set_mail_bool_column(
     mail_id: &str,
     column: &str,
     value: bool,
-) -> Result<(String, u32), AppError> {
-    let (folder, uid): (String, u32) = conn
-        .query_row(
-            "SELECT folder, uid FROM mails WHERE id = ?1",
-            params![mail_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))?;
+) -> Result<ServerLocation, AppError> {
+    let location = get_server_location(conn, mail_id)?;
     conn.execute(
         &format!("UPDATE mails SET {} = ?1 WHERE id = ?2", column),
         params![value, mail_id],
     )?;
-    Ok((folder, uid))
+    Ok(location)
 }
 
 /// メールを既読にし、サーバー反映に必要な (folder, uid) を返す。
-pub fn mark_read(conn: &Connection, mail_id: &str) -> Result<(String, u32), AppError> {
+pub fn mark_read(conn: &Connection, mail_id: &str) -> Result<ServerLocation, AppError> {
     set_mail_bool_column(conn, mail_id, "is_read", true)
 }
 
 /// メールを未読に戻し、サーバー反映に必要な (folder, uid) を返す（mark_read の逆）。
-pub fn mark_unread(conn: &Connection, mail_id: &str) -> Result<(String, u32), AppError> {
+pub fn mark_unread(conn: &Connection, mail_id: &str) -> Result<ServerLocation, AppError> {
     set_mail_bool_column(conn, mail_id, "is_read", false)
 }
 
@@ -400,7 +470,7 @@ pub fn set_flagged(
     conn: &Connection,
     mail_id: &str,
     flagged: bool,
-) -> Result<(String, u32), AppError> {
+) -> Result<ServerLocation, AppError> {
     set_mail_bool_column(conn, mail_id, "is_flagged", flagged)
 }
 
@@ -542,10 +612,11 @@ fn annotate_subtree_projects(
 }
 
 /// 軽量メタ用の SELECT 句（本文カラムを読まない）。
-const THREAD_META_COLUMNS: &str =
-    "m.id, m.message_id, m.in_reply_to, m.\"references\", m.subject, m.date";
+pub(crate) const THREAD_META_COLUMNS: &str =
+    "m.id, m.message_id, m.in_reply_to, m.\"references\", m.subject, m.date, \
+     m.from_addr, m.to_addr, m.cc_addr";
 
-fn row_to_thread_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMailMeta> {
+pub(crate) fn row_to_thread_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMailMeta> {
     Ok(ThreadMailMeta {
         id: row.get(0)?,
         message_id: row.get(1)?,
@@ -553,6 +624,9 @@ fn row_to_thread_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMailMet
         references: row.get(3)?,
         subject: row.get(4)?,
         date: row.get(5)?,
+        from_addr: row.get(6)?,
+        to_addr: row.get(7)?,
+        cc_addr: row.get(8)?,
     })
 }
 
@@ -648,21 +722,11 @@ pub fn get_thread_metas_by_account(
     conn: &Connection,
     account_id: &str,
 ) -> Result<Vec<ThreadMailMeta>, AppError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, message_id, in_reply_to, \"references\", subject, date
-         FROM mails WHERE account_id = ?1 ORDER BY date DESC",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {THREAD_META_COLUMNS} FROM mails m WHERE m.account_id = ?1 ORDER BY m.date DESC"
+    ))?;
     let metas = stmt
-        .query_map(params![account_id], |row| {
-            Ok(ThreadMailMeta {
-                id: row.get(0)?,
-                message_id: row.get(1)?,
-                in_reply_to: row.get(2)?,
-                references: row.get(3)?,
-                subject: row.get(4)?,
-                date: row.get(5)?,
-            })
-        })?
+        .query_map(params![account_id], row_to_thread_meta)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(metas)
 }
@@ -831,6 +895,75 @@ mod tests {
     }
 
     #[test]
+    fn test_update_flag_state_ignores_rows_with_unconfirmed_uid() {
+        // UIDVALIDITY が変わった後の古い uid は、サーバーの別メールのフラグを指す
+        let conn = setup_db();
+        let mut stale = make_mail("m1", "<m1@example.com>", "A", "2026-07-12T10:00:00");
+        stale.uid = 5;
+        stale.uid_confirmed = false;
+        insert_mail(&conn, &stale).unwrap();
+
+        let flags = HashMap::from([(5u32, (true, true))]);
+        assert_eq!(
+            update_flag_state(&conn, "acc1", "INBOX", &flags).unwrap(),
+            0
+        );
+        assert!(!get_mail_by_id(&conn, "m1").unwrap().is_read);
+    }
+
+    // --- UIDVALIDITY（RFC 3501 §2.3.1.1） ---
+
+    #[test]
+    fn test_first_uid_validity_is_recorded_without_reset() {
+        let conn = setup_db();
+        insert_mail(
+            &conn,
+            &make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00"),
+        )
+        .unwrap();
+
+        assert!(!apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap());
+        assert_eq!(get_uid_validity(&conn, "acc1", "INBOX").unwrap(), Some(100));
+        assert!(get_mail_by_id(&conn, "m1").unwrap().uid_confirmed);
+    }
+
+    #[test]
+    fn test_unchanged_uid_validity_keeps_uids() {
+        let conn = setup_db();
+        insert_mail(
+            &conn,
+            &make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00"),
+        )
+        .unwrap();
+        apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap();
+
+        assert!(!apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap());
+        assert!(get_mail_by_id(&conn, "m1").unwrap().uid_confirmed);
+    }
+
+    #[test]
+    fn test_changed_uid_validity_marks_the_folder_uids_unconfirmed() {
+        let conn = setup_db();
+        insert_mail(
+            &conn,
+            &make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00"),
+        )
+        .unwrap();
+        let mut other_folder = make_mail("m2", "<m2@e>", "B", "2026-07-12T10:00:00");
+        other_folder.folder = "Sent".into();
+        insert_mail(&conn, &other_folder).unwrap();
+        apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap();
+
+        assert!(apply_uid_validity(&conn, "acc1", "INBOX", 200).unwrap());
+        assert_eq!(get_uid_validity(&conn, "acc1", "INBOX").unwrap(), Some(200));
+        assert!(!get_mail_by_id(&conn, "m1").unwrap().uid_confirmed);
+        assert!(
+            get_mail_by_id(&conn, "m2").unwrap().uid_confirmed,
+            "別フォルダは触らない"
+        );
+    }
+
+    #[test]
     fn test_update_flag_state_skips_unchanged_and_unknown_uids() {
         let conn = setup_db();
         let mut m1 = make_mail("m1", "<msg1@example.com>", "A", "2026-07-12T10:00:00");
@@ -869,9 +1002,16 @@ mod tests {
         mail.uid = 42;
         insert_mail(&conn, &mail).unwrap();
 
-        let (folder, uid) = mark_read(&conn, "m1").unwrap();
-        assert_eq!(folder, "INBOX");
-        assert_eq!(uid, 42);
+        let location = mark_read(&conn, "m1").unwrap();
+        assert_eq!(
+            location,
+            ServerLocation {
+                folder: "INBOX".into(),
+                uid: 42,
+                uid_confirmed: true,
+                uid_validity: None,
+            }
+        );
 
         let stored = get_mail_by_id(&conn, "m1").unwrap();
         assert!(stored.is_read);
@@ -892,9 +1032,16 @@ mod tests {
         mail.is_read = true;
         insert_mail(&conn, &mail).unwrap();
 
-        let (folder, uid) = mark_unread(&conn, "m1").unwrap();
-        assert_eq!(folder, "INBOX");
-        assert_eq!(uid, 42);
+        let location = mark_unread(&conn, "m1").unwrap();
+        assert_eq!(
+            location,
+            ServerLocation {
+                folder: "INBOX".into(),
+                uid: 42,
+                uid_confirmed: true,
+                uid_validity: None,
+            }
+        );
 
         let stored = get_mail_by_id(&conn, "m1").unwrap();
         assert!(!stored.is_read);
@@ -914,9 +1061,16 @@ mod tests {
         mail.uid = 42;
         insert_mail(&conn, &mail).unwrap();
 
-        let (folder, uid) = set_flagged(&conn, "m1", true).unwrap();
-        assert_eq!(folder, "INBOX");
-        assert_eq!(uid, 42);
+        let location = set_flagged(&conn, "m1", true).unwrap();
+        assert_eq!(
+            location,
+            ServerLocation {
+                folder: "INBOX".into(),
+                uid: 42,
+                uid_confirmed: true,
+                uid_validity: None,
+            }
+        );
         assert!(get_mail_by_id(&conn, "m1").unwrap().is_flagged);
 
         set_flagged(&conn, "m1", false).unwrap();
@@ -997,6 +1151,59 @@ mod tests {
         assert!(get_mails_by_account(&conn, "acc1", "INBOX")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn test_update_folder_does_not_collide_with_the_same_uid_in_the_destination() {
+        // INBOX と Archive の uid は別の番号体系なので、同じ値の行が移動先にあるのは正常
+        let conn = setup_db();
+        let mut archived = make_mail("old", "<old@e>", "A", "2026-07-12T10:00:00Z");
+        archived.folder = "Archive".into();
+        archived.uid = 5;
+        insert_mail(&conn, &archived).unwrap();
+        let mut inbox = make_mail("m1", "<m1@e>", "B", "2026-07-12T11:00:00Z");
+        inbox.uid = 5;
+        insert_mail(&conn, &inbox).unwrap();
+
+        update_folder(&conn, "m1", "Archive").unwrap();
+
+        let moved = get_mail_by_id(&conn, "m1").unwrap();
+        assert_eq!(moved.folder, "Archive");
+        assert!(!moved.uid_confirmed);
+    }
+
+    #[test]
+    fn test_server_location_carries_the_uid_validity_of_its_folder() {
+        let conn = setup_db();
+        let mut mail = make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00Z");
+        mail.uid = 5;
+        insert_mail(&conn, &mail).unwrap();
+        apply_uid_validity(&conn, "acc1", "Sent", 999).unwrap();
+        assert_eq!(get_server_location(&conn, "m1").unwrap().uid_validity, None);
+
+        apply_uid_validity(&conn, "acc1", "INBOX", 100).unwrap();
+        assert_eq!(
+            get_server_location(&conn, "m1").unwrap().uid_validity,
+            Some(100)
+        );
+        assert!(matches!(
+            get_server_location(&conn, "missing"),
+            Err(AppError::MailNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_min_uid_ignores_unconfirmed_rows() {
+        let conn = setup_db();
+        let mut stale = make_mail("m1", "<m1@e>", "A", "2026-07-12T10:00:00Z");
+        stale.uid = 1;
+        stale.uid_confirmed = false;
+        insert_mail(&conn, &stale).unwrap();
+        let mut bound = make_mail("m2", "<m2@e>", "B", "2026-07-12T11:00:00Z");
+        bound.uid = 40;
+        insert_mail(&conn, &bound).unwrap();
+
+        assert_eq!(get_min_uid(&conn, "acc1", "INBOX").unwrap(), 40);
     }
 
     #[test]

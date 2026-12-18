@@ -38,6 +38,9 @@ interface SearchState {
   setSelectedIndex: (index: number) => void;
 }
 
+/** 検索リクエストの世代。最新の検索・クリア以外の応答は捨てる（モード切替の即再検索で追い越されるため） */
+let searchSeq = 0;
+
 export const useSearchStore = create<SearchState>((set, get) => ({
   mode: readPersistedMode(),
   query: "",
@@ -47,6 +50,7 @@ export const useSearchStore = create<SearchState>((set, get) => ({
   scopeToProject: false,
 
   search: async (accountId, query, projectId) => {
+    const seq = ++searchSeq;
     if (!query.trim()) {
       set({ query: "", results: [], searching: false, selectedIndex: -1 });
       return;
@@ -59,8 +63,10 @@ export const useSearchStore = create<SearchState>((set, get) => ({
           : searchApi.searchMails;
       const scopedProjectId = get().scopeToProject && projectId ? projectId : undefined;
       const results = await searchFn(accountId, query, scopedProjectId);
+      if (seq !== searchSeq) return;
       set({ results, searching: false });
     } catch (e) {
+      if (seq !== searchSeq) return;
       set({ results: [], searching: false });
       useErrorStore.getState().addError(errorMessage(e));
     }
@@ -75,8 +81,10 @@ export const useSearchStore = create<SearchState>((set, get) => ({
 
   loadPersistedMode: () => readPersistedMode(),
 
-  clearSearch: () =>
-    set({ query: "", results: [], searching: false, selectedIndex: -1 }),
+  clearSearch: () => {
+    searchSeq++;
+    set({ query: "", results: [], searching: false, selectedIndex: -1 });
+  },
 
   moveSelection: (direction) => {
     const { results, selectedIndex } = get();
