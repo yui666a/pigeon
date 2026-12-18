@@ -7,14 +7,12 @@ use crate::classifier::ollama::OllamaClassifier;
 use crate::classifier::LlmClassifier;
 use crate::db::settings;
 use crate::error::AppError;
+use crate::models::settings::LlmSettings;
 use crate::secure_store::SecureStore;
 use crate::state::DbState;
 
-const CLAUDE_API_KEY: &str = "claude_api_key";
-const VERTEX_SA_JSON: &str = "vertex_sa_json";
-const DEFAULT_VERTEX_LOCATION: &str = "global";
-const DEFAULT_VERTEX_MODEL: &str = "claude-haiku-4-5@20251001";
-const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
+pub(crate) const CLAUDE_API_KEY: &str = "claude_api_key";
+pub(crate) const VERTEX_SA_JSON: &str = "vertex_sa_json";
 
 /// Classifier を構築するための画面/設定由来のパラメータ束。
 ///
@@ -48,67 +46,83 @@ pub fn build_classifier(
     db: &DbState,
     secure_store: &SecureStore,
 ) -> Result<Box<dyn LlmClassifier>, AppError> {
-    let saved = db.with_conn(SavedClassifierSettings::load)?;
-    build_classifier_from_params(&saved.as_params(), secure_store)
-}
-
-/// 保存済みの分類器設定（秘密情報を除く）。
-struct SavedClassifierSettings {
-    provider: String,
-    ollama_endpoint: String,
-    ollama_model: String,
-    ollama_num_ctx: u32,
-    claude_model: String,
-    vertex_project_id: String,
-    vertex_location: String,
-    vertex_model: String,
-    gemini_model: String,
-}
-
-impl SavedClassifierSettings {
-    fn load(conn: &Connection) -> Result<Self, AppError> {
-        Ok(Self {
-            provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
-            ollama_endpoint: settings::get_or_default(
-                conn,
-                "ollama_endpoint",
-                "http://localhost:11434",
-            )?,
-            ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
-            ollama_num_ctx: settings::get_u32_or(
-                conn,
-                "ollama_num_ctx",
-                crate::classifier::ollama::DEFAULT_NUM_CTX,
-            )?,
-            claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
-            vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
-            vertex_location: settings::get_or_default(
-                conn,
-                "vertex_location",
-                DEFAULT_VERTEX_LOCATION,
-            )?,
-            vertex_model: settings::get_or_default(conn, "vertex_model", DEFAULT_VERTEX_MODEL)?,
-            gemini_model: settings::get_or_default(conn, "gemini_model", DEFAULT_GEMINI_MODEL)?,
-        })
-    }
-
-    /// 保存済み設定からの構築では、秘密情報は常に SecureStore を参照する（None を渡す）。
-    fn as_params(&self) -> ClassifierParams<'_> {
-        ClassifierParams {
-            provider: &self.provider,
-            ollama_endpoint: &self.ollama_endpoint,
-            ollama_model: &self.ollama_model,
-            ollama_num_ctx: Some(self.ollama_num_ctx),
-            claude_model: &self.claude_model,
+    let (saved, ollama_num_ctx) = db.with_conn(|conn| {
+        let num_ctx = settings::get_u32_or(
+            conn,
+            "ollama_num_ctx",
+            crate::classifier::ollama::DEFAULT_NUM_CTX,
+        )?;
+        Ok((read_saved_settings(conn)?, num_ctx))
+    })?;
+    // 保存済み設定からの構築では、秘密情報は常に SecureStore を参照する（None を渡す）。
+    build_classifier_from_params(
+        &ClassifierParams {
+            provider: &saved.provider,
+            ollama_endpoint: &saved.ollama_endpoint,
+            ollama_model: &saved.ollama_model,
+            ollama_num_ctx: Some(ollama_num_ctx),
+            claude_model: &saved.claude_model,
             claude_api_key: None,
-            vertex_project_id: &self.vertex_project_id,
-            vertex_location: &self.vertex_location,
-            vertex_model: &self.vertex_model,
+            vertex_project_id: &saved.vertex_project_id,
+            vertex_location: &saved.vertex_location,
+            vertex_model: &saved.vertex_model,
             vertex_sa_json: None,
-            gemini_model: &self.gemini_model,
-        }
-    }
+            gemini_model: &saved.gemini_model,
+        },
+        secure_store,
+    )
 }
+
+/// SecureStore に非空の値が保存されているかを返す。
+fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
+    Ok(store
+        .get(key)?
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false))
+}
+
+/// 保存済みの LLM 設定を既定値込みで読む。設定画面の表示と分類器の構築が
+/// 同じ値を使うよう、既定値はここだけに書く。キー名は `store_llm_settings` の書き込みと
+/// 対になり、往復のテストが全項目の一致を確かめる。
+///
+/// DB ロックの中で呼ぶので SecureStore は読まず、`*_set` は false のまま返す
+/// （ADR 0006 決定 3）。登録の有無も要るなら `load_llm_settings` を使う。
+fn read_saved_settings(conn: &Connection) -> Result<LlmSettings, AppError> {
+    Ok(LlmSettings {
+        provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
+        ollama_endpoint: settings::get_or_default(
+            conn,
+            "ollama_endpoint",
+            "http://localhost:11434",
+        )?,
+        ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
+        claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
+        claude_api_key_set: false,
+        vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
+        vertex_location: settings::get_or_default(conn, "vertex_location", "global")?,
+        vertex_model: settings::get_or_default(conn, "vertex_model", "claude-haiku-5-5")?,
+        vertex_sa_json_set: false,
+        gemini_model: settings::get_or_default(conn, "gemini_model", "gemini-3.5-flash")?,
+        embedding_model: settings::get_or_default(conn, "embedding_model", "bge-m3")?,
+    })
+}
+
+/// 設定画面に出す LLM 設定。秘密情報は本体ではなく登録の有無だけを返す。
+pub(crate) fn load_llm_settings(
+    db: &DbState,
+    store: &SecureStore,
+) -> Result<LlmSettings, AppError> {
+    // SecureStore の読み出しは DB ロックの外で済ませる（ADR 0006 決定 3）
+    let claude_api_key_set = secret_is_set(store, CLAUDE_API_KEY)?;
+    let vertex_sa_json_set = secret_is_set(store, VERTEX_SA_JSON)?;
+    Ok(LlmSettings {
+        claude_api_key_set,
+        vertex_sa_json_set,
+        ..db.with_conn(read_saved_settings)?
+    })
+}
+
 /// 明示的に渡されたパラメータから Classifier を構築する（保存済み設定に依存しない）。
 /// 接続テストのように「まだ保存していない画面上の設定」を検証する用途で使う。
 ///
@@ -285,6 +299,23 @@ mod tests {
             Ok(_) => panic!("expected UnsupportedProvider error"),
         };
         assert!(matches!(err, AppError::UnsupportedProvider(_)));
+    }
+
+    #[test]
+    fn test_unset_vertex_model_builds_with_the_default_shown_in_settings() {
+        let (db, store) = setup();
+        set(&db, "llm_provider", "claude_vertex");
+        set(&db, "vertex_project_id", "proj");
+        store
+            .insert(VERTEX_SA_JSON, test_sa_json().as_bytes())
+            .unwrap();
+
+        let shown = load_llm_settings(&db, &store).unwrap().vertex_model;
+
+        assert_eq!(
+            build_classifier(&db, &store).unwrap().model_id(),
+            format!("vertex:{shown}")
+        );
     }
 
     // --- build_classifier_from_params: 明示パラメータからの構築（接続テスト用） ---

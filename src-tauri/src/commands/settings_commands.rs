@@ -1,64 +1,15 @@
 use tauri::{AppHandle, Manager, State};
 
-use crate::classifier::factory::{build_classifier_from_params, ClassifierParams};
+use crate::classifier::factory::{
+    build_classifier_from_params, load_llm_settings, ClassifierParams, CLAUDE_API_KEY,
+    VERTEX_SA_JSON,
+};
 use crate::commands::blocking::run_blocking;
 use crate::db::settings;
 use crate::error::AppError;
 use crate::models::settings::LlmSettings;
 use crate::secure_store::SecureStore;
 use crate::state::{DbState, SecureStoreState};
-
-const CLAUDE_API_KEY: &str = "claude_api_key";
-const VERTEX_SA_JSON: &str = "vertex_sa_json";
-const DEFAULT_VERTEX_LOCATION: &str = "global";
-const DEFAULT_VERTEX_MODEL: &str = "claude-haiku-4-5@20251001";
-const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash";
-const DEFAULT_EMBEDDING_MODEL: &str = "bge-m3";
-
-/// SecureStore に非空の値が保存されているかを返す。
-fn secret_is_set(store: &SecureStore, key: &str) -> Result<bool, AppError> {
-    Ok(store
-        .get(key)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false))
-}
-
-pub(crate) fn load_llm_settings(
-    db: &DbState,
-    store: &SecureStore,
-) -> Result<LlmSettings, AppError> {
-    // SecureStore の読み出しは DB ロックの外で済ませる（ADR 0006 決定 3）
-    let claude_api_key_set = secret_is_set(store, CLAUDE_API_KEY)?;
-    let vertex_sa_json_set = secret_is_set(store, VERTEX_SA_JSON)?;
-    db.with_conn(|conn| {
-        Ok(LlmSettings {
-            provider: settings::get_or_default(conn, "llm_provider", "ollama")?,
-            ollama_endpoint: settings::get_or_default(
-                conn,
-                "ollama_endpoint",
-                "http://localhost:11434",
-            )?,
-            ollama_model: settings::get_or_default(conn, "ollama_model", "llama3.1:8b")?,
-            claude_model: settings::get_or_default(conn, "claude_model", "claude-haiku-4-5")?,
-            claude_api_key_set,
-            vertex_project_id: settings::get_or_default(conn, "vertex_project_id", "")?,
-            vertex_location: settings::get_or_default(
-                conn,
-                "vertex_location",
-                DEFAULT_VERTEX_LOCATION,
-            )?,
-            vertex_model: settings::get_or_default(conn, "vertex_model", DEFAULT_VERTEX_MODEL)?,
-            vertex_sa_json_set,
-            gemini_model: settings::get_or_default(conn, "gemini_model", DEFAULT_GEMINI_MODEL)?,
-            embedding_model: settings::get_or_default(
-                conn,
-                "embedding_model",
-                DEFAULT_EMBEDDING_MODEL,
-            )?,
-        })
-    })
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_llm_settings(
@@ -223,7 +174,7 @@ mod tests {
         let (db, store) = setup();
         let s = load_llm_settings(&db, &store).unwrap();
         assert_eq!(s.vertex_location, "global");
-        assert_eq!(s.vertex_model, "claude-haiku-4-5@20251001");
+        assert_eq!(s.vertex_model, "claude-haiku-5-5");
         assert_eq!(s.vertex_project_id, "");
         assert!(!s.vertex_sa_json_set);
         assert_eq!(s.gemini_model, "gemini-3.5-flash");
@@ -237,22 +188,34 @@ mod tests {
             &store,
             "claude",
             "http://x:11434",
-            "llama3.1:8b",
-            "claude-sonnet-5",
+            "ollama-x",
+            "claude-x",
             Some("sk-ant-xxx".to_string()),
-            "",
-            "us-east5",
-            "claude-haiku-4-5@20251001",
-            None,
-            "gemini-3.5-flash",
-            "nomic-embed-text",
+            "proj-x",
+            "region-x",
+            "vertex-x",
+            Some("{}".to_string()),
+            "gemini-x",
+            "embed-x",
         )
         .unwrap();
-        let s = load_llm_settings(&db, &store).unwrap();
-        assert_eq!(s.provider, "claude");
-        assert_eq!(s.claude_model, "claude-sonnet-5");
-        assert!(s.claude_api_key_set);
-        assert_eq!(s.embedding_model, "nomic-embed-text");
+        // 読み書きのキー名が食い違うと既定値が返るので、全項目を既定値と違う値で比べる
+        assert_eq!(
+            load_llm_settings(&db, &store).unwrap(),
+            LlmSettings {
+                provider: "claude".into(),
+                ollama_endpoint: "http://x:11434".into(),
+                ollama_model: "ollama-x".into(),
+                claude_model: "claude-x".into(),
+                claude_api_key_set: true,
+                vertex_project_id: "proj-x".into(),
+                vertex_location: "region-x".into(),
+                vertex_model: "vertex-x".into(),
+                vertex_sa_json_set: true,
+                gemini_model: "gemini-x".into(),
+                embedding_model: "embed-x".into(),
+            }
+        );
     }
 
     #[test]

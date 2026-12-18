@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+/// 出力の上限。思考が既定でオンのモデル（Haiku 5.5、Sonnet 5 など）では思考トークンも
+/// この上限に数えられ、小さいと本文が出る前に止まる。
+pub(crate) const MAX_TOKENS: u32 = 8192;
+
 /// Messages API の `messages` 配列の要素。
 #[derive(Debug, Serialize)]
 pub(crate) struct MessageParam {
@@ -98,6 +102,14 @@ mod tests {
             ],
         };
         assert_eq!(extract_text(&resp).unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_extract_text_skips_thinking_block() {
+        // 思考が既定でオンのモデルは、本文の前に空の thinking ブロックを返す
+        let json = r#"{"content":[{"type":"thinking","thinking":"","signature":"abc"},{"type":"text","text":"ok"}]}"#;
+        let resp: MessagesResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(extract_text(&resp).unwrap(), "ok");
     }
 
     #[test]

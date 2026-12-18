@@ -15,7 +15,7 @@ const baseSettings = {
   claude_api_key_set: false,
   vertex_project_id: "",
   vertex_location: "global",
-  vertex_model: "claude-haiku-4-5@20251001",
+  vertex_model: "claude-haiku-5-5",
   vertex_sa_json_set: false,
   gemini_model: "gemini-3.5-flash",
   embedding_model: "bge-m3",
@@ -69,7 +69,7 @@ describe("LlmSettingsDialog", () => {
           provider: "claude_vertex",
           vertexProjectId: "my-proj",
           vertexLocation: "global",
-          vertexModel: "claude-haiku-4-5@20251001",
+          vertexModel: "claude-haiku-5-5",
         }),
       ),
     );

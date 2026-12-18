@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 
 use crate::classifier::anthropic_common::{
-    extract_text, user_messages, MessageParam, MessagesResponse,
+    extract_text, user_messages, MessageParam, MessagesResponse, MAX_TOKENS,
 };
 use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
 use crate::error::AppError;
@@ -10,7 +10,6 @@ use crate::error::AppError;
 const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const MAX_TOKENS: u32 = 1024;
 
 pub struct ClaudeClassifier {
     api_key: String,

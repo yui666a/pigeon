@@ -228,7 +228,7 @@ export function LlmSettingsDialog({ onClose }: Props) {
                 モデル
                 <input
                   className="mt-1 w-full rounded border px-2 py-1 text-sm"
-                  placeholder="claude-haiku-4-5@20251001"
+                  placeholder="claude-haiku-5-5"
                   value={settings.vertex_model}
                   onChange={(e) => update("vertex_model", e.target.value)}
                 />
