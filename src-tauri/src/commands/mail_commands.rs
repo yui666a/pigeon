@@ -306,7 +306,7 @@ pub(crate) async fn delete_mail_inner(
     state.with_conn(|conn| mails::delete_mail(conn, mail_id))?;
     // DB削除成功後、添付キャッシュをベストエフォートで掃除する
     // （失敗しても削除自体は成功扱い。孤児化したディスクリークの防止）
-    crate::commands::attachment_commands::remove_attachment_cache_for_mail(mail_id);
+    crate::attachment_cache::remove_attachment_cache_for_mail(mail_id);
     Ok(())
 }
 
