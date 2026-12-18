@@ -15,6 +15,7 @@ import { projectApi } from "../../api/projectApi";
 import { errorMessage } from "../../api/errors";
 import { useErrorStore } from "../../stores/errorStore";
 import { ProjectListItem } from "./ProjectListItem";
+import { refreshAfterProjectStructureChange } from "../../stores/viewSync";
 import { ProjectRenameProvider, useProjectRenameContext } from "./ProjectRenameContext";
 import { ContextMenu } from "../common/ContextMenu";
 import { MergeProjectDialog } from "./MergeProjectDialog";
@@ -182,6 +183,8 @@ function ProjectListInner({
     setStructuralActionInFlight(true);
     try {
       await deleteProject(deleteTarget.project.id);
+      // 失敗はストアがトーストで通知する。成否が分からなくても取り直しは無害
+      refreshAfterProjectStructureChange();
       setDeleteTarget(null);
     } finally {
       setStructuralActionInFlight(false);
@@ -196,7 +199,10 @@ function ProjectListInner({
         "この案件をアーカイブしますか？子案件もすべてアーカイブされ、アプリ上から元に戻す手段はありません。",
         { kind: "warning" },
       );
-      if (ok) await archiveProject(projectId);
+      if (ok) {
+        await archiveProject(projectId);
+        refreshAfterProjectStructureChange();
+      }
     } finally {
       setStructuralActionInFlight(false);
     }
@@ -330,6 +336,7 @@ function ProjectListInner({
             onMerge={async (targetId) => {
               try {
                 await mergeProject(mergeSourceId, targetId);
+                refreshAfterProjectStructureChange();
                 setMergeSourceId(null);
               } catch {
                 // mergeProject は projectStore 内で errorStore へ通知済み。
