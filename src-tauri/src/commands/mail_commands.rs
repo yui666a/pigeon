@@ -4,14 +4,11 @@ use crate::classifier::service::{ClassifyBatches, PendingClassifications};
 use crate::context::Ctx;
 use crate::usecase::{dispatch, Registry};
 
-use crate::commands::mail_policy::{plan_archive, plan_delete, ArchivePlan, DeletePlan};
+use crate::credentials::resolve_imap_credentials;
 use crate::db::{accounts, mails};
 use crate::error::AppError;
-use crate::mail_sync::imap_client::ImapCredentials;
 use crate::mail_sync::sync_service;
-use crate::mail_sync::{imap_client, oauth};
-use crate::models::account::{Account, AccountProvider, AuthType};
-use crate::models::mail::{Mail, ServerLocation, ThreadPage, UnreadCounts};
+use crate::models::mail::{ThreadPage, UnreadCounts};
 use crate::state::{DbState, SecureStoreState, SyncLocks};
 
 /// embed-progress イベントの payload（同期後に走る埋め込みパスの進捗）
@@ -159,73 +156,6 @@ async fn backfill_account_locked(
     })
 }
 
-/// Resolve credentials for the given account (IMAP / SMTP 共用).
-/// For Google accounts, handles OAuth token refresh if needed.
-/// Returns (auth_type, username, credential) suitable for
-/// `imap_client::connect` and `smtp_client::send`.
-/// IDLE 監視タスク（mail_sync::idle）も専用接続の認証に再利用する。
-pub(crate) async fn resolve_imap_credentials(
-    account: &Account,
-    secure_store: &crate::secure_store::SecureStore,
-) -> Result<ImapCredentials, AppError> {
-    match account.provider {
-        AccountProvider::Google => {
-            let mut token_data =
-                match crate::credentials::load_oauth_token(secure_store, &account.id) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        eprintln!(
-                            "[warn] OAuth token not found for account {}: {}",
-                            account.id, e
-                        );
-                        return Err(AppError::ReauthRequired(account.id.clone()));
-                    }
-                };
-
-            if oauth::token_needs_refresh(&token_data) {
-                let config = oauth::OAuthConfig::google()?;
-                match oauth::refresh_token(&config, &token_data.refresh_token).await {
-                    Ok(response) => {
-                        token_data = oauth::build_token_data(
-                            &response,
-                            &token_data.email,
-                            Some(&token_data.refresh_token),
-                        )?;
-                        crate::credentials::save_oauth_token(
-                            secure_store,
-                            &account.id,
-                            &token_data,
-                        )?;
-                    }
-                    Err(e) => return Err(refresh_failure_to_app_error(&account.id, e)),
-                }
-            }
-
-            Ok((AuthType::Oauth2, token_data.email, token_data.access_token))
-        }
-        AccountProvider::Other => {
-            let password = crate::credentials::load_password(secure_store, &account.id)?;
-            Ok((AuthType::Plain, account.email.clone(), password))
-        }
-    }
-}
-
-/// トークン更新の失敗を呼び出し側へ返すエラーにする。リフレッシュトークンが拒否された
-/// ときだけ再認証を求め、オフライン・タイムアウト・5xx などは再認証では直らないので
-/// そのまま返す（同期はエラー表示、IDLE は backoff で再試行）。
-fn refresh_failure_to_app_error(account_id: &str, e: AppError) -> AppError {
-    match e {
-        AppError::TokenRefreshFailed(detail) => {
-            eprintln!(
-                "[warn] Refresh token rejected for account {}: {}",
-                account_id, detail
-            );
-            AppError::ReauthRequired(account_id.to_string())
-        }
-        other => other,
-    }
-}
-
 /// メールを既読にする。DB は即時更新し、IMAP への \Seen 反映は
 /// バックグラウンドでベストエフォート実行する（失敗してもエラーにしない。
 /// サーバー側の状態は次回同期のフラグ再同期で収束する）。
@@ -251,131 +181,6 @@ pub async fn mark_read(
     Ok(())
 }
 
-/// サーバー反映（既読・未読・スター）を、`background` なら投げっぱなしで、
-/// そうでなければ完了まで待って実行する。投げっぱなしの失敗は返す相手がいないので
-/// ログだけにし、待つ場合は呼び出し側が結果を知るために待っているので Err で返す。
-/// どちらでも DB の更新は戻さない（次回同期のフラグ再同期で収束する）。
-pub(crate) async fn run_server_push(
-    background: bool,
-    label: String,
-    push: impl std::future::Future<Output = Result<(), AppError>> + Send + 'static,
-) -> Result<(), AppError> {
-    if !background {
-        return push.await.map_err(|e| {
-            AppError::Imap(format!(
-                "サーバーへの反映に失敗しました。ローカルの変更は次回の同期でサーバーの状態に戻ります: {e}"
-            ))
-        });
-    }
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = push.await {
-            eprintln!("[warn] {label}: failed to update the flag on server: {e}");
-        }
-    });
-    Ok(())
-}
-
-/// mark_read の本体（Ctx 非依存な service 関数。use case と command が共用）。
-/// DB 更新と資格情報の解決は同期的に行い、IMAP への \Seen 反映のみ
-/// ベストエフォートで実行する（`background` は run_server_push を参照）。
-pub(crate) async fn mark_read_service(
-    state: &DbState,
-    secure_store: &crate::secure_store::SecureStore,
-    account_id: &str,
-    mail_id: &str,
-    background: bool,
-) -> Result<(), AppError> {
-    let location = state.with_conn(|conn| mails::mark_read(conn, mail_id))?;
-
-    if crate::commands::mail_policy::is_local_only(&location.folder, location.uid_confirmed) {
-        return Ok(());
-    }
-
-    let account = state.with_conn(|conn| accounts::get_account(conn, account_id))?;
-    let credentials = resolve_imap_credentials(&account, secure_store).await?;
-
-    // サーバー反映は同期処理と独立の都度接続で行い、UI をブロックしない
-    let label = format!("mark_read (mail {mail_id}, uid {})", location.uid);
-    run_server_push(background, label, async move {
-        push_flag_remote(&account, &credentials, &location, RemoteFlagOp::SetSeen).await
-    })
-    .await
-}
-
-/// バックグラウンドで反映するフラグ操作の種別。
-#[derive(Clone, Copy)]
-pub(crate) enum RemoteFlagOp {
-    SetSeen,
-    RemoveSeen,
-    SetFlagged,
-    RemoveFlagged,
-}
-
-/// IMAP に接続して指定メールのフラグを更新する（既読・未読・スターの
-/// バックグラウンド処理の共通本体。AppHandle 非依存）。
-pub(crate) async fn push_flag_remote(
-    account: &Account,
-    credentials: &ImapCredentials,
-    location: &ServerLocation,
-    op: RemoteFlagOp,
-) -> Result<(), AppError> {
-    let mut session = imap_client::connect(account, credentials).await?;
-    let store_result = match op {
-        RemoteFlagOp::SetSeen => imap_client::store_seen_flag(&mut session, location).await,
-        RemoteFlagOp::RemoveSeen => imap_client::remove_seen_flag(&mut session, location).await,
-        RemoteFlagOp::SetFlagged => imap_client::store_flagged(&mut session, location, true).await,
-        RemoteFlagOp::RemoveFlagged => {
-            imap_client::store_flagged(&mut session, location, false).await
-        }
-    };
-    imap_client::close(session).await;
-    store_result
-}
-
-/// 削除・アーカイブ対象のアカウントとメールを読み込む。
-/// アカウント不在は AccountNotFound、メール不在は MailNotFound。
-fn load_mail_context(
-    conn: &rusqlite::Connection,
-    account_id: &str,
-    mail_id: &str,
-) -> Result<(Account, Mail), AppError> {
-    let account = accounts::get_account(conn, account_id)?;
-    let mail = mails::get_mail_by_id(conn, mail_id)?;
-    Ok((account, mail))
-}
-
-/// delete_mail の本体。単体（delete_mail）と一括（bulk_delete_mails）の
-/// 両方から呼ばれる。サーバー処理（\Deleted + EXPUNGE）を同期的に実行し、
-/// 成功した場合のみローカル DB から行を削除する（既読と違い楽観更新しない。
-/// 案件割り当て等は CASCADE で消える）。
-///
-/// `creds` を OnceCell で受けるのは「必要になった時点で一度だけ解決」を表すため
-/// （単体は遅延解決、bulk は解決済みを事前投入して全メールで使い回す）。
-pub(crate) async fn delete_mail_inner(
-    state: &DbState,
-    secure_store: &crate::secure_store::SecureStore,
-    account: &Account,
-    creds: &tokio::sync::OnceCell<ImapCredentials>,
-    mail_id: &str,
-) -> Result<(), AppError> {
-    // サーバー処理中は DB ロックを保持しない
-    let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
-
-    if plan_delete(&location.folder, location.uid_confirmed) == DeletePlan::Server {
-        let credentials = creds
-            .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
-            .await?;
-        imap_client::delete_message_remote(account, credentials, &location).await?;
-    }
-
-    // サーバー成功後にのみローカルへ反映する（設計書「エラー・順序の原則」）
-    state.with_conn(|conn| mails::delete_mail(conn, mail_id))?;
-    // DB削除成功後、添付キャッシュをベストエフォートで掃除する
-    // （失敗しても削除自体は成功扱い。孤児化したディスクリークの防止）
-    crate::commands::attachment_commands::remove_attachment_cache_for_mail(mail_id);
-    Ok(())
-}
-
 /// メールを削除する（単体）。dispatch バス経由（プラン依存 Risk + 監査）。
 #[tauri::command]
 pub async fn delete_mail(
@@ -397,40 +202,6 @@ pub async fn delete_mail(
     )
     .await?;
     Ok(())
-}
-
-/// archive_mail の本体。単体（archive_mail）と一括（bulk_archive_mails）の
-/// 両方から呼ばれる。サーバー処理を同期的に実行し、成功した場合のみ
-/// ローカルの folder を 'Archive' に更新する。行は残るため案件割り当て・
-/// スレッド・検索は維持される。
-pub(crate) async fn archive_mail_inner(
-    state: &DbState,
-    secure_store: &crate::secure_store::SecureStore,
-    account: &Account,
-    archive_folder: &str,
-    creds: &tokio::sync::OnceCell<ImapCredentials>,
-    mail_id: &str,
-) -> Result<(), AppError> {
-    let location = state.with_conn(|conn| mails::get_server_location(conn, mail_id))?;
-
-    let plan = plan_archive(
-        &account.provider,
-        &location.folder,
-        location.uid_confirmed,
-        archive_folder,
-    );
-    if plan != ArchivePlan::LocalOnly {
-        let copy_dest = match &plan {
-            ArchivePlan::CopyThenDelete(dest) => Some(dest.as_str()),
-            _ => None,
-        };
-        let credentials = creds
-            .get_or_try_init(|| resolve_imap_credentials(account, secure_store))
-            .await?;
-        imap_client::archive_message_remote(account, credentials, &location, copy_dest).await?;
-    }
-
-    state.with_conn(|conn| mails::update_folder(conn, mail_id, "Archive"))
 }
 
 /// メールをアーカイブする（単体）。dispatch バス経由（プラン依存 Risk + 監査）。
@@ -480,21 +251,6 @@ pub async fn unarchive_mail(
     )
     .await?;
     Ok(())
-}
-
-pub(crate) fn unarchive_mail_inner(
-    conn: &rusqlite::Connection,
-    account_id: &str,
-    mail_id: &str,
-) -> Result<(), AppError> {
-    let (_account, mail) = load_mail_context(conn, account_id, mail_id)?;
-    if mail.folder != "Archive" {
-        return Err(AppError::Validation(format!(
-            "アーカイブ済みでないメールは解除できません (folder: {})",
-            mail.folder
-        )));
-    }
-    mails::update_folder(conn, mail_id, "INBOX")
 }
 
 /// プロジェクト毎 + 未分類の未読件数を返す（INBOX のみ対象）。
@@ -601,100 +357,6 @@ mod tests {
     use crate::db::{assignments, projects};
     use crate::models::project::CreateProjectRequest;
     use crate::test_helpers::{make_mail, setup_db};
-
-    #[test]
-    fn test_rejected_refresh_token_requires_reauth() {
-        let e = refresh_failure_to_app_error("acc1", AppError::TokenRefreshFailed("400".into()));
-        assert!(matches!(e, AppError::ReauthRequired(id) if id == "acc1"));
-    }
-
-    #[test]
-    fn test_transient_refresh_failure_is_returned_as_is() {
-        // 再認証を案内すると、オフライン復帰を待つだけで直るものに偽の再ログインが出る
-        let e = refresh_failure_to_app_error("acc1", AppError::HttpRequest("offline".into()));
-        assert!(matches!(e, AppError::HttpRequest(_)));
-        let e = refresh_failure_to_app_error("acc1", AppError::OAuth("invalid_client".into()));
-        assert!(matches!(e, AppError::OAuth(_)));
-    }
-
-    #[test]
-    fn test_load_mail_context_returns_account_and_mail() {
-        let conn = setup_db();
-        let mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
-        mails::insert_mail(&conn, &mail).unwrap();
-
-        let (account, loaded) = load_mail_context(&conn, "acc1", "m1").unwrap();
-        assert_eq!(account.id, "acc1");
-        assert_eq!(loaded.id, "m1");
-        assert_eq!(loaded.folder, "INBOX");
-    }
-
-    #[test]
-    fn test_load_mail_context_missing_account() {
-        let conn = setup_db();
-        let mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
-        mails::insert_mail(&conn, &mail).unwrap();
-
-        let result = load_mail_context(&conn, "missing", "m1");
-        assert!(matches!(result, Err(AppError::AccountNotFound(_))));
-    }
-
-    #[test]
-    fn test_load_mail_context_missing_mail() {
-        let conn = setup_db();
-        let result = load_mail_context(&conn, "acc1", "missing");
-        assert!(matches!(result, Err(AppError::MailNotFound(_))));
-    }
-
-    #[test]
-    fn test_unarchive_moves_archived_mail_back_to_inbox() {
-        let conn = setup_db();
-        let mut mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
-        mail.folder = "Archive".into();
-        mails::insert_mail(&conn, &mail).unwrap();
-
-        unarchive_mail_inner(&conn, "acc1", "m1").unwrap();
-
-        let updated = mails::get_mail_by_id(&conn, "m1").unwrap();
-        assert_eq!(updated.folder, "INBOX");
-        assert!(
-            !updated.uid_confirmed,
-            "INBOX での uid は分からないので、サーバー操作に使わせない"
-        );
-    }
-
-    #[test]
-    fn test_unarchive_rejects_non_archived_mail() {
-        // INBOX のメールに対する解除は誤操作なので Validation エラー
-        let conn = setup_db();
-        let mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
-        mails::insert_mail(&conn, &mail).unwrap();
-
-        let result = unarchive_mail_inner(&conn, "acc1", "m1");
-        assert!(matches!(result, Err(AppError::Validation(_))));
-
-        // ローカル状態は変更されない
-        let unchanged = mails::get_mail_by_id(&conn, "m1").unwrap();
-        assert_eq!(unchanged.folder, "INBOX");
-    }
-
-    #[test]
-    fn test_unarchive_missing_account() {
-        let conn = setup_db();
-        let mut mail = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-12T10:00:00");
-        mail.folder = "Archive".into();
-        mails::insert_mail(&conn, &mail).unwrap();
-
-        let result = unarchive_mail_inner(&conn, "missing", "m1");
-        assert!(matches!(result, Err(AppError::AccountNotFound(_))));
-    }
-
-    #[test]
-    fn test_unarchive_missing_mail() {
-        let conn = setup_db();
-        let result = unarchive_mail_inner(&conn, "acc1", "missing");
-        assert!(matches!(result, Err(AppError::MailNotFound(_))));
-    }
 
     #[test]
     fn test_get_threads_groups_by_reply() {

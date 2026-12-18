@@ -74,7 +74,7 @@ Rust バックエンドの use case / service 層を調査した結果、基盤�
 
 ### 既存ポリシーの位置づけ（消さずに残す）
 
-- **`commands/mail_policy.rs`** — サーバー反映の要否判定（`plan_delete` / `plan_archive` / `is_local_only_folder`）。「どう実行するか」のドメインポリシー。
+- **`mail_sync/mail_policy.rs`** — サーバー反映の要否判定（`plan_delete` / `plan_archive` / `is_local_only_folder`）。「どう実行するか」のドメインポリシー。
 - **`project_context/cloud_policy.rs`** — クラウド送信可否のフェイルクローズ判定（`is_cloud_allowed`）。ファイル由来データのクラウド LLM 送信フィルタ。
 
 新設する Risk ゲートは「実行してよいか（誰が）」の**認可**ポリシーで、上記2つの**実行方法**ポリシーとは層が違う。両者は補完関係であり、Risk ゲート導入時に既存ポリシーは変更しない。

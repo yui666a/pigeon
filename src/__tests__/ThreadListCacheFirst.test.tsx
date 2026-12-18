@@ -2,7 +2,8 @@ import { render, screen, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ThreadList } from "../components/thread-list/ThreadList";
 import { useAccountStore } from "../stores/accountStore";
-import { isSyncing, useMailStore } from "../stores/mailStore";
+import { useMailStore } from "../stores/mailStore";
+import { isSyncing, useSyncStore } from "../stores/syncStore";
 import { useProjectStore } from "../stores/projectStore";
 import { useSelectionStore } from "../stores/selectionStore";
 import type { Mail, Thread } from "../types/mail";
@@ -64,6 +65,8 @@ describe("ThreadList renders cache before sync completes", () => {
       threads: [],
       selectedThread: null,
       selectedMail: null,
+    });
+    useSyncStore.setState({
       syncingAccounts: {},
       reauthAccounts: {},
       syncProgress: null,
@@ -99,7 +102,7 @@ describe("ThreadList renders cache before sync completes", () => {
     expect(callsOf("get_threads")).toHaveLength(1);
     // 同期はキャッシュ描画をブロックせず、裏で走っている
     expect(callsOf("sync_account")).toHaveLength(1);
-    expect(isSyncing(useMailStore.getState(), "acc1")).toBe(true);
+    expect(isSyncing(useSyncStore.getState(), "acc1")).toBe(true);
 
     await act(async () => {
       resolveSync(0);
@@ -195,7 +198,7 @@ describe("ThreadList renders cache before sync completes", () => {
     render(<ThreadList viewMode="threads" />);
     await act(async () => {});
 
-    expect(useMailStore.getState().reauthAccounts.acc1).toBe(true);
+    expect(useSyncStore.getState().reauthAccounts.acc1).toBe(true);
     // 初回のキャッシュ描画は行うが、同期失敗後の再取得はしない
     expect(callsOf("get_threads")).toHaveLength(1);
   });

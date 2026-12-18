@@ -6,8 +6,8 @@
 
 use serde::Deserialize;
 
-use crate::commands::mail_commands::resolve_imap_credentials;
 use crate::context::Ctx;
+use crate::credentials::resolve_imap_credentials;
 use crate::db::accounts;
 use crate::error::AppError;
 use crate::mail_sync::sync_service;

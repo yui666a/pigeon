@@ -1,3 +1,4 @@
+pub mod attachment_cache;
 pub mod bootstrap;
 pub mod classifier;
 pub mod cli;

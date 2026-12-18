@@ -11,7 +11,7 @@ use std::path::Path;
 
 use async_imap::Session;
 
-use crate::commands::attachment_commands::{attachments_cache_root, remove_attachment_cache};
+use crate::attachment_cache::{attachments_cache_root, remove_attachment_cache};
 use crate::db::repository::{MailRepository, SqliteMailRepository};
 use crate::db::sent_sync::MergeOutcome;
 use crate::db::settings;
@@ -120,7 +120,7 @@ pub(crate) async fn server_folder_for(
 
 /// アカウント1件を同期する: INBOX の差分取り込み → フラグ再同期 → Sent 同期。
 /// `resolve_credentials` は IMAP 資格情報の解決（OAuth リフレッシュ等）を注入する
-/// クロージャ（commands 層が `resolve_imap_credentials` を渡す）。
+/// クロージャ（呼び出し側が `credentials::resolve_imap_credentials` を渡す）。
 /// `on_progress(done, total)` は INBOX 取り込みのバッチごとに呼ぶ。
 /// 戻り値は新規取り込み件数（INBOX + Sent）。
 pub async fn sync_account<F, Fut>(

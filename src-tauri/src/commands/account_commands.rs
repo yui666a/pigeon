@@ -2,8 +2,8 @@ use std::path::Path;
 
 use tauri::{AppHandle, Manager, State};
 
+use crate::attachment_cache::{attachments_cache_root, remove_attachment_cache};
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
-use crate::commands::attachment_commands::{attachments_cache_root, remove_attachment_cache};
 use crate::commands::blocking::run_blocking;
 use crate::context::Ctx;
 use crate::credentials::{delete_account_secrets, save_password};

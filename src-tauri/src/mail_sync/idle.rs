@@ -13,7 +13,7 @@ use async_imap::imap_proto::{MailboxDatum, Response};
 use async_imap::Session;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::commands::mail_commands::resolve_imap_credentials;
+use crate::credentials::resolve_imap_credentials;
 use crate::db::accounts;
 use crate::error::AppError;
 use crate::mail_sync::imap_client;
