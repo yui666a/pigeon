@@ -10,6 +10,7 @@ pub mod llm_settings;
 pub mod mailbox;
 pub mod project;
 pub mod project_note;
+pub mod related_project;
 pub mod remote_image;
 pub mod saved_search;
 pub mod search;
@@ -28,6 +29,7 @@ pub fn register_all(registry: &mut Registry) {
     send::register_send_cases(registry);
     project::register_project_cases(registry);
     project_note::register_project_note_cases(registry);
+    related_project::register_related_project_cases(registry);
     draft::register_draft_cases(registry);
     saved_search::register_saved_search_cases(registry);
     llm_settings::register_llm_settings_cases(registry);
