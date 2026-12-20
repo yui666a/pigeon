@@ -6,6 +6,7 @@ import { MailHeader } from "./MailHeader";
 import { MailTabs } from "./MailTabs";
 import { MailBody } from "./MailBody";
 import { MailActions } from "./MailActions";
+import { MailProjects } from "./MailProjects";
 import { ClassifyApprovalBar } from "./ClassifyApprovalBar";
 import { EmptyState } from "../common/EmptyState";
 import { needsConfirmation } from "../../utils/classifyConfidence";
@@ -59,6 +60,7 @@ export function MailView() {
       <div className="flex h-full flex-col">
         {header}
         {approvalBar}
+        <MailProjects key={mail.id} mail={mail} />
         <MailActions mail={mail} />
         <MailBody mail={mail} />
       </div>
@@ -74,6 +76,7 @@ export function MailView() {
       />
       {header}
       {approvalBar}
+      <MailProjects key={mail.id} mail={mail} />
       <MailActions mail={mail} />
       <MailBody mail={mail} />
     </div>

@@ -238,6 +238,46 @@ describe("mailStore", () => {
       expect(unreadCalls()).toHaveLength(0);
     });
 
+    const projectListCalls = () =>
+      mockInvoke.mock.calls.filter((c) => c[0] === "get_threads_by_project");
+
+    it("表示中の案件の外へ移しても、関連案件として残りうるので一覧を取り直す", () => {
+      useProjectStore.setState({ selectedProjectId: "p1" });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.getState().onMailsMoved(["m1"], "p2");
+      expect(projectListCalls()).toHaveLength(1);
+      useMailStore.getState().applyAssignmentApproved("m1", "p2");
+      expect(projectListCalls()).toHaveLength(2);
+    });
+
+    it("開いたままのメールの割り当て先を、移動・承認の結果に揃える", () => {
+      const open = () => useMailStore.getState().selectedMail;
+      useMailStore.setState({
+        selectedMail: makeMail("m1", { assigned_by: "ai", assigned_project_id: "p1" }),
+      });
+      useMailStore.getState().onMailsMoved(["m1"], "p2");
+      expect(open()).toMatchObject({ assigned_by: "user", assigned_project_id: "p2" });
+      useMailStore.getState().applyAssignmentApproved("m1", "p3");
+      expect(open()).toMatchObject({ assigned_by: "user", assigned_project_id: "p3" });
+    });
+
+    it.each([
+      { viewMode: "project", listCalls: 1 },
+      { viewMode: "threads", listCalls: 0 },
+    ] as const)(
+      "関連案件の付け外しは未読を取り直し、案件ビューなら一覧も取り直す（$viewMode）",
+      async ({ viewMode, listCalls }) => {
+        const m1 = makeMail("m1");
+        useProjectStore.setState({ selectedProjectId: "p1" });
+        useUiStore.setState({ viewMode });
+        useMailStore.setState({ selectedMail: m1 });
+        await useMailStore.getState().setRelatedProject(m1, "p1", false);
+        expect(unreadCalls()).toHaveLength(1);
+        expect(projectListCalls()).toHaveLength(listCalls);
+        expect(useMailStore.getState().selectedMail?.id).toBe("m1");
+      },
+    );
+
     it("分類の承認で別案件へ修正したときも未読を取り直す", () => {
       useMailStore.getState().applyAssignmentApproved("m1", "p2");
       expect(unreadCalls()).toHaveLength(1);

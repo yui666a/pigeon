@@ -29,6 +29,14 @@ export interface Mail {
   body_omitted?: boolean;
 }
 
+/** メールの主案件と関連案件（Rust側 MailProjects と対応） */
+export interface MailProjects {
+  /** 未分類なら null */
+  main_project_id: string | null;
+  /** 付けた順 */
+  related_project_ids: string[];
+}
+
 export interface UnreadCounts {
   /** project_id → 未読件数 */
   by_project: Record<string, number>;

@@ -11,6 +11,8 @@ interface ProjectSelectProps {
   value?: string;
   className?: string;
   disabled?: boolean;
+  /** 選ばせない案件。projects から除くと、その子案件のパスが欠ける */
+  excludeIds?: string[];
 }
 
 /**
@@ -28,12 +30,15 @@ export function ProjectSelect({
   value,
   className = "min-w-0 flex-1 rounded border px-2 py-1 text-sm",
   disabled = false,
+  excludeIds = [],
 }: ProjectSelectProps) {
-  const sortedProjects = [...projects].sort((a, b) =>
-    projectPathString(projects, a.id).localeCompare(
-      projectPathString(projects, b.id),
-    ),
-  );
+  const sortedProjects = projects
+    .filter((p) => !excludeIds.includes(p.id))
+    .sort((a, b) =>
+      projectPathString(projects, a.id).localeCompare(
+        projectPathString(projects, b.id),
+      ),
+    );
 
   return (
     <select

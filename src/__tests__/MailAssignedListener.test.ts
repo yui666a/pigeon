@@ -45,17 +45,18 @@ describe("handleMailAssigned", () => {
     expect(fetchThreadsByProject).toHaveBeenCalledWith("p1");
   });
 
-  it("別の案件を表示中ならスレッド一覧は取り直さない", () => {
+  it("別の案件を表示中でも、関連案件として残りうるのでスレッド一覧を取り直す", () => {
     const fetchThreadsByProject = vi.fn().mockResolvedValue(undefined);
     useMailStore.setState({
       unclassifiedThreads: [],
       fetchThreadsByProject,
     });
     useProjectStore.setState({ selectedProjectId: "other" });
+    useUiStore.setState({ viewMode: "project" });
 
     useMailStore.getState().handleMailAssigned({ mail_id: "m1", project_id: "p1" });
 
-    expect(fetchThreadsByProject).not.toHaveBeenCalled();
+    expect(fetchThreadsByProject).toHaveBeenCalledWith("other");
   });
 
   it("案件ビュー以外では、直前に選んだ案件が割り当て先でも一覧を差し替えない", () => {
