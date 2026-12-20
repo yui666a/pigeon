@@ -17,6 +17,7 @@ pub mod project_contexts;
 pub mod project_files;
 pub mod project_notes;
 pub mod projects;
+pub mod related_projects;
 pub mod repository;
 pub mod saved_searches;
 pub mod search;

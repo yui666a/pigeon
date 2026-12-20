@@ -181,6 +181,7 @@ const MIGRATIONS: &[Migration] = &[
     (25, migrate_v25),
     (26, migrate_v26),
     (27, migrate_v27),
+    (28, migrate_v28),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -769,6 +770,46 @@ fn migrate_v27(conn: &Connection) -> Result<(), AppError> {
         );
         CREATE INDEX IF NOT EXISTS idx_mails_message_id
             ON mails(account_id, folder, message_id);
+        ",
+    )?;
+    Ok(())
+}
+
+/// 関連案件（docs/design/2026-12-19-related-projects-design.md）。
+/// 主案件と同じ行を消すのは、主案件を書く経路が多く、呼び出し側では漏れるため。
+fn migrate_v28(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE mail_related_projects (
+            mail_id    TEXT NOT NULL REFERENCES mails(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            PRIMARY KEY (mail_id, project_id)
+        );
+        CREATE INDEX idx_mrp_project ON mail_related_projects(project_id);
+
+        CREATE TRIGGER trg_mrp_account_check
+        BEFORE INSERT ON mail_related_projects
+        BEGIN
+            SELECT CASE
+                WHEN (SELECT account_id FROM mails WHERE id = NEW.mail_id)
+                  != (SELECT account_id FROM projects WHERE id = NEW.project_id)
+                THEN RAISE(ABORT, 'mail and project must belong to the same account')
+            END;
+        END;
+
+        CREATE TRIGGER trg_mpa_unrelate_main_insert
+        AFTER INSERT ON mail_project_assignments
+        BEGIN
+            DELETE FROM mail_related_projects
+            WHERE mail_id = NEW.mail_id AND project_id = NEW.project_id;
+        END;
+
+        CREATE TRIGGER trg_mpa_unrelate_main_update
+        AFTER UPDATE OF project_id ON mail_project_assignments
+        BEGIN
+            DELETE FROM mail_related_projects
+            WHERE mail_id = NEW.mail_id AND project_id = NEW.project_id;
+        END;
         ",
     )?;
     Ok(())

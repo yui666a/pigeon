@@ -200,10 +200,11 @@ ALTER TABLE correction_log_new RENAME TO correction_log;
 | 削除 | subtree_ids（深い順）で列挙→**葉先行**で明示削除。確認ダイアログ: 配下案件数・影響メール数+案件ノート・AI 履歴・ディレクトリ連携も削除され戻せない旨+「配下のメールは未分類に戻ります。同じスレッドに他案件のメールがある場合、AI が再分類することがあります」（`auto_follow_threads` の既存挙動を仕様として許容し、文言と実挙動を一致させる） |
 | アーカイブ | サブツリー一括 `is_archived = TRUE`（親だけ消えて子が宙に浮く状態を作らない） |
 | メールの割り当て | 割り当て先は、存在する・メールと同じアカウントの・**アーカイブ済みでない**案件に限る。アーカイブ済み案件は一覧に出ないので、入れたメールは案件からも未分類からも見えなくなる。祖先のどれかがアーカイブ済みなら、その案件もアーカイブ済みとして扱う（アーカイブは配下に及ぶ）。作成・付け替え・マージの行き先も同じ判定（`db::projects::is_archived`）を使う。検査は割り当てを書き込む箇所（`db::assignments::ensure_assignable`）に置き、手動の移動・承認・AI 分類・新規案件の提案・MCP / CLI のどこから来ても同じ日本語のエラーを返す。既にアーカイブ済み案件にあるメールを、同じ案件のまま確定する操作は妨げない |
-| マージ | `merge_projects(source, target)`。検証: `source != target`・同一アカウント・target が source の子孫なら拒否（「統合先が統合元の配下にあります」）・**source / target とも `is_archived = FALSE`**（アーカイブ済み target へのマージは「非表示の親を持つ宙に浮いた子」を作ることが実機検証で確認されたため）。処理順: (1) source 直属メールを target へ reassign（訂正ログはパススナップショット付き）→ (2) source の子を target の子へ reparent → (3) 引き継ぎ（下記）→ (4) source を削除。**引き継ぎ**: source の手書きノート `user_md` は target のノート末尾に `## 統合元: <案件名>` 見出し付きで追記（target にノートが無ければ新規作成、source のノートが空なら何もしない）。source のディレクトリ連携は、target に primary が無いときだけ target へ付け替える。target が既に primary を持つ場合は付け替えず連携を解除する（アプリは primary のみを読む 1 案件 1 ディレクトリのため、非 primary で残すと画面にも再スキャンにも出ない孤児行になる。フォルダ自体は消えない。path は UNIQUE のため target と重複しない）。source のディレクトリの `project_cloud_rules` は引き継がず削除する（統合元のゲート下で許可されたものが、統合先のゲートで意図せず有効になるのを防ぐ）。AI 要約・その履歴・`project_contexts` は派生データで target の再生成/再スキャンで作り直せるため引き継がない。引き継ぎ後は `sync_after_merge` で target のキャッシュと PIGEON-CONTEXT.md を DB のノートへ揃える（揃えないと次の再スキャンの `import_note_from_disk` が古いファイルでノートを上書きする）。マージ確認ダイアログにこれを明記する |
+| マージ | `merge_projects(source, target)`。検証: `source != target`・同一アカウント・target が source の子孫なら拒否（「統合先が統合元の配下にあります」）・**source / target とも `is_archived = FALSE`**（アーカイブ済み target へのマージは「非表示の親を持つ宙に浮いた子」を作ることが実機検証で確認されたため）。処理順: (1) source 直属メールを target へ reassign（訂正ログはパススナップショット付き）→ (2) source の子を target の子へ reparent → (3) 引き継ぎ（下記。関連案件の付け替えを含む）→ (4) source を削除。**引き継ぎ**: source の手書きノート `user_md` は target のノート末尾に `## 統合元: <案件名>` 見出し付きで追記（target にノートが無ければ新規作成、source のノートが空なら何もしない）。source のディレクトリ連携は、target に primary が無いときだけ target へ付け替える。target が既に primary を持つ場合は付け替えず連携を解除する（アプリは primary のみを読む 1 案件 1 ディレクトリのため、非 primary で残すと画面にも再スキャンにも出ない孤児行になる。フォルダ自体は消えない。path は UNIQUE のため target と重複しない）。source のディレクトリの `project_cloud_rules` は引き継がず削除する（統合元のゲート下で許可されたものが、統合先のゲートで意図せず有効になるのを防ぐ）。AI 要約・その履歴・`project_contexts` は派生データで target の再生成/再スキャンで作り直せるため引き継がない。引き継ぎ後は `sync_after_merge` で target のキャッシュと PIGEON-CONTEXT.md を DB のノートへ揃える（揃えないと次の再スキャンの `import_note_from_disk` が古いファイルでノートを上書きする）。マージ確認ダイアログにこれを明記する |
 
 ### 5.1 集約表示
 
+- 「案件のメール」には、その案件を関連案件とするメールも含む（`2026-12-19-related-projects-design.md`）。一覧・未読バッジ・案件内検索（§8）で共通
 - ノード N 選択で `subtree_ids(N)` 配下の全メールをスレッド表示（`get_threads_by_project` の意味変更——本設計の破壊的変更の中心）
 - **戻り値の型**: `Thread` に `projects: Vec<ThreadProjectRef { project_id, display_path }>` を追加し、メンバーメールの**直接所属案件の集合**を返す。`display_path` は**選択ノードからの相対パス**（階層内では同名案件が共存し得るため単一 name にしない）。全メールが選択ノード直属なら空配列（UI はラベル省略）
 - **データフロー**: `threading.rs::build_threads` は `Mail` のみから組み立てるため（`Mail` は案件情報を持たない）、`get_threads_by_project` 側で `mail_id → project_id` の対応表を assignments から取得し、`build_threads` の**外側で** `Thread.projects` を付与する
@@ -236,7 +237,7 @@ ALTER TABLE correction_log_new RENAME TO correction_log;
 
 ## 8. サブツリー限定検索
 
-- 検索バックエンドに `project_id: Option<String>` スコープ引数を追加。指定時は集約表示（§5.1）と同じ範囲に `mail_project_assignments.project_id IN (...)` でフィルタする（アーカイブ済みの子孫は含めず、指定した案件自身は常に含める）。範囲の展開はクエリごとに 1 回で、行ごとには評価しない。案件を指定しない検索は、アーカイブ済み案件のメールも返す。**未分類メールはスコープ指定時は対象外**（案件内検索の自然な意味）
+- 検索バックエンドに `project_id: Option<String>` スコープ引数を追加。指定時は集約表示（§5.1）と同じ範囲にメールの主案件・関連案件でフィルタする（アーカイブ済みの子孫は含めず、指定した案件自身は常に含める）。範囲の展開はクエリごとに 1 回で、行ごとには評価しない。案件を指定しない検索は、アーカイブ済み案件のメールも返す。**未分類メールはスコープ指定時は対象外**（案件内検索の自然な意味）
 - 適用対象: FTS（`db/search.rs::search_mails`）と**セマンティック検索（`db/vec_search.rs::search_mails_semantic`、mainマージ済み）の両方**に同じシグネチャで追加
 - **セマンティック検索の取りこぼし対策**: 既存実装は「KNN→後段で account_id フィルタ」方式で、上位k件を対象外が占有すると取りこぼす既知の制限がある。サブツリーは母集団がさらに狭いため悪化する。**v1 の方針: スコープ指定時は k を常に上限（KNN_MAX=200）まで拡大**し、それでも小さい案件で取りこぼしが残ることを既知の制限としてコードコメントと設計書に明記して許容する（チャンク側テーブルへの project 列の非正規化は行わない。割当変更のたびに vec 索引を書き換える同期義務が生まれ、規模に対して過剰なため）
 - UI: 案件選択中に検索欄へ「この案件内で検索」トグル。デフォルトOFF（アカウント全体）

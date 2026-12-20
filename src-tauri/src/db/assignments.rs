@@ -1,4 +1,5 @@
 use crate::db::mails::{self, row_to_mail, MAIL_COLUMNS_PREFIXED};
+use crate::db::related_projects::{member_mail_ids_sql, numbered_placeholders};
 use crate::error::AppError;
 use crate::models::mail::Mail;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -129,7 +130,7 @@ pub fn get_unclassified_mails_by_ids(
     Ok(mails)
 }
 
-/// Get mails assigned to a specific project.
+/// 案件に属するメール（関連案件とするメールを含む）。
 ///
 /// 本文込みの全件を返す。AI 要約は案件の全メールを入力にするため上限を持たない。
 /// 一覧表示には `mails::get_thread_page_by_project` を使うこと（ADR 0006 決定5）。
@@ -138,10 +139,11 @@ pub fn get_mails_by_project(conn: &Connection, project_id: &str) -> Result<Vec<M
     // row_to_mail_with_assignment がオフセットで読む
     let mut stmt = conn.prepare(&format!(
         "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
-         JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
-         WHERE mpa.project_id = ?1
+         LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
+         WHERE m.id IN ({})
          ORDER BY m.date DESC",
-        *MAIL_COLUMNS_PREFIXED
+        *MAIL_COLUMNS_PREFIXED,
+        member_mail_ids_sql("?1")
     ))?;
     let mails = stmt
         .query_map(params![project_id], mails::row_to_mail_with_assignment)?
@@ -149,25 +151,32 @@ pub fn get_mails_by_project(conn: &Connection, project_id: &str) -> Result<Vec<M
     Ok(mails)
 }
 
-/// mail_id → 直接所属 project_id の対応表（集約表示の注釈用）。
-/// `project_ids` に含まれる案件に直接割り当てられたメールのみを対象にする。
+/// mail_id → 直接所属する project_id（主案件、関連案件の順）の対応表（集約表示の注釈用）。
+/// `project_ids` に含まれる案件だけを対象にする。
 pub fn get_assignment_map(
     conn: &Connection,
     project_ids: &[String],
-) -> Result<HashMap<String, String>, AppError> {
+) -> Result<HashMap<String, Vec<String>>, AppError> {
     if project_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = vec!["?"; project_ids.len()].join(",");
-    let sql = format!(
-        "SELECT mail_id, project_id FROM mail_project_assignments WHERE project_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let map = stmt
-        .query_map(rusqlite::params_from_iter(project_ids.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let placeholders = numbered_placeholders(project_ids.len());
+    let mut stmt = conn.prepare(&format!(
+        "SELECT mail_id, project_id, 0 AS is_related FROM mail_project_assignments
+         WHERE project_id IN ({placeholders})
+         UNION ALL
+         SELECT mail_id, project_id, 1 FROM mail_related_projects
+         WHERE project_id IN ({placeholders})
+         ORDER BY is_related"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(project_ids.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (mail_id, project_id) = row?;
+        map.entry(mail_id).or_default().push(project_id);
+    }
     Ok(map)
 }
 
