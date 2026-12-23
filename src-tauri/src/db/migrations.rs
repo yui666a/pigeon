@@ -2831,4 +2831,45 @@ mod tests {
         assert_eq!(hits.len(), 1, "移した本文で全文検索が引ける");
         assert_eq!(hits[0].mail.body_text, mail.body_text);
     }
+
+    #[test]
+    fn test_migration_v29_keeps_every_row_including_null_and_omitted_bodies() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let before: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v < 29)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &before).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('acc1', 'T', 't@e.com', 'i', 's', 'plain', 'other');
+             INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr,
+                                subject, body_text, body_html, date, uid, body_omitted)
+             VALUES
+               ('full', 'acc1', 'INBOX', '<f@e>', 'a@e', 'b@e', 'S', 't', '<p>h</p>', '2026-12-24T10:00:00Z', 1, 0),
+               ('null', 'acc1', 'INBOX', '<n@e>', 'a@e', 'b@e', 'S', NULL, NULL, '2026-12-24T10:00:00Z', 2, 0),
+               ('omitted', 'acc1', 'INBOX', '<o@e>', 'a@e', 'b@e', 'S', NULL, NULL, '2026-12-24T10:00:00Z', 3, 1);",
+        )
+        .unwrap();
+
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("mail_bodies"), 3, "本文の無い行も含めて全行を移す");
+        let null = crate::db::mails::get_mail_by_id(&conn, "null").unwrap();
+        assert_eq!((null.body_text, null.body_html), (None, None));
+        let omitted = crate::db::mails::get_mail_by_id(&conn, "omitted").unwrap();
+        assert!(omitted.body_omitted);
+        assert_eq!(omitted.body_text, None);
+
+        conn.execute("DELETE FROM mails WHERE id = 'full'", [])
+            .unwrap();
+        assert_eq!(count("mail_bodies"), 2, "mails の行を消すと本文も消える");
+    }
 }
