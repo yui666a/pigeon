@@ -33,8 +33,17 @@ impl DbState {
         }
     }
 
-    /// 書き込み用の接続そのもの。`&Mutex<Connection>` を受け取る既存の処理
-    /// （分類・案件フォルダの走査・IDLE）に渡すために使う。
+    /// 書き込み用の接続のロックを取る。待つ間は、tokio のワーカーに載っているほかの
+    /// タスクを別のスレッドへ逃がす。早期 return が多く `with_conn` のクロージャに
+    /// 収まらない処理（分類・案件フォルダの走査・IDLE）が使う。ガードを持ったまま
+    /// await しないこと。
+    pub fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
+        off_worker(|| self.writer.lock().map_err(AppError::lock_err))
+    }
+
+    /// テストで書き込み用の接続を直接触るためのもの。本番のコードが生の Mutex を
+    /// ロックすると、ロック待ちがワーカーを塞ぐ。
+    #[cfg(test)]
     pub fn writer(&self) -> &Mutex<Connection> {
         &self.writer
     }
@@ -475,16 +484,18 @@ mod tests {
         let ticks = Arc::new(AtomicUsize::new(0));
 
         rt.block_on(async {
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
             let holder = {
                 let db = db.clone();
                 tokio::task::spawn_blocking(move || {
                     db.with_conn(|_| {
+                        let _ = locked_tx.send(());
                         std::thread::sleep(Duration::from_millis(400));
                         Ok(())
                     })
                 })
             };
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            locked_rx.await.unwrap();
 
             let ticker = {
                 let ticks = ticks.clone();

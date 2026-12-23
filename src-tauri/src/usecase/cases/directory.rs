@@ -127,8 +127,7 @@ impl UseCase for RescanProjectDirectoryUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
-        project_context::rescan_project(ctx.db().writer(), classifier.as_ref(), &input.project_id)
-            .await
+        project_context::rescan_project(ctx.db(), classifier.as_ref(), &input.project_id).await
     }
 }
 
