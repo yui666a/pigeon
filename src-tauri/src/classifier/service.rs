@@ -38,7 +38,7 @@ const CORRECTION_HISTORY_LIMIT: u32 = 20;
 /// - `approve_new_project` / `reject_classification`（提案自体への応答）
 /// - `approve_classification` / `move_mail` / `bulk_move_mails`（手動割り当て）
 /// - `classify_one` の高確信度 Assign（再分類で提案が上書きされるケース）
-/// - `get_unclassified_threads` のスレッド追従（`auto_follow_threads`）
+/// - スレッド追従（`thread_follow::follow_threads`）
 ///
 /// なおプロセス内メモリのため、アプリ再起動で提案は消える（揮発性）。
 /// 永続化の是非は将来課題。

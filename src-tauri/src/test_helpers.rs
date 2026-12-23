@@ -182,6 +182,26 @@ pub fn insert_test_mail(conn: &Connection, id: &str, subject: &str) {
     crate::db::mails::insert_mail(conn, &mail).unwrap();
 }
 
+/// `insert_test_mail` で入れたメール `parent_id` への返信を入れる。送信者が同じなので、
+/// 親を案件へ確定すると、返信はスレッド追従でその案件へ入る。
+pub fn insert_reply(conn: &Connection, id: &str, parent_id: &str) {
+    let mut mail = make_mail(
+        id,
+        &format!("<{}@test.com>", id),
+        "Re: reply",
+        "2026-04-13T11:00:00",
+    );
+    mail.in_reply_to = Some(format!("<{}@test.com>", parent_id));
+    crate::db::mails::insert_mail(conn, &mail).unwrap();
+}
+
+/// メールの割り当て先の案件。未分類なら None。
+pub fn assigned_project(conn: &Connection, mail_id: &str) -> Option<String> {
+    crate::db::assignments::get_assignment_info(conn, mail_id)
+        .unwrap()
+        .map(|(project_id, _, _)| project_id)
+}
+
 /// フォルダ内のメールを全件返す（date DESC・割り当て注釈つき）。
 /// 件数の上限が無いため本番には置かない（ADR 0006 決定5。本番は db::mails のページング版を使う）。
 pub fn get_mails_by_account(

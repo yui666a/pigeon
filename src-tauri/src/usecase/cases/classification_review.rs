@@ -6,7 +6,7 @@
 use serde::Deserialize;
 
 use crate::context::Ctx;
-use crate::db::{assignment_review, assignments, mails, projects};
+use crate::db::{accounts, assignment_review, assignments, mails, projects};
 use crate::error::AppError;
 use crate::models::project::Project;
 use crate::usecase::{Registry, Risk, UseCase};
@@ -38,11 +38,15 @@ impl UseCase for ApproveClassificationUseCase {
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        ctx.with_conn(|conn| {
+        let account = ctx.with_conn(|conn| {
+            let account = accounts::get_account_of_mail(conn, &input.mail_id)?;
             assignment_review::approve_classification(conn, &input.mail_id, &input.project_id)?;
             // 割り当てが確定したので、残っている提案があれば除去する
-            ctx.pending().remove(&input.mail_id)
-        })
+            ctx.pending().remove(&input.mail_id)?;
+            Ok(account)
+        })?;
+        super::follow_threads(ctx, &account.id);
+        Ok(())
     }
 }
 
@@ -72,10 +76,23 @@ impl UseCase for RejectClassificationUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         ctx.pending().remove(&input.mail_id)?;
-        match ctx.with_conn(|conn| assignment_review::reject_classification(conn, &input.mail_id)) {
-            // 新規案件の提案を却下したときは、消す割り当てがまだ無い
+        let rejected = ctx.with_conn(|conn| {
+            let account = accounts::get_account_of_mail(conn, &input.mail_id)?;
+            match assignment_review::reject_classification(conn, &input.mail_id) {
+                // 新規案件の提案を却下したときは、消す割り当てがまだ無い。それでも追従するのは、
+                // 提案中は追従から外していたため（一括分類が提案で止まったとき）
+                Ok(()) | Err(AppError::MailNotFound(_)) => Ok(account),
+                Err(e) => Err(e),
+            }
+        });
+        match rejected {
+            Ok(account) => {
+                super::follow_threads(ctx, &account.id);
+                Ok(())
+            }
+            // メール自体が無い
             Err(AppError::MailNotFound(_)) => Ok(()),
-            other => other,
+            Err(e) => Err(e),
         }
     }
 }
@@ -110,7 +127,7 @@ impl UseCase for ApproveNewProjectUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let mail_id = input.mail_id.as_str();
-        ctx.with_conn_mut(|conn| {
+        let project = ctx.with_conn_mut(|conn| {
             // 提案が残っていないのは、提案の後に手で振り分けられた（move_mail が提案を消す）か
             // 再分類で置き換わったとき。古い提案の承認で今の割り当てを上書きしない
             if !ctx.pending().contains(mail_id)? {
@@ -133,7 +150,9 @@ impl UseCase for ApproveNewProjectUseCase {
             tx.commit()?;
             ctx.pending().remove(mail_id)?;
             Ok(project)
-        })
+        })?;
+        super::follow_threads(ctx, &project.account_id);
+        Ok(project)
     }
 }
 
@@ -223,6 +242,22 @@ mod tests {
                 .map(|(project_id, assigned_by, _)| (project_id, assigned_by))
         }
 
+        /// m1 への返信 `id` を入れる。
+        fn add_reply(&self, id: &str) {
+            self.db
+                .with_conn(|conn| {
+                    crate::test_helpers::insert_reply(conn, id, "m1");
+                    Ok(())
+                })
+                .expect("reply");
+        }
+
+        fn project_of(&self, mail_id: &str) -> Option<String> {
+            self.db
+                .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, mail_id)))
+                .expect("assignment")
+        }
+
         fn has_proposal(&self) -> bool {
             self.pending.contains("m1").expect("pending")
         }
@@ -262,6 +297,23 @@ mod tests {
             f.audited(),
             [("approve_classification".to_string(), Risk::Reversible)]
         );
+    }
+
+    #[tokio::test]
+    async fn test_approval_makes_replies_follow_the_thread() {
+        // 要確認の割り当ては追従元にならない。承認で確定すると返信が追従する
+        let f = Fixture::new();
+        f.assign("p1", "ai");
+        f.add_reply("m2");
+
+        f.dispatch(
+            "approve_classification",
+            json!({ "mail_id": "m1", "project_id": "p1" }),
+        )
+        .await
+        .expect("approve");
+
+        assert_eq!(f.project_of("m2").as_deref(), Some("p1"));
     }
 
     #[tokio::test]
@@ -318,6 +370,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_rejection_lets_the_rest_of_the_thread_follow() {
+        // 別の案件への割り当てが消えると、スレッドの案件が 1 つに定まる
+        let f = Fixture::new();
+        f.assign("p1", "user");
+        f.add_reply("m2");
+        f.add_reply("m3");
+        f.db.with_conn(|conn| assignments::assign_mail(conn, "m2", "p2", "ai", Some(0.9)))
+            .expect("assign");
+
+        f.dispatch("reject_classification", json!({ "mail_id": "m2" }))
+            .await
+            .expect("reject");
+
+        assert_eq!(f.project_of("m3").as_deref(), Some("p1"));
+        assert_eq!(f.project_of("m2"), None, "却下したメールは追従させない");
+    }
+
+    #[tokio::test]
+    async fn test_rejecting_a_proposal_lets_the_mail_follow_its_thread() {
+        // 新規案件の提案中は追従から外していたメールを、却下の後は追従させる
+        let f = Fixture::new();
+        f.assign("p1", "user");
+        f.add_reply("m2");
+
+        f.dispatch("reject_classification", json!({ "mail_id": "m2" }))
+            .await
+            .expect("提案だけの却下も成功する");
+
+        assert_eq!(f.project_of("m2").as_deref(), Some("p1"));
+    }
+
+    #[tokio::test]
     async fn test_rejecting_a_proposal_without_assignment_succeeds() {
         let f = Fixture::new();
         f.propose_new_project();
@@ -354,6 +438,23 @@ mod tests {
             f.audited(),
             [("approve_new_project".to_string(), Risk::Reversible)]
         );
+    }
+
+    #[tokio::test]
+    async fn test_approving_a_proposal_makes_replies_follow_the_thread() {
+        let f = Fixture::new();
+        f.propose_new_project();
+        f.add_reply("m2");
+
+        let project = f
+            .dispatch(
+                "approve_new_project",
+                json!({ "mail_id": "m1", "project_name": "新規" }),
+            )
+            .await
+            .expect("approve");
+
+        assert_eq!(f.project_of("m2").as_deref(), project["id"].as_str());
     }
 
     #[tokio::test]

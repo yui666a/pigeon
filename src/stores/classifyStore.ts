@@ -89,6 +89,13 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
         pendingProposal: null,
         _accountId: null,
       });
+    } finally {
+      // キャンセルでは表示を先に畳むので、classifying の立ち下がりでの取り直しが
+      // バッチの終了より前に済んでいて、終了後のスレッド追従が一覧に映らない。
+      // 応答の種類で絞らないのは、キャンセルと競合して completed やエラーも返るため
+      if (gen !== generation && useAccountStore.getState().selectedAccountId === accountId) {
+        void useMailStore.getState().fetchUnclassified(accountId);
+      }
     }
   };
 
