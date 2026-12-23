@@ -68,9 +68,11 @@ Stronghold 側のロック競合が長引く根本原因は、`insert` / `delete
 - SecureStore（Stronghold）にアクセスする
 - ネットワーク I/O を行う
 - OS キーチェーンにアクセスする
-- 完了時間が数十 ms を超えうる DB クエリを実行する
+- 完了時間が数十 ms を超えうる DB クエリを実行する（DB は下記のとおり `DbState` が受け持つので、`spawn_blocking` に載せる必要はない）
 
 同期コマンドは UI スレッドを直接ブロックするため、上記に該当する処理を同期コマンドに置くことを禁止する。
+
+DB の処理は、`DbState` の入口（`with_conn` / `with_conn_mut` / `with_read_conn` / `lock_writer`）が tokio のマルチスレッドのワーカー上で呼ばれたとき、`block_in_place` で包む（`lock_writer` はロック待ちの間だけ）。ロック待ちと処理の間、そのワーカーに載っているほかのタスク（IMAP の応答処理、イベントの送出）は別のスレッドで進む。そのため async の command と use case は、DB の処理を個別に `spawn_blocking` へ載せなくてよい。生の Mutex をロックする経路は作らない（`DbState::writer()` はテスト専用で、本番のコードからは呼べない）。Stronghold・ネットワーク I/O・OS キーチェーンは、従来どおり `run_blocking`（`spawn_blocking`）に載せる。
 
 ### 3. DB ロックを保持したまま他のロックを待たない
 

@@ -20,6 +20,7 @@ use crate::models::classifier::{
     ClassifyAction, ClassifyBatchOutcome, ClassifyResponse, ClassifyResult, MailSummary,
     ProjectSuggestion,
 };
+use crate::state::DbState;
 
 /// 自動割り当ての閾値。これ以上の確信度の assign はユーザー確認なしで割り当てる
 /// （UI 側は src/utils/classifyConfidence.ts がこの値を鏡写しにしている）。
@@ -276,7 +277,7 @@ impl Drop for RunningBatch<'_> {
 /// メールの ID（フロントが未分類一覧から即座に消すために使う）。確信度不足で
 /// 未分類に留まった場合や Create 提案の場合は `None`。
 pub async fn classify_batch(
-    db: &Mutex<Connection>,
+    db: &DbState,
     classifier: &dyn LlmClassifier,
     pending: &PendingClassifications,
     batches: &ClassifyBatches,
@@ -284,8 +285,7 @@ pub async fn classify_batch(
     on_progress: impl Fn(usize, usize, Option<&str>),
 ) -> Result<ClassifyBatchOutcome, AppError> {
     let begun = batches.try_begin(account_id, || {
-        let conn = db.lock().map_err(AppError::lock_err)?;
-        assignments::get_unclassified_mail_ids(&conn, account_id)
+        db.with_conn(|conn| assignments::get_unclassified_mail_ids(conn, account_id))
     })?;
     let Some((queue, start)) = begun else {
         return Ok(ClassifyBatchOutcome::AlreadyRunning);
@@ -418,39 +418,41 @@ const MAX_CONSECUTIVE_SKIPS: usize = 3;
 /// LLM 呼び出しはロック外で行う（`project_context::rescan_project` と同じ様式）。
 /// ヘルスチェックは呼び出し元が先に 1 回だけ行う。
 pub async fn classify_one(
-    db: &Mutex<Connection>,
+    db: &DbState,
     classifier: &dyn LlmClassifier,
     pending: &PendingClassifications,
     mail_id: &str,
 ) -> Result<ClassifyResponse, AppError> {
     // --- 1. 入力スナップショット取得（ロック内） ---
-    let (mail_summary, project_summaries, corrections) = {
-        let conn = db.lock().map_err(AppError::lock_err)?;
-        let mail = mails::get_mail_by_id(&conn, mail_id)?;
+    let snapshot = db.with_conn(|conn| {
+        let mail = mails::get_mail_by_id(conn, mail_id)?;
         // 手で振り分け済み・INBOX 外のメールは LLM に送らない
         // （一括分類のスナップショット後に移されたメールもここで外れる）
-        if !assignments::is_unclassified(&conn, mail_id)? {
-            return Ok(ClassifyResponse {
-                mail_id: mail_id.to_string(),
-                result: not_classifiable(0.0),
-            });
+        if !assignments::is_unclassified(conn, mail_id)? {
+            return Ok(None);
         }
         // クラウドの分類器には allow_cloud_context 許可済み案件のみ
         // cached_context を注入する（スペック§5不変条件2）。判定は呼び出し元に
         // 任せず、LLM へ送る入力を組むこの場所で強制する
         let for_cloud = classifier.is_cloud();
         let project_summaries = crate::classifier::project_summaries::build_project_summaries(
-            &conn,
+            conn,
             &mail.account_id,
             for_cloud,
         )?;
         let corrections =
-            assignments::get_recent_corrections(&conn, &mail.account_id, CORRECTION_HISTORY_LIMIT)?;
-        (
+            assignments::get_recent_corrections(conn, &mail.account_id, CORRECTION_HISTORY_LIMIT)?;
+        Ok(Some((
             MailSummary::from_mail(&mail),
             project_summaries,
             corrections,
-        )
+        )))
+    })?;
+    let Some((mail_summary, project_summaries, corrections)) = snapshot else {
+        return Ok(ClassifyResponse {
+            mail_id: mail_id.to_string(),
+            result: not_classifiable(0.0),
+        });
     };
 
     // --- 2. LLM 実行（ロック外） ---
@@ -473,10 +475,7 @@ pub async fn classify_one(
 
     // --- 3. 確信度ゲート + 永続化（ロック内） ---
     let model_id = classifier.model_id();
-    let result = {
-        let conn = db.lock().map_err(AppError::lock_err)?;
-        apply_result(&conn, pending, mail_id, raw, Some(&model_id))?
-    };
+    let result = db.with_conn(|conn| apply_result(conn, pending, mail_id, raw, Some(&model_id)))?;
 
     Ok(ClassifyResponse {
         mail_id: mail_id.to_string(),
@@ -948,8 +947,8 @@ mod tests {
         projects::insert_project(conn, &req).unwrap()
     }
 
-    fn assigned_mail_ids(db: &Mutex<Connection>, project_id: &str) -> Vec<String> {
-        let conn = db.lock().unwrap();
+    fn assigned_mail_ids(db: &DbState, project_id: &str) -> Vec<String> {
+        let conn = db.writer().lock().unwrap();
         assignments::get_mails_by_project(&conn, project_id)
             .unwrap()
             .into_iter()
@@ -961,10 +960,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_one_high_confidence_assign_persists() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "見積もりの件");
             insert_project(&conn, "Proj")
         };
@@ -984,10 +983,10 @@ mod tests {
     #[tokio::test]
     async fn test_classify_one_boundary_confidence_assigns() {
         // 確信度がちょうど閾値のときは割り当てる（>= 判定）
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Subject");
             insert_project(&conn, "Proj")
         };
@@ -1005,10 +1004,10 @@ mod tests {
         // 永続化しない。加えて、DB に存在しない割り当てをフロントに
         // 「assign」として見せない（承認時に割り当て不在で不整合になる）ため、
         // 応答も Unclassified に正規化する。
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Subject");
             insert_project(&conn, "Proj")
         };
@@ -1036,10 +1035,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_one_create_queues_pending() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Subject");
         }
         let llm = StubLlm::returning(create_result());
@@ -1052,10 +1051,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_one_unclassified_persists_nothing() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Subject");
             insert_project(&conn, "Proj")
         };
@@ -1121,12 +1120,8 @@ mod tests {
     const SECRET_CONTEXT: &str = "社外秘-案件ディレクトリ由来コンテキスト";
 
     /// メール1通・案件1件（cached_context 付き）と llm_provider 設定を仕込む。
-    fn setup_context_boundary(
-        db: &Mutex<Connection>,
-        provider: &str,
-        allow_cloud: bool,
-    ) -> Project {
-        let conn = db.lock().unwrap();
+    fn setup_context_boundary(db: &DbState, provider: &str, allow_cloud: bool) -> Project {
+        let conn = db.writer().lock().unwrap();
         insert_test_mail(&conn, "m1", "Subject");
         let proj = insert_project(&conn, "Proj");
         crate::db::project_contexts::upsert_generated(&conn, &proj.id, SECRET_CONTEXT, "i")
@@ -1140,7 +1135,7 @@ mod tests {
     async fn test_classify_one_cloud_classifier_excludes_unallowed_context_from_prompt() {
         // クラウドの分類器には allow_cloud_context=false の案件の cached_context を
         // 含めない（スペック§5不変条件2）
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "claude", false);
         let llm = CapturingLlm::returning(unclassified_result(), true);
@@ -1154,7 +1149,7 @@ mod tests {
     async fn test_classify_one_boundary_follows_classifier_not_saved_setting() {
         // バッチ中に設定が cloud→ollama へ切り替わっても、実際に送る先の
         // 分類器がクラウドなら未許可コンテキストを含めない
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "ollama", false);
         let llm = CapturingLlm::returning(unclassified_result(), true);
@@ -1167,7 +1162,7 @@ mod tests {
     #[tokio::test]
     async fn test_classify_one_cloud_classifier_includes_allowed_context() {
         // allow_cloud_context=true の案件はクラウドでもコンテキストを注入する
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "claude", true);
         let llm = CapturingLlm::returning(unclassified_result(), true);
@@ -1180,7 +1175,7 @@ mod tests {
     #[tokio::test]
     async fn test_classify_one_local_classifier_includes_all_context() {
         // ローカルの分類器は許可設定に関わらず全コンテキストを注入する
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         setup_context_boundary(&db, "ollama", false);
         let llm = CapturingLlm::returning(unclassified_result(), false);
@@ -1192,7 +1187,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_one_unknown_mail_returns_not_found() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let llm = StubLlm::returning(unclassified_result());
 
@@ -1559,11 +1554,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_all_assign_completes_with_progress() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1597,11 +1592,11 @@ mod tests {
     async fn test_classify_batch_reports_assigned_mail_id_on_confident_assign() {
         // 高確信度の Assign では、そのステップで確定した mail_id が
         // on_progress の第3引数として通知される（フロントの逐次非表示用）
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1624,11 +1619,11 @@ mod tests {
     async fn test_classify_batch_reports_none_when_confidence_too_low() {
         // 確信度が閾値未満の Assign は永続化されず未分類に留まるため、
         // 確定 mail_id は通知されない（None）
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1650,11 +1645,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_pauses_on_create_and_resumes_from_next_mail() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1723,11 +1718,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_cancel_stops_before_next_mail() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1765,11 +1760,11 @@ mod tests {
         // async タスク内の panic でもプロセスは生き続ける。running が残ると
         // そのアカウントの分類は再起動まで AlreadyRunning を返し続ける
         use futures::FutureExt;
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1844,10 +1839,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_one_retries_transient_failure() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Subject");
             insert_project(&conn, "Proj")
         };
@@ -1861,11 +1856,11 @@ mod tests {
     #[tokio::test]
     async fn test_classify_batch_skips_mail_that_keeps_failing_transiently() {
         // 一時的な失敗が続いた 1 通は未分類のまま飛ばし、バッチ全体は破棄しない
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -1893,11 +1888,11 @@ mod tests {
     #[tokio::test]
     async fn test_classify_batch_aborts_when_failures_continue() {
         // クォータ切れや決定的な途中切れで全件を黙って飛ばさない
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             for i in 0..(MAX_CONSECUTIVE_SKIPS + 2) {
                 let mail = crate::test_helpers::make_mail(
                     &format!("m{i}"),
@@ -1940,11 +1935,11 @@ mod tests {
     #[tokio::test]
     async fn test_classify_batch_moves_skipped_mails_to_the_back_next_time() {
         // 毎回失敗するメールが先頭に並んでいても、次の実行では後ろのメールに届く
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn); // m1 → m2 → m3
             let mail = crate::test_helpers::make_mail(
                 "m4",
@@ -1977,8 +1972,8 @@ mod tests {
     #[tokio::test]
     async fn test_classify_batch_restores_order_of_mail_that_succeeded_after_skip() {
         // 一度飛ばしたメールも、分類できたら後ろへ回し続けない
-        let db = Mutex::new(setup_db());
-        insert_batch_mails(&db.lock().unwrap()); // m1 → m2 → m3
+        let db = DbState::new(setup_db());
+        insert_batch_mails(&db.writer().lock().unwrap()); // m1 → m2 → m3
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         batches.record_skip("acc1", "m1").unwrap();
@@ -1997,11 +1992,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_counts_skips_across_pause() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -2056,8 +2051,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_cancel_interrupts_waiting_for_llm() {
-        let db = Mutex::new(setup_db());
-        insert_batch_mails(&db.lock().unwrap());
+        let db = DbState::new(setup_db());
+        insert_batch_mails(&db.writer().lock().unwrap());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         for hang_on_health_check in [true, false] {
@@ -2083,11 +2078,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_error_discards_batch() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let proj = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             insert_project(&conn, "Proj")
         };
@@ -2113,11 +2108,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_classify_batch_already_running_guard() {
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
         }
         // 実行中相当の状態を作る（try_begin 済みで pause も finish もしていない）
@@ -2178,11 +2173,11 @@ mod tests {
     #[tokio::test]
     async fn test_classify_batch_skips_mails_assigned_or_deleted_while_paused() {
         // 停止中（承認待ち）に m1 を手で振り分け、m2 を削除してから再開する
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         let (ai_target, user_target) = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
             (insert_project(&conn, "AI"), insert_project(&conn, "User"))
         };
@@ -2191,7 +2186,7 @@ mod tests {
             .unwrap();
         batches.pause("acc1", 0).unwrap();
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             assignments::assign_mail(&conn, "m1", &user_target.id, "user", Some(1.0)).unwrap();
             conn.execute("DELETE FROM mails WHERE id = 'm2'", [])
                 .unwrap();
@@ -2250,11 +2245,11 @@ mod tests {
     async fn test_classify_batch_cancel_during_create_call_does_not_pause() {
         // LLM 呼び出し中のキャンセルで create が返っても停止せず、
         // 次回は破棄済みの古いスナップショットではなく新規に始める
-        let db = Mutex::new(setup_db());
+        let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         let batches = ClassifyBatches::new();
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_batch_mails(&conn);
         }
         let llm = CancelDuringCallLlm {

@@ -13,10 +13,8 @@ use crate::error::AppError;
 use crate::models::directory::ProjectFileEntry;
 use crate::state::{DbState, SecureStoreState};
 use chrono::Utc;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RescanOutcome {
@@ -37,7 +35,7 @@ pub async fn rescan_all_linked(
     }
     let classifier = build_classifier(db, secure_store.get()?)?;
     for project_id in project_ids {
-        if let Err(e) = rescan_project(db.writer(), classifier.as_ref(), &project_id).await {
+        if let Err(e) = rescan_project(db, classifier.as_ref(), &project_id).await {
             eprintln!("[warn] startup scan failed for {project_id}: {e}");
         }
     }
@@ -48,14 +46,14 @@ pub async fn rescan_all_linked(
 /// ロックは「DBスナップショット取得」「結果書き込み」の2回だけ短く取り、
 /// ファイルI/OとLLM呼び出しはロック外で行う（classify_commands と同じ様式）。
 pub async fn rescan_project(
-    db: &Mutex<Connection>,
+    db: &DbState,
     generator: &dyn TextGenerator,
     project_id: &str,
 ) -> Result<RescanOutcome, AppError> {
     let cloud = generator.is_cloud();
     // --- 1. スナップショット取得（ロック内） ---
     let (dir, project_name, prev_inventory_hash, prev_digest_policy, rules) = {
-        let conn = db.lock().map_err(AppError::lock_err)?;
+        let conn = db.lock_writer()?;
         let dir = match directories::get_directory_by_project(&conn, project_id)? {
             Some(d) => d,
             None => {
@@ -92,7 +90,7 @@ pub async fn rescan_project(
             } else {
                 "error"
             };
-            let conn = db.lock().map_err(AppError::lock_err)?;
+            let conn = db.lock_writer()?;
             directories::set_status(&conn, &dir.id, status)?;
             // キャッシュは消さない（スペック§8: 分類に使い続ける）
             return Ok(RescanOutcome {
@@ -106,7 +104,7 @@ pub async fn rescan_project(
 
     // --- 3. インベントリ書き込み（ロック内） ---
     {
-        let mut conn = db.lock().map_err(AppError::lock_err)?;
+        let mut conn = db.lock_writer()?;
         project_files::replace_inventory(&mut conn, &dir.id, &scan.files)?;
         directories::set_status(&conn, &dir.id, "ok")?;
         directories::touch_scanned(&conn, &dir.id)?;
@@ -116,7 +114,7 @@ pub async fn rescan_project(
     // 取り込みは作り直すかどうかに関係なく毎回行う。この後の早期 return（許可ファイル
     // 0 件・生成失敗）で取り込まずに終わると、次のノート保存の書き出しで外部の編集が消える
     {
-        let conn = db.lock().map_err(AppError::lock_err)?;
+        let conn = db.lock_writer()?;
         // 正本は project_notes。外部エディタでの md 編集を DB へ取り込んでからキャッシュを再生成する
         crate::project_notes_sync::import_note_from_disk(&conn, project_id)?;
         crate::project_notes_sync::refresh_cached_context(&conn, project_id)?;
@@ -195,7 +193,7 @@ pub async fn rescan_project(
 
     // --- 8. DB更新（ロック内）: ai_md を履歴退避しつつ差し替え、キャッシュとファイルへ反映 ---
     {
-        let mut conn = db.lock().map_err(AppError::lock_err)?;
+        let mut conn = db.lock_writer()?;
         // 構成変更に伴う再生成でも、直前に外部エディタで user_md 欄が編集されている可能性が
         // ある（自己修復と同様）。ファイルを書き潰す前に取り込み、ユーザー欄を不可侵に保つ
         crate::project_notes_sync::import_note_from_disk(&conn, project_id)?;
@@ -266,7 +264,6 @@ mod tests {
     use crate::classifier::TextGenerator;
     use crate::error::AppError;
     use async_trait::async_trait;
-    use std::sync::Mutex;
 
     struct MockGenerator;
 
@@ -317,7 +314,7 @@ mod tests {
     async fn test_rescan_all_reports_why_it_could_not_start() {
         // API キー未設定で黙って打ち切ると、スキャンされない理由が分からない
         let dir = tempfile::tempdir().unwrap();
-        let db = DbState::new(setup(&dir.path().to_string_lossy()).into_inner().unwrap());
+        let db = setup(&dir.path().to_string_lossy());
         db.with_conn(|conn| crate::db::settings::set(conn, "llm_provider", "claude"))
             .unwrap();
         let store = SecureStoreState::ready(crate::secure_store::SecureStore::in_memory());
@@ -327,7 +324,7 @@ mod tests {
         ));
     }
 
-    fn setup(dir_path: &str) -> Mutex<rusqlite::Connection> {
+    fn setup(dir_path: &str) -> DbState {
         let mut conn = crate::test_helpers::setup_db();
         conn.execute(
             "INSERT INTO projects (id, account_id, name) VALUES ('p1', 'acc1', '春公演')",
@@ -335,7 +332,7 @@ mod tests {
         )
         .unwrap();
         crate::db::directories::link_directory(&mut conn, "p1", dir_path).unwrap();
-        Mutex::new(conn)
+        DbState::new(conn)
     }
 
     #[tokio::test]
@@ -355,7 +352,7 @@ mod tests {
         assert!(md.contains(context_file::AUTO_MARKER));
 
         // キャッシュも更新されている
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let ctx = crate::db::project_contexts::get_context(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -416,7 +413,7 @@ mod tests {
         let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(!outcome.regenerated);
 
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let note = crate::db::project_notes::get_note(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -436,7 +433,7 @@ mod tests {
 
         rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         let first_ai_md = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             crate::db::project_notes::get_note(&conn, "p1")
                 .unwrap()
                 .unwrap()
@@ -450,7 +447,7 @@ mod tests {
         let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(outcome.regenerated);
 
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let note = crate::db::project_notes::get_note(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -485,7 +482,7 @@ mod tests {
         let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert!(outcome.regenerated);
 
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let ctx = crate::db::project_contexts::get_context(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -504,7 +501,7 @@ mod tests {
         let outcome = rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         assert_eq!(outcome.status, "missing");
 
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let ctx = crate::db::project_contexts::get_context(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -576,7 +573,7 @@ mod tests {
         // 進んでいなければ、次回同一構成での再スキャンが再び「構成変更」と誤判定し、
         // LLMを呼び直して履歴を消費し続けてしまう（バグの本体）。
         let new_hash = {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             crate::db::project_contexts::get_context(&conn, "p1")
                 .unwrap()
                 .unwrap()
@@ -590,7 +587,7 @@ mod tests {
             "inventory_hashが更新されていれば同一構成の再スキャンで再生成しない"
         );
 
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let ctx_after = crate::db::project_contexts::get_context(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -621,7 +618,7 @@ mod tests {
         std::fs::write(dir.path().join("secret.txt"), "秘密").unwrap();
         let db = setup(dir.path().to_str().unwrap());
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             let d = crate::db::directories::get_directory_by_project(&conn, "p1")
                 .unwrap()
                 .unwrap();
@@ -640,8 +637,8 @@ mod tests {
         );
     }
 
-    fn digest_policy(db: &Mutex<rusqlite::Connection>) -> Option<String> {
-        let conn = db.lock().unwrap();
+    fn digest_policy(db: &DbState) -> Option<String> {
+        let conn = db.writer().lock().unwrap();
         crate::db::project_contexts::get_context(&conn, "p1")
             .unwrap()
             .and_then(|c| c.digest_policy)
@@ -656,7 +653,7 @@ mod tests {
         let db = setup(dir.path().to_str().unwrap());
         rescan_project(&db, &MockGenerator, "p1").await.unwrap();
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             crate::db::project_contexts::set_digest_policy(
                 &conn,
                 "p1",
@@ -676,7 +673,7 @@ mod tests {
             .await
             .unwrap();
 
-        let conn = db.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let note = crate::db::project_notes::get_note(&conn, "p1")
             .unwrap()
             .unwrap();
@@ -699,7 +696,7 @@ mod tests {
         std::fs::write(dir.path().join("public.txt"), "公開資料").unwrap();
         let db = setup(dir.path().to_str().unwrap());
         {
-            let conn = db.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             let d = crate::db::directories::get_directory_by_project(&conn, "p1")
                 .unwrap()
                 .unwrap();

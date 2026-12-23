@@ -33,8 +33,17 @@ impl DbState {
         }
     }
 
-    /// 書き込み用の接続そのもの。`&Mutex<Connection>` を受け取る既存の処理
-    /// （分類・案件フォルダの走査・IDLE）に渡すために使う。
+    /// 書き込み用の接続のロックを取る。待つ間は、tokio のワーカーに載っているほかの
+    /// タスクを別のスレッドへ逃がす。早期 return が多く `with_conn` のクロージャに
+    /// 収まらない処理（分類・案件フォルダの走査・IDLE）が使う。ガードを持ったまま
+    /// await しないこと。
+    pub fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
+        off_worker(|| self.writer.lock().map_err(AppError::lock_err))
+    }
+
+    /// テストで書き込み用の接続を直接触るためのもの。本番のコードが生の Mutex を
+    /// ロックすると、ロック待ちがワーカーを塞ぐ。
+    #[cfg(test)]
     pub fn writer(&self) -> &Mutex<Connection> {
         &self.writer
     }
@@ -45,8 +54,10 @@ impl DbState {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let conn = self.writer.lock().map_err(AppError::lock_err)?;
-        f(&conn)
+        off_worker(|| {
+            let conn = self.writer.lock().map_err(AppError::lock_err)?;
+            f(&conn)
+        })
     }
 
     /// `with_conn` の可変版（`Connection::transaction` 等で &mut が必要な場合）。
@@ -54,8 +65,10 @@ impl DbState {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let mut conn = self.writer.lock().map_err(AppError::lock_err)?;
-        f(&mut conn)
+        off_worker(|| {
+            let mut conn = self.writer.lock().map_err(AppError::lock_err)?;
+            f(&mut conn)
+        })
     }
 
     /// 読み取りだけを行う。書き込もうとするとエラーになる。
@@ -66,23 +79,39 @@ impl DbState {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        if let Some(reader) = &self.reader {
-            let conn = reader.lock().map_err(AppError::lock_err)?;
-            // 文ごとに読む時点が変わると、間に挟まった書き込み（案件の削除など）で
-            // 1 回の読み取りの中の結果が食い違うため、読み取りトランザクションで包む
+        off_worker(|| {
+            if let Some(reader) = &self.reader {
+                let conn = reader.lock().map_err(AppError::lock_err)?;
+                // 文ごとに読む時点が変わると、間に挟まった書き込み（案件の削除など）で
+                // 1 回の読み取りの中の結果が食い違うため、読み取りトランザクションで包む
+                let tx = conn.unchecked_transaction()?;
+                let result = f(&tx)?;
+                tx.commit()?;
+                return Ok(result);
+            }
+            let conn = self.writer.lock().map_err(AppError::lock_err)?;
+            let _query_only = QueryOnly::on(&conn)?;
+            // 読み取り用の接続と同じく包み、読み取りの中で入れ子のトランザクションを
+            // 張る処理を、接続 1 本のテストでも検出できるようにする
             let tx = conn.unchecked_transaction()?;
             let result = f(&tx)?;
             tx.commit()?;
-            return Ok(result);
+            Ok(result)
+        })
+    }
+}
+
+/// tokio のマルチスレッドのワーカー上なら、ロック待ちと DB の処理の間、そのワーカーに
+/// 載っているほかのタスクを別のスレッドへ逃がす（ADR 0006 決定 2）。呼び出し側ごとに
+/// `spawn_blocking` へ載せる形は、DB を使う use case と command のすべてに漏れなく
+/// 入れる必要があるため採らない。current_thread のランタイム（テストの既定）では
+/// `block_in_place` が使えないので、そのまま実行する。
+fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
         }
-        let conn = self.writer.lock().map_err(AppError::lock_err)?;
-        let _query_only = QueryOnly::on(&conn)?;
-        // 読み取り用の接続と同じく包み、読み取りの中で入れ子のトランザクションを
-        // 張る処理を、接続 1 本のテストでも検出できるようにする
-        let tx = conn.unchecked_transaction()?;
-        let result = f(&tx)?;
-        tx.commit()?;
-        Ok(result)
+        _ => f(),
     }
 }
 
@@ -437,6 +466,61 @@ mod tests {
         db.with_conn(|conn| Ok(conn.execute(INSERT_ACCOUNT, [])?))
             .expect("読み取りの後も書き込める");
         assert_eq!(db.with_read_conn(count_accounts).unwrap(), 2);
+    }
+
+    /// ワーカー 1 本のランタイムで、DB のロック待ちがほかのタスクを止めないこと。
+    #[test]
+    fn test_waiting_for_the_db_lets_other_tasks_run() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let db = Arc::new(DbState::new(crate::test_helpers::setup_db()));
+        let ticks = Arc::new(AtomicUsize::new(0));
+
+        rt.block_on(async {
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let holder = {
+                let db = db.clone();
+                tokio::task::spawn_blocking(move || {
+                    db.with_conn(|_| {
+                        let _ = locked_tx.send(());
+                        std::thread::sleep(Duration::from_millis(400));
+                        Ok(())
+                    })
+                })
+            };
+            locked_rx.await.unwrap();
+
+            let ticker = {
+                let ticks = ticks.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            let waiter = {
+                let db = db.clone();
+                tokio::spawn(async move { db.with_conn(count_accounts) })
+            };
+
+            assert_eq!(waiter.await.unwrap().unwrap(), 1);
+            holder.await.unwrap().unwrap();
+            ticker.abort();
+        });
+
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 5,
+            "ロック待ちの間もほかのタスクが進む（{} 回）",
+            ticks.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

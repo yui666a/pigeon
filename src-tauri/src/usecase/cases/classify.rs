@@ -63,7 +63,7 @@ impl UseCase for ClassifyBatchUseCase {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
         let outcome = service::classify_batch(
-            ctx.db().writer(),
+            ctx.db(),
             classifier.as_ref(),
             ctx.pending(),
             ctx.batches(),
@@ -126,13 +126,9 @@ impl UseCase for ClassifyMailUseCase {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         classifier.health_check().await?;
         let account = ctx.with_conn(|conn| accounts::get_account_of_mail(conn, &input.mail_id))?;
-        let response = service::classify_one(
-            ctx.db().writer(),
-            classifier.as_ref(),
-            ctx.pending(),
-            &input.mail_id,
-        )
-        .await?;
+        let response =
+            service::classify_one(ctx.db(), classifier.as_ref(), ctx.pending(), &input.mail_id)
+                .await?;
         if matches!(response.result.action, ClassifyAction::Assign { .. }) {
             super::follow_threads(ctx, &account.id);
         }
