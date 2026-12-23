@@ -24,9 +24,10 @@ pub fn build_threads(mails: &[Mail]) -> Vec<Thread> {
 }
 
 /// mails テーブルのカラム名の唯一の定義。
-/// SELECT 句（`MAIL_COLUMNS` / `MAIL_COLUMNS_PREFIXED`）・INSERT 句・
+/// INSERT 句（`MAIL_COLUMNS`）・SELECT 句（`MAIL_COLUMNS_PREFIXED`）・
 /// `MAIL_COLUMN_COUNT` はすべてここから導出する。カラム追加時は
 /// この配列と `row_to_mail`（と INSERT の VALUES）だけを同期すればよい。
+/// 本文は mail_bodies にあり、SELECT 句の末尾に `MAIL_BODY_JOIN` で足す。
 pub const MAIL_COLUMN_NAMES: &[&str] = &[
     "id",
     "account_id",
@@ -38,8 +39,6 @@ pub const MAIL_COLUMN_NAMES: &[&str] = &[
     "to_addr",
     "cc_addr",
     "subject",
-    "body_text",
-    "body_html",
     "date",
     "has_attachments",
     "raw_size",
@@ -52,24 +51,28 @@ pub const MAIL_COLUMN_NAMES: &[&str] = &[
     "body_omitted",
 ];
 
-/// Number of columns in MAIL_COLUMNS / MAIL_COLUMNS_PREFIXED.
+/// Number of columns in MAIL_COLUMNS_PREFIXED（mails の列 + 本文 2 列）.
 /// JOIN クエリで追加カラムを読む際のオフセットとして使う。
-pub const MAIL_COLUMN_COUNT: usize = MAIL_COLUMN_NAMES.len();
+pub const MAIL_COLUMN_COUNT: usize = MAIL_COLUMN_NAMES.len() + 2;
 
-/// Column list for SELECT queries on the mails table (no table prefix).
-/// Must match the field order expected by `row_to_mail`.
+/// Column list for INSERT into the mails table (no table prefix, no body).
 pub static MAIL_COLUMNS: LazyLock<String> = LazyLock::new(|| MAIL_COLUMN_NAMES.join(", "));
 
-/// Column list with `m.` table prefix for JOIN queries.
+/// SELECT 句。`FROM mails m` に `MAIL_BODY_JOIN` を付けたクエリで使う。
+/// Must match the field order expected by `row_to_mail`.
 pub static MAIL_COLUMNS_PREFIXED: LazyLock<String> = LazyLock::new(|| {
     MAIL_COLUMN_NAMES
         .iter()
         .map(|c| format!("m.{}", c))
+        .chain(["b.body_text".to_string(), "b.body_html".to_string()])
         .collect::<Vec<_>>()
         .join(", ")
 });
 
-/// Map a rusqlite Row to a Mail struct. Column order must match `MAIL_COLUMNS`.
+/// `MAIL_COLUMNS_PREFIXED` の本文 2 列を引く JOIN。
+pub const MAIL_BODY_JOIN: &str = "LEFT JOIN mail_bodies b ON b.mail_id = m.id";
+
+/// Map a rusqlite Row to a Mail struct. Column order must match `MAIL_COLUMNS_PREFIXED`.
 pub fn row_to_mail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     Ok(Mail {
         id: row.get(0)?,
@@ -82,18 +85,18 @@ pub fn row_to_mail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
         to_addr: row.get(7)?,
         cc_addr: row.get(8)?,
         subject: row.get(9)?,
-        body_text: row.get(10)?,
-        body_html: row.get(11)?,
-        date: row.get(12)?,
-        has_attachments: row.get(13)?,
-        raw_size: row.get(14)?,
-        uid: row.get(15)?,
-        flags: row.get(16)?,
-        is_read: row.get(17)?,
-        is_flagged: row.get(18)?,
-        fetched_at: row.get(19)?,
-        uid_confirmed: row.get(20)?,
-        body_omitted: row.get(21)?,
+        date: row.get(10)?,
+        has_attachments: row.get(11)?,
+        raw_size: row.get(12)?,
+        uid: row.get(13)?,
+        flags: row.get(14)?,
+        is_read: row.get(15)?,
+        is_flagged: row.get(16)?,
+        fetched_at: row.get(17)?,
+        uid_confirmed: row.get(18)?,
+        body_omitted: row.get(19)?,
+        body_text: row.get(20)?,
+        body_html: row.get(21)?,
         // 割り当て注釈は mails テーブルに無い。JOIN するクエリだけが
         // `row_to_mail_with_assignment` で埋める
         assigned_by: None,
@@ -117,7 +120,10 @@ pub fn row_to_mail_with_assignment(row: &rusqlite::Row<'_>) -> rusqlite::Result<
 /// Load a single mail by ID.
 pub fn get_mail_by_id(conn: &Connection, mail_id: &str) -> Result<Mail, AppError> {
     conn.query_row(
-        &format!("SELECT {} FROM mails WHERE id = ?1", *MAIL_COLUMNS),
+        &format!(
+            "SELECT {} FROM mails m {MAIL_BODY_JOIN} WHERE m.id = ?1",
+            *MAIL_COLUMNS_PREFIXED
+        ),
         params![mail_id],
         row_to_mail,
     )
@@ -138,7 +144,7 @@ fn insert_mail_inner(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
     let affected = conn.execute(
         &format!(
             "INSERT OR IGNORE INTO mails ({})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             *MAIL_COLUMNS
         ),
         params![
@@ -152,8 +158,6 @@ fn insert_mail_inner(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
             mail.to_addr,
             mail.cc_addr,
             mail.subject,
-            mail.body_text,
-            mail.body_html,
             mail.date,
             mail.has_attachments,
             mail.raw_size,
@@ -168,9 +172,19 @@ fn insert_mail_inner(conn: &Connection, mail: &Mail) -> Result<bool, AppError> {
     )?;
     let inserted = affected > 0;
     if inserted {
-        crate::db::fts::index_mail(conn, mail)?;
+        insert_body_and_index(conn, mail)?;
     }
     Ok(inserted)
+}
+
+/// 挿入した mails の行に本文を付け、全文検索に索引する。呼び出し側で
+/// mails の行と同じトランザクションに入れること。
+pub(crate) fn insert_body_and_index(conn: &Connection, mail: &Mail) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO mail_bodies (mail_id, body_text, body_html) VALUES (?1, ?2, ?3)",
+        params![mail.id, mail.body_text, mail.body_html],
+    )?;
+    crate::db::fts::index_mail(conn, mail)
 }
 
 /// 指定 ID のメールを本文込みで取得する（割り当て注釈つき・date DESC）。
@@ -185,6 +199,7 @@ fn get_mails_by_ids(conn: &Connection, ids: &[String]) -> Result<Vec<Mail>, AppE
         .join(", ");
     let sql = format!(
         "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
+         {MAIL_BODY_JOIN}
          LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE m.id IN ({placeholders})
          ORDER BY m.date DESC",
@@ -366,7 +381,7 @@ pub fn get_server_location(conn: &Connection, mail_id: &str) -> Result<ServerLoc
     .ok_or_else(|| AppError::MailNotFound(mail_id.to_string()))
 }
 
-/// メールの行を削除する。mail_project_assignments / mail_attachments /
+/// メールの行を削除する。mail_bodies / mail_project_assignments / mail_attachments /
 /// correction_log は CASCADE で消え、FTS は db::fts::remove_mail で同期する。
 /// 対象が存在しなければ MailNotFound。
 pub fn delete_mail(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
@@ -1025,6 +1040,63 @@ mod tests {
             get_mail_by_id(&conn, "m1"),
             Err(AppError::MailNotFound(_))
         ));
+    }
+
+    fn body_row_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM mail_bodies", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_insert_mail_stores_body_in_mail_bodies() {
+        let conn = setup_db();
+        let mut mail = make_mail("m1", "<msg1@example.com>", "S", "2026-07-12T10:00:00");
+        mail.body_html = Some("<p>Hello</p>".into());
+        insert_mail(&conn, &mail).unwrap();
+
+        let (text, html): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT body_text, body_html FROM mail_bodies WHERE mail_id = 'm1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, mail.body_text);
+        assert_eq!(html, mail.body_html);
+    }
+
+    #[test]
+    fn test_insert_sent_mail_stores_body_in_mail_bodies() {
+        let conn = setup_db();
+        let mail = make_mail("s1", "<s1@example.com>", "Sent", "2026-07-12T10:00:00");
+        insert_sent_mail_with_next_uid(&conn, &mail).unwrap();
+
+        assert_eq!(
+            get_mail_by_id(&conn, "s1").unwrap().body_text,
+            mail.body_text
+        );
+    }
+
+    #[test]
+    fn test_delete_mail_removes_body() {
+        let conn = setup_db();
+        let mail = make_mail("m1", "<msg1@example.com>", "Bye", "2026-07-12T10:00:00");
+        insert_mail(&conn, &mail).unwrap();
+
+        delete_mail(&conn, "m1").unwrap();
+
+        assert_eq!(body_row_count(&conn), 0);
+    }
+
+    #[test]
+    fn test_delete_account_removes_bodies() {
+        let conn = setup_db();
+        let mail = make_mail("m1", "<msg1@example.com>", "Bye", "2026-07-12T10:00:00");
+        insert_mail(&conn, &mail).unwrap();
+
+        crate::db::accounts::delete_account(&conn, "acc1").unwrap();
+
+        assert_eq!(body_row_count(&conn), 0);
     }
 
     #[test]

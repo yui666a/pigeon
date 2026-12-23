@@ -3,7 +3,7 @@
 //! This module consolidates duplicated setup_db / make_mail / insert_test_mail
 //! helpers that were previously copy-pasted in commands and db test modules.
 
-use crate::db::mails::{row_to_mail_with_assignment, MAIL_COLUMNS_PREFIXED};
+use crate::db::mails::{row_to_mail_with_assignment, MAIL_BODY_JOIN, MAIL_COLUMNS_PREFIXED};
 use crate::db::migrations;
 use crate::error::AppError;
 use crate::models::mail::Mail;
@@ -193,6 +193,7 @@ pub fn get_mails_by_account(
     // assigned_by / confidence が NULL になり、注釈は None になる
     let mut stmt = conn.prepare(&format!(
         "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
+         {MAIL_BODY_JOIN}
          LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE m.account_id = ?1 AND m.folder = ?2
          ORDER BY m.date DESC",

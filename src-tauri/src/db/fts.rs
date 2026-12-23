@@ -1,8 +1,8 @@
 //! fts_mails 索引の書き込みを一元管理する。
 //! v17 で SQL トリガー同期を廃止したため、mails への書き込みは必ずこの
 //! モジュール経由で FTS を同期すること。現在の呼び出し元:
-//! insert_mail / delete_mail / delete_account /
-//! sent_sync::insert_sent_mail_with_next_uid（送信メールのローカル Sent 保存）。
+//! mails::insert_body_and_index（insert_mail と sent_sync::insert_sent_mail_with_next_uid）/
+//! delete_mail / delete_account。
 //! 索引には search_normalize::normalize_for_search を適用した正規化済み
 //! テキストを格納する（クエリ側も同じ正規化を適用して照合する）。
 
@@ -38,37 +38,6 @@ pub fn remove_account_mails(conn: &Connection, account_id: &str) -> Result<(), A
         params![account_id],
     )?;
     Ok(())
-}
-
-pub fn rebuild(conn: &Connection) -> Result<usize, AppError> {
-    conn.execute("DELETE FROM fts_mails", [])?;
-    let mut stmt = conn.prepare("SELECT id, subject, body_text, from_addr, to_addr FROM mails")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-    let mut count = 0usize;
-    let mut insert = conn.prepare(
-        "INSERT INTO fts_mails (mail_id, subject, body_text, from_addr, to_addr)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    for row in rows {
-        let (id, subject, body_text, from_addr, to_addr) = row?;
-        insert.execute(params![
-            id,
-            normalize_for_search(&subject),
-            normalize_for_search(body_text.as_deref().unwrap_or("")),
-            normalize_for_search(&from_addr),
-            normalize_for_search(&to_addr),
-        ])?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 #[cfg(test)]
@@ -147,21 +116,6 @@ mod tests {
         mails::insert_mail(&conn, &m).unwrap();
         accounts::delete_account(&conn, "acc1").unwrap();
         assert_eq!(fts_row_count(&conn), 0);
-    }
-
-    #[test]
-    fn test_rebuild_reindexes_all_mails() {
-        let conn = setup_db();
-        let m1 = make_mail("m1", "<m1@ex.com>", "ＡＢＣ", "2026-07-17T10:00:00");
-        let m2 = make_mail("m2", "<m2@ex.com>", "かたかな", "2026-07-17T11:00:00");
-        mails::insert_mail(&conn, &m1).unwrap();
-        mails::insert_mail(&conn, &m2).unwrap();
-        // 索引を壊してから rebuild で復元されることを確認
-        conn.execute("DELETE FROM fts_mails", []).unwrap();
-        let n = rebuild(&conn).unwrap();
-        assert_eq!(n, 2);
-        assert_eq!(fts_subject(&conn, "m1"), "abc");
-        assert_eq!(fts_subject(&conn, "m2"), "カタカナ");
     }
 
     // --- 挿入/削除と FTS 索引の原子性 ---

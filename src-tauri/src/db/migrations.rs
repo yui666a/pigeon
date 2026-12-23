@@ -182,6 +182,7 @@ const MIGRATIONS: &[Migration] = &[
     (26, migrate_v26),
     (27, migrate_v27),
     (28, migrate_v28),
+    (29, migrate_v29),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
@@ -491,12 +492,38 @@ fn migrate_v16(conn: &Connection) -> Result<(), AppError> {
 /// v17: FTS 索引を正規化済みテキストで再構築し、SQL トリガー同期を廃止する。
 /// 正規化（search_normalize）は Rust 関数のため SQL トリガーでは適用できない。
 /// 以後の同期は db::fts 経由で行う（insert_mail / delete_mail / delete_account）。
+/// 本文は v29 で mail_bodies へ移るので、この時点の mails.body_text から作り直す。
 fn migrate_v17(conn: &Connection) -> Result<(), AppError> {
+    use crate::search_normalize::normalize_for_search;
     conn.execute_batch(
         "DROP TRIGGER IF EXISTS trg_fts_mails_insert;
-         DROP TRIGGER IF EXISTS trg_fts_mails_delete;",
+         DROP TRIGGER IF EXISTS trg_fts_mails_delete;
+         DELETE FROM fts_mails;",
     )?;
-    crate::db::fts::rebuild(conn)?;
+    let mut stmt = conn.prepare("SELECT id, subject, body_text, from_addr, to_addr FROM mails")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut insert = conn.prepare(
+        "INSERT INTO fts_mails (mail_id, subject, body_text, from_addr, to_addr)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for row in rows {
+        let (id, subject, body_text, from_addr, to_addr) = row?;
+        insert.execute(params![
+            id,
+            normalize_for_search(&subject),
+            normalize_for_search(body_text.as_deref().unwrap_or("")),
+            normalize_for_search(&from_addr),
+            normalize_for_search(&to_addr),
+        ])?;
+    }
     Ok(())
 }
 
@@ -810,6 +837,30 @@ fn migrate_v28(conn: &Connection) -> Result<(), AppError> {
             DELETE FROM mail_related_projects
             WHERE mail_id = NEW.mail_id AND project_id = NEW.project_id;
         END;
+        ",
+    )?;
+    Ok(())
+}
+
+/// 本文を mail_bodies へ分ける（ADR 0006 決定 5）。mails の行に本文があると、
+/// 本文より後ろの列（date・is_read など）を読むだけで本文のオーバーフローページを
+/// たどり、既読の切り替えも本文ごと行を書き直す。全文検索の索引は v17 から
+/// トリガーを使わず本文の写しを持っているので、ここでは作り直さない。
+///
+/// WITHOUT ROWID にしないのは、本文の大きい行は B-tree のページに収まらず、
+/// SQLite が WITHOUT ROWID を勧める「行がページの 1/20 以下」に当たらないため。
+fn migrate_v29(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE mail_bodies (
+            mail_id   TEXT PRIMARY KEY REFERENCES mails(id) ON DELETE CASCADE,
+            body_text TEXT,
+            body_html TEXT
+        );
+        INSERT INTO mail_bodies (mail_id, body_text, body_html)
+            SELECT id, body_text, body_html FROM mails;
+        ALTER TABLE mails DROP COLUMN body_text;
+        ALTER TABLE mails DROP COLUMN body_html;
         ",
     )?;
     Ok(())
@@ -2736,5 +2787,48 @@ mod tests {
         assert_eq!(user_md, "");
         assert_eq!(ai_md, None);
         assert!(!ai_edited);
+    }
+
+    #[test]
+    fn test_migration_v29_moves_bodies_to_mail_bodies() {
+        crate::db::vec_ext::register();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let before: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|(v, _)| *v < 29)
+            .copied()
+            .collect();
+        apply_migrations(&conn, &before).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+             VALUES ('acc1', 'T', 't@e.com', 'i', 's', 'plain', 'other')",
+            [],
+        )
+        .unwrap();
+        let mut mail =
+            crate::test_helpers::make_mail("m1", "<m1@e.com>", "S", "2026-12-24T10:00:00Z");
+        mail.body_text = Some("仕込み図を送ります".into());
+        mail.body_html = Some("<p>仕込み図を送ります</p>".into());
+        conn.execute(
+            "INSERT INTO mails (id, account_id, folder, message_id, from_addr, to_addr,
+                                subject, body_text, body_html, date, uid)
+             VALUES ('m1', 'acc1', 'INBOX', '<m1@e.com>', 'sender@example.com', 'me@example.com',
+                     'S', ?1, ?2, '2026-12-24T10:00:00Z', 1)",
+            params![mail.body_text, mail.body_html],
+        )
+        .unwrap();
+        crate::db::fts::index_mail(&conn, &mail).unwrap();
+
+        apply_migrations(&conn, MIGRATIONS).unwrap();
+
+        assert!(!column_exists(&conn, "mails", "body_text"));
+        assert!(!column_exists(&conn, "mails", "body_html"));
+        let moved = crate::db::mails::get_mail_by_id(&conn, "m1").unwrap();
+        assert_eq!(moved.body_text, mail.body_text);
+        assert_eq!(moved.body_html, mail.body_html);
+        let hits = crate::db::search::search_mails(&conn, "acc1", "仕込み図", None, 10).unwrap();
+        assert_eq!(hits.len(), 1, "移した本文で全文検索が引ける");
+        assert_eq!(hits[0].mail.body_text, mail.body_text);
     }
 }
