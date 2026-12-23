@@ -51,9 +51,12 @@ pub const MAIL_COLUMN_NAMES: &[&str] = &[
     "body_omitted",
 ];
 
-/// Number of columns in MAIL_COLUMNS_PREFIXED（mails の列 + 本文 2 列）.
+/// mail_bodies の本文の列。`MAIL_COLUMNS_PREFIXED` の末尾に `b.` 付きで並ぶ。
+const MAIL_BODY_COLUMN_NAMES: &[&str] = &["body_text", "body_html"];
+
+/// Number of columns in MAIL_COLUMNS_PREFIXED（mails の列 + 本文の列）.
 /// JOIN クエリで追加カラムを読む際のオフセットとして使う。
-pub const MAIL_COLUMN_COUNT: usize = MAIL_COLUMN_NAMES.len() + 2;
+pub const MAIL_COLUMN_COUNT: usize = MAIL_COLUMN_NAMES.len() + MAIL_BODY_COLUMN_NAMES.len();
 
 /// Column list for INSERT into the mails table (no table prefix, no body).
 pub static MAIL_COLUMNS: LazyLock<String> = LazyLock::new(|| MAIL_COLUMN_NAMES.join(", "));
@@ -64,7 +67,7 @@ pub static MAIL_COLUMNS_PREFIXED: LazyLock<String> = LazyLock::new(|| {
     MAIL_COLUMN_NAMES
         .iter()
         .map(|c| format!("m.{}", c))
-        .chain(["b.body_text".to_string(), "b.body_html".to_string()])
+        .chain(MAIL_BODY_COLUMN_NAMES.iter().map(|c| format!("b.{}", c)))
         .collect::<Vec<_>>()
         .join(", ")
 });
@@ -105,7 +108,7 @@ pub fn row_to_mail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     })
 }
 
-/// `mail_project_assignments` を JOIN したクエリ用。`MAIL_COLUMNS` の直後に
+/// `mail_project_assignments` を JOIN したクエリ用。`MAIL_COLUMNS_PREFIXED` の直後に
 /// `mpa.assigned_by, mpa.confidence, mpa.project_id` を並べた SELECT を前提にする。
 /// LEFT JOIN で未割り当て行が混ざる場合はすべて `None` になる。
 pub fn row_to_mail_with_assignment(row: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
