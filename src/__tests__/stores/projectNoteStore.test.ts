@@ -264,6 +264,22 @@ describe("projectNoteStore", () => {
       expect(order).toEqual(["a", "b"]);
     });
 
+    it("生成中でも、後から出した load と保存は待たされない", async () => {
+      const gate = deferred();
+      vi.mocked(projectNoteApi.generateAiNote).mockImplementation(async () => {
+        await gate.promise;
+        return { ai_md: "gen" } as never;
+      });
+      vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote });
+      vi.mocked(projectNoteApi.saveUserNote).mockResolvedValue(undefined);
+      const gen = useProjectNoteStore.getState().generate("p1");
+      await useProjectNoteStore.getState().load("p1");
+      await useProjectNoteStore.getState().saveUser("p1", "x");
+      expect(projectNoteApi.saveUserNote).toHaveBeenCalled();
+      gate.resolve();
+      await gen;
+    });
+
     it("保存が失敗しても後続の処理は実行される", async () => {
       vi.mocked(projectNoteApi.saveUserNote).mockRejectedValue(new Error("x"));
       vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote });

@@ -46,6 +46,9 @@ function enqueue<T>(projectId: string, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** 生成中にユーザーが AI 欄を編集したかを判定する（編集が正本なので生成結果で巻き戻さない） */
+let aiEditSeq = 0;
+
 /** 最新の load だけが結果を反映できるようにする世代番号 */
 let loadSeq = 0;
 
@@ -80,6 +83,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
   editAi: (projectId, aiMd) => {
     const cur = get().note;
     if (cur?.project_id !== projectId) return;
+    aiEditSeq++;
     set({ note: { ...cur, ai_md: aiMd, ai_edited: true } });
   },
 
@@ -101,11 +105,16 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
 
   generate: async (projectId) => {
     set({ generating: true });
+    const editSeq = aiEditSeq;
     try {
-      const out = await enqueue(projectId, () => projectNoteApi.generateAiNote(projectId));
+      // 先行の保存の完了だけ待つ。生成（LLM 呼び出し）を鎖に入れると、完了までの数十秒間
+      // 同じ案件の load と保存が止まり、ノート欄が空のまま・入力が保存されない状態になる。
+      await enqueue(projectId, async () => {});
+      const out = await projectNoteApi.generateAiNote(projectId);
       const cur = get().note;
-      // 生成中に別案件へ切り替えた場合、結果はバックエンドに保存済みなので反映しない
-      if (cur?.project_id === projectId) {
+      // 別案件へ切り替えた場合、結果はバックエンドに保存済みなので反映しない。
+      // 生成中に編集した場合も反映しない（編集中の本文を生成結果で巻き戻さない）
+      if (cur?.project_id === projectId && editSeq === aiEditSeq) {
         set({ note: { ...cur, ai_md: out.ai_md, ai_edited: false } });
       }
       set({ generating: false });

@@ -223,7 +223,6 @@ export function ProjectNotePanel({ projectId }: ProjectNotePanelProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      void aiSave.flush();
                       void flushAi().then(() => restore(projectId, h.id));
                     }}
                     className="mt-1 rounded border px-2 py-0.5 text-xs"
