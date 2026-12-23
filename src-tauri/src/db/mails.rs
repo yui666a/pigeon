@@ -1,4 +1,5 @@
 use crate::db::assignments;
+use crate::db::related_projects::{member_mail_ids_sql, numbered_placeholders};
 use crate::error::AppError;
 use crate::models::mail::{Mail, ServerLocation, Thread, ThreadPage, UnreadCounts};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -477,10 +478,13 @@ pub fn get_recent_unread_subjects(
 /// プロジェクト毎 + 未分類の未読件数を集計する（INBOX のみ対象）。
 pub fn get_unread_counts(conn: &Connection, account_id: &str) -> Result<UnreadCounts, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT mpa.project_id, COUNT(*) FROM mails m
-         JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
+        "SELECT member.project_id, COUNT(*) FROM mails m
+         JOIN (SELECT mail_id, project_id FROM mail_project_assignments
+               UNION ALL
+               SELECT mail_id, project_id FROM mail_related_projects) member
+           ON member.mail_id = m.id
          WHERE m.account_id = ?1 AND m.folder = 'INBOX' AND m.is_read = 0
-         GROUP BY mpa.project_id",
+         GROUP BY member.project_id",
     )?;
     let by_project: HashMap<String, u32> = stmt
         .query_map(params![account_id], |row| {
@@ -510,7 +514,7 @@ fn annotate_subtree_projects(
     threads: &mut [Thread],
     ids: &[String],
     project_id: &str,
-    assignment_map: &HashMap<String, String>,
+    assignment_map: &HashMap<String, Vec<String>>,
 ) -> Result<(), AppError> {
     // 選択ノードからの相対パス表（選択ノード自身は注釈対象外）
     let selected_path = crate::db::projects::project_path_string(conn, project_id)?;
@@ -525,7 +529,7 @@ fn annotate_subtree_projects(
     for thread in threads.iter_mut() {
         let mut seen = std::collections::HashSet::new();
         for mail in &thread.mails {
-            if let Some(pid) = assignment_map.get(&mail.id) {
+            for pid in assignment_map.get(&mail.id).into_iter().flatten() {
                 if pid != project_id && seen.insert(pid.clone()) {
                     if let Some(rel) = rel_paths.get(pid) {
                         thread.projects.push(crate::models::mail::ThreadProjectRef {
@@ -577,7 +581,7 @@ fn get_thread_metas_by_folder(
     Ok(metas)
 }
 
-/// 複数案件に所属するメールの軽量メタを返す（date DESC・本文を読まない）。
+/// いずれかの案件に属するメール（関連案件を含む）の軽量メタを返す（date DESC・本文を読まない）。
 fn get_thread_metas_by_projects(
     conn: &Connection,
     project_ids: &[String],
@@ -585,13 +589,10 @@ fn get_thread_metas_by_projects(
     if project_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = std::iter::repeat_n("?", project_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let members = member_mail_ids_sql(&numbered_placeholders(project_ids.len()));
     let sql = format!(
         "SELECT {THREAD_META_COLUMNS} FROM mails m
-         JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
-         WHERE mpa.project_id IN ({placeholders})
+         WHERE m.id IN ({members})
          ORDER BY m.date DESC"
     );
     let mut stmt = conn.prepare(&sql)?;

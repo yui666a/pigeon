@@ -1,4 +1,4 @@
-use crate::db::assignment_review;
+use crate::db::{assignment_review, related_projects};
 use crate::error::AppError;
 use crate::models::directory::ProjectDirectory;
 use crate::models::project::{
@@ -193,12 +193,16 @@ pub fn visible_subtree_ids(conn: &Connection, id: &str) -> Result<Vec<String>, A
 }
 
 /// 案件内検索の WHERE 述語。範囲は一覧（`visible_subtree_ids`）と同じ。
-/// `?N`（案件 ID）が NULL なら常に真で、指定時は未分類メールを含めない。
-/// 呼び出し側のクエリは mail_project_assignments を `mpa` として結合しておくこと。
+/// `?N`（案件 ID）が NULL なら常に真。指定時は、どの案件にも属さないメールを含めない。
+/// 呼び出し側のクエリは mails を `m` として結合しておくこと。
 pub(crate) fn scope_predicate(param_num: usize) -> String {
-    format!(
-        "(?{param_num} IS NULL OR mpa.project_id IN ({} SELECT id FROM subtree))",
+    let scope = format!(
+        "{} SELECT id FROM subtree",
         subtree_cte(param_num, Subtree::Visible)
+    );
+    format!(
+        "(?{param_num} IS NULL OR m.id IN ({}))",
+        related_projects::member_mail_ids_sql(&scope)
     )
 }
 
@@ -452,6 +456,7 @@ pub fn merge_projects(
     // 再生成/再スキャンで作り直せるため引き継がない
     carry_over_note(&tx, &source.name, source_id, target_id)?;
     carry_over_directories(&tx, source_id, target_id)?;
+    related_projects::carry_over_related(&tx, source_id, target_id)?;
 
     // Delete the source project (no cascade issues since assignments and children were moved)
     tx.execute("DELETE FROM projects WHERE id = ?1", params![source_id])?;

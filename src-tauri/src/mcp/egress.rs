@@ -49,6 +49,8 @@ const ALLOWED_KEYS: &[&str] = &[
     "project_id",
     "project_name",
     "display_path",
+    "main_project_id",
+    "related_project_ids",
     // 案件とアカウント
     "name",
     "description",
@@ -297,6 +299,10 @@ mod tests {
     /// ここにも足す（UI 専用の use case は MCP から呼べないので載せない）。
     #[test]
     fn test_every_public_use_case_has_a_decided_output() {
+        let related = crate::models::mail::MailProjects {
+            main_project_id: Some("p1".into()),
+            related_project_ids: vec!["p2".into()],
+        };
         use crate::usecase::cases::{
             account::*, assign::*, classify::*, flag::*, mailbox::*, project::*, search::*,
             send::*, sync::*,
@@ -414,6 +420,16 @@ mod tests {
             case(UnarchiveMailUseCase, (), None),
             case(BulkDeleteMailsUseCase, bulk.clone(), bulk_out.clone()),
             case(BulkArchiveMailsUseCase, bulk, bulk_out),
+            case(
+                crate::usecase::cases::related_project::AddRelatedProjectUseCase,
+                related.clone(),
+                None,
+            ),
+            case(
+                crate::usecase::cases::related_project::RemoveRelatedProjectUseCase,
+                related,
+                None,
+            ),
             case(GetProjectsUseCase, vec![project.clone()], None),
             case(CreateProjectUseCase, project.clone(), None),
             case(UpdateProjectUseCase, project, None),

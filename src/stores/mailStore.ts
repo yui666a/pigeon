@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { listenTo } from "../api/events";
-import type { BulkResult, Mail, Thread, ThreadPage, UnreadCounts } from "../types/mail";
+import type { BulkResult, Mail, MailProjects, Thread, ThreadPage, UnreadCounts } from "../types/mail";
 import type { MailAssignedEvent } from "../types/events";
 import { mailApi } from "../api/mailApi";
 import { errorMessage, isReauthError } from "../api/errors";
@@ -52,6 +52,12 @@ interface MailState {
   bulkDeleteMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkArchiveMails: (accountId: string, mailIds: string[]) => Promise<BulkResult | null>;
   bulkMoveMails: (mailIds: string[], projectId: string) => Promise<BulkResult | null>;
+  /** 関連案件を付け外しし、操作後の所属を返す。失敗したら null */
+  setRelatedProject: (
+    mail: Mail,
+    projectId: string,
+    related: boolean,
+  ) => Promise<MailProjects | null>;
 }
 
 /**
@@ -355,11 +361,13 @@ export const useMailStore = create<MailState>((set, get) => ({
         buildProjectTree(useProjectStore.getState().projects),
         viewing,
       ).has(projectId);
-    if (!inView) {
+    if (viewing && !inView) {
       set((state) => removeMail(state, mailId));
+      // 表示中の案件が関連案件なら、主案件が外へ出ても一覧に残る
+      void get().fetchThreadsByProject(viewing);
       return;
     }
-    set((state) => patchMail(state, mailId, { assigned_by: "user" }));
+    set((state) => patchMail(state, mailId, assignedByUser(projectId)));
   },
 
   onMailsMoved: (mailIds, projectId) => {
@@ -373,10 +381,15 @@ export const useMailStore = create<MailState>((set, get) => ({
         }
         return next;
       });
+      // 表示中の案件が関連案件なら、主案件が外へ出ても一覧に残る
+      void get().fetchThreadsByProject(viewing);
     } else {
       // INBOX・検索は割り当てに関係なくメールを出し続け、移動先の案件ビューにも残るので、
-      // threads と開いているメールには触らない（未分類ビューの選択だけは外す）
-      for (const mailId of mailIds) get().removeUnclassifiedMail(mailId);
+      // threads と開いているメールからは除かない（未分類ビューの選択だけは外す）
+      for (const mailId of mailIds) {
+        get().removeUnclassifiedMail(mailId);
+        set((state) => patchMail(state, mailId, assignedByUser(projectId)));
+      }
       if (viewing !== null) {
         void get().fetchThreadsByProject(viewing);
       } else if (viewMode === "unclassified") {
@@ -453,7 +466,27 @@ export const useMailStore = create<MailState>((set, get) => ({
       return null;
     }
   },
+
+  setRelatedProject: async (mail, projectId, related) => {
+    try {
+      const result = related
+        ? await mailApi.addRelatedProject(mail.id, projectId)
+        : await mailApi.removeRelatedProject(mail.id, projectId);
+      void get().fetchUnreadCounts(mail.account_id);
+      const { viewingProjectId } = getViewContext();
+      if (viewingProjectId) void get().fetchThreadsByProject(viewingProjectId);
+      return result;
+    } catch (e) {
+      useErrorStore.getState().addError(errorMessage(e));
+      return null;
+    }
+  },
 }));
+
+/** 利用者の操作で案件が決まったメールの、割り当ての注釈 */
+function assignedByUser(projectId: string): Partial<Mail> {
+  return { assigned_by: "user", assigned_project_id: projectId };
+}
 
 /** projectId が viewing 自身またはその配下か（集約表示の対象か） */
 function isInProjectSubtree(viewing: string, projectId: string): boolean {

@@ -82,6 +82,9 @@
 | `get_unclassified_threads` | account_id | Thread[] | 未分類メール一覧取得（スレッド単位） |
 | `get_threads_by_project` | project_id | Thread[] | プロジェクト別メール取得（スレッド単位・子案件を含む） |
 | `bulk_move_mails` | mail_ids, project_id | BulkResult | メールを案件へ移動（単件も1要素で呼ぶ。ADR 0004 D12） |
+| `get_mail_projects` | mail_id | MailProjects | メールの主案件と関連案件の取得 |
+| `add_related_project` | mail_id, project_id | MailProjects | 関連案件に追加 |
+| `remove_related_project` | mail_id, project_id | MailProjects | 関連案件から外す |
 
 ## データフロー
 

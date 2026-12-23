@@ -67,6 +67,15 @@ pub struct ServerLocation {
     pub uid_validity: Option<u32>,
 }
 
+/// メールの主案件と関連案件（docs/design/2026-12-19-related-projects-design.md）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MailProjects {
+    /// 未分類なら None
+    pub main_project_id: Option<String>,
+    /// 付けた順
+    pub related_project_ids: Vec<String>,
+}
+
 /// アカウント内の未読件数の集計（folder='INBOX' のみ対象）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnreadCounts {

@@ -30,6 +30,7 @@ const OFF_BUS: &[(&str, &[&str])] = &[
             "embedding_map_points",
             "mail_preview",
             "embedding_map_projects",
+            "get_mail_projects",
         ],
     ),
     (
