@@ -148,6 +148,13 @@ CREATE TABLE mail_project_assignments (
     created_at     DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- メール→関連案件の紐付け（主案件のほかに関係する案件。2026-12-19-related-projects-design.md）
+CREATE TABLE mail_related_projects (
+    mail_id    TEXT NOT NULL REFERENCES mails(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    PRIMARY KEY (mail_id, project_id)
+);
+
 -- 手動修正履歴 (AIフィードバック用)
 CREATE TABLE correction_log (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -348,6 +355,7 @@ RFC 2822の `In-Reply-To` と `References` ヘッダーでスレッドツリー�
 | メールをドラッグ | 別の案件にドロップで手動分類。correction_logに記録 |
 | 案件を右クリック | 「名前変更」「説明と色を編集」「アーカイブ」「マージ」 |
 | 未分類メールを右クリック | 「既存案件に分類」「新しい案件として作成」 |
+| 本文ペインの「関連案件に追加」 | 主案件を変えずに、ほかの案件の一覧にもそのメールを出す |
 | ⚠マーク | 確信度が低い分類。クリックで「正しい / 修正する」を選択 |
 
 ### キーボードショートカット

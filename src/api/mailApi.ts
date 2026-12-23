@@ -2,6 +2,7 @@ import { invokeCommand } from "./client";
 import type {
   BackfillOutcome,
   BulkResult,
+  MailProjects,
   SendMailRequest,
   ThreadPage,
   UnreadCounts,
@@ -65,6 +66,15 @@ export const mailApi = {
 
   bulkMoveMails: (mailIds: string[], projectId: string) =>
     invokeCommand<BulkResult>("bulk_move_mails", { mailIds, projectId }),
+
+  getMailProjects: (mailId: string) =>
+    invokeCommand<MailProjects>("get_mail_projects", { mailId }),
+
+  addRelatedProject: (mailId: string, projectId: string) =>
+    invokeCommand<MailProjects>("add_related_project", { mailId, projectId }),
+
+  removeRelatedProject: (mailId: string, projectId: string) =>
+    invokeCommand<MailProjects>("remove_related_project", { mailId, projectId }),
 
   sendMail: (req: SendMailRequest) =>
     invokeCommand<void>("send_mail", { req }),

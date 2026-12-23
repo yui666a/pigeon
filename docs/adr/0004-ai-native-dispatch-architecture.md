@@ -189,7 +189,7 @@ DB やサーバーへの書き込み、外部への送信、LLM への送信の�
 
 | バスに載せない command | 理由 |
 |---|---|
-| `get_recent_unread_subjects` `get_projects_with_directories` `get_effective_context` `get_project_delete_impact` `list_saved_searches` `get_drafts` `get_project_directory` `list_project_files` `get_cloud_rules` `get_project_context` `get_project_note` `list_project_note_ai_history` `get_llm_settings` `embedding_map_points` `mail_preview` `embedding_map_projects` | 読み取りだけ |
+| `get_recent_unread_subjects` `get_projects_with_directories` `get_effective_context` `get_project_delete_impact` `list_saved_searches` `get_drafts` `get_project_directory` `list_project_files` `get_cloud_rules` `get_project_context` `get_project_note` `list_project_note_ai_history` `get_llm_settings` `embedding_map_points` `mail_preview` `embedding_map_projects` `get_mail_projects` | 読み取りだけ |
 | `pick_attachment_files` `pick_project_directory` `save_attachment` | ダイアログで人が選ぶ流れ |
 | `start_oauth` `handle_oauth_callback` | OAuth の画面の流れ。コールバック URL は認可コードを含む |
 | `test_llm_connection` | 保存前の API キーを試すことが目的で、入力から秘密を分けられない |
