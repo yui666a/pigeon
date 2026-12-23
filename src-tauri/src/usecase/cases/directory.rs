@@ -127,7 +127,8 @@ impl UseCase for RescanProjectDirectoryUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
-        project_context::rescan_project(&ctx.db().0, classifier.as_ref(), &input.project_id).await
+        project_context::rescan_project(ctx.db().writer(), classifier.as_ref(), &input.project_id)
+            .await
     }
 }
 
@@ -227,7 +228,6 @@ pub fn register_directory_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use serde_json::{json, Value};
 
@@ -257,7 +257,7 @@ mod tests {
             )
             .expect("project");
             Self {
-                db: DbState(Mutex::new(conn)),
+                db: DbState::new(conn),
                 approved: ApprovedDirectories::default(),
                 pending: PendingClassifications::new(),
                 batches: ClassifyBatches::new(),

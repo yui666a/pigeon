@@ -8,17 +8,44 @@ use tauri::async_runtime::JoinHandle;
 use crate::error::AppError;
 use crate::secure_store::SecureStore;
 
-pub struct DbState(pub Mutex<Connection>);
+pub struct DbState {
+    writer: Mutex<Connection>,
+    /// 画面の読み取り専用の接続（GUI のみ）。WAL では、同期や分類の書き込みが
+    /// 進行中でも待たずに読める。
+    reader: Option<Mutex<Connection>>,
+}
 
 impl DbState {
+    /// 接続 1 本で読み書きする（CLI / MCP とテスト）。
+    pub fn new(conn: Connection) -> Self {
+        Self {
+            writer: Mutex::new(conn),
+            reader: None,
+        }
+    }
+
+    /// 書き込み用と読み取り専用の接続を分けて持つ（GUI）。`reader` は同じ DB
+    /// ファイルを `bootstrap::open_read_conn` で開いたものであること。
+    pub fn with_reader(writer: Connection, reader: Connection) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+            reader: Some(Mutex::new(reader)),
+        }
+    }
+
+    /// 書き込み用の接続そのもの。`&Mutex<Connection>` を受け取る既存の処理
+    /// （分類・案件フォルダの走査・IDLE）に渡すために使う。
+    pub fn writer(&self) -> &Mutex<Connection> {
+        &self.writer
+    }
+
     /// DB 接続のロック取得とロックエラー変換を共通化するヘルパ。
-    /// `let conn = state.0.lock().map_err(AppError::lock_err)?` の定型を置き換える。
     /// クロージャの間ロックを保持するため、await を挟む処理には使わないこと。
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let conn = self.0.lock().map_err(AppError::lock_err)?;
+        let conn = self.writer.lock().map_err(AppError::lock_err)?;
         f(&conn)
     }
 
@@ -27,8 +54,53 @@ impl DbState {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let mut conn = self.0.lock().map_err(AppError::lock_err)?;
+        let mut conn = self.writer.lock().map_err(AppError::lock_err)?;
         f(&mut conn)
+    }
+
+    /// 読み取りだけを行う。書き込もうとするとエラーになる。
+    /// 読み取り専用の接続が無いときは書き込み用の接続を借り、その間だけ
+    /// `query_only` にする。接続 1 本の構成でも、読み取りのつもりの処理が
+    /// 書き込んでいればテストで気づける。
+    pub fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if let Some(reader) = &self.reader {
+            let conn = reader.lock().map_err(AppError::lock_err)?;
+            // 文ごとに読む時点が変わると、間に挟まった書き込み（案件の削除など）で
+            // 1 回の読み取りの中の結果が食い違うため、読み取りトランザクションで包む
+            let tx = conn.unchecked_transaction()?;
+            let result = f(&tx)?;
+            tx.commit()?;
+            return Ok(result);
+        }
+        let conn = self.writer.lock().map_err(AppError::lock_err)?;
+        let _query_only = QueryOnly::on(&conn)?;
+        // 読み取り用の接続と同じく包み、読み取りの中で入れ子のトランザクションを
+        // 張る処理を、接続 1 本のテストでも検出できるようにする
+        let tx = conn.unchecked_transaction()?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+/// 書き込み用の接続を一時的に `query_only` にし、エラーやパニックで抜けても戻す。
+struct QueryOnly<'c>(&'c Connection);
+
+impl<'c> QueryOnly<'c> {
+    fn on(conn: &'c Connection) -> Result<Self, AppError> {
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for QueryOnly<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.pragma_update(None, "query_only", false) {
+            eprintln!("[warn] db: failed to make the connection writable again: {e}");
+        }
     }
 }
 
@@ -346,6 +418,64 @@ mod tests {
             // 監視タスクの代役: abort されるまで待つだけ
             std::future::pending::<()>().await;
         })
+    }
+
+    fn count_accounts(conn: &Connection) -> Result<i64, AppError> {
+        Ok(conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?)
+    }
+
+    const INSERT_ACCOUNT: &str = "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+         VALUES ('acc2', 'Second', 'b@example.com', 'imap.example.com', 'smtp.example.com', 'plain', 'other')";
+
+    #[test]
+    fn test_read_conn_refuses_writes_and_leaves_the_writer_writable() {
+        let db = DbState::new(crate::test_helpers::setup_db());
+
+        let refused = db.with_read_conn(|conn| Ok(conn.execute(INSERT_ACCOUNT, [])?));
+        assert!(refused.is_err(), "読み取りのつもりの処理は書き込めない");
+
+        db.with_conn(|conn| Ok(conn.execute(INSERT_ACCOUNT, [])?))
+            .expect("読み取りの後も書き込める");
+        assert_eq!(db.with_read_conn(count_accounts).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_reads_do_not_wait_for_an_open_write_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = crate::bootstrap::open_db(dir.path()).expect("open writer");
+        writer
+            .execute(
+                "INSERT INTO accounts (id, name, email, imap_host, smtp_host, auth_type, provider)
+                 VALUES ('acc1', 'First', 'a@example.com', 'imap.example.com', 'smtp.example.com', 'plain', 'other')",
+                [],
+            )
+            .unwrap();
+        let reader = crate::bootstrap::open_read_conn(dir.path()).expect("open reader");
+        let db = DbState::with_reader(writer, reader);
+        assert!(
+            db.with_read_conn(|conn| Ok(conn.execute(INSERT_ACCOUNT, [])?))
+                .is_err(),
+            "読み取り用の接続は書き込めない"
+        );
+
+        db.with_conn_mut(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(INSERT_ACCOUNT, [])?;
+            assert_eq!(
+                db.with_read_conn(count_accounts)?,
+                1,
+                "書き込み中でも、確定済みの内容をすぐ読める"
+            );
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.with_read_conn(count_accounts).unwrap(),
+            2,
+            "確定した書き込みは読み取り側にすぐ見える"
+        );
     }
 
     #[test]

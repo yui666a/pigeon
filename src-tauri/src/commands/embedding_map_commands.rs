@@ -241,7 +241,7 @@ mod tests {
                ('x', 'acc2', 'Xray', '2026-01-03');",
         )
         .unwrap();
-        let db = DbState(std::sync::Mutex::new(conn));
+        let db = DbState::new(conn);
 
         let projects = map_projects(&db, "acc1").unwrap();
 

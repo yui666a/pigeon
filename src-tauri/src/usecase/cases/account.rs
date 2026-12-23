@@ -179,7 +179,6 @@ pub fn register_account_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use super::*;
     use crate::classifier::service::{ClassifyBatches, PendingClassifications};
@@ -189,7 +188,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),
@@ -395,7 +394,7 @@ mod tests {
 
     /// acc1 のメール m1 と、別アカウントのメール（other）に添付キャッシュを作る。
     fn cached_attachments(db: &DbState) -> tempfile::TempDir {
-        crate::test_helpers::insert_test_mail(&db.0.lock().unwrap(), "m1", "S");
+        crate::test_helpers::insert_test_mail(&db.writer().lock().unwrap(), "m1", "S");
         let cache = tempfile::tempdir().unwrap();
         for mail_id in ["m1", "other"] {
             std::fs::create_dir_all(cache.path().join(mail_id)).unwrap();
@@ -406,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_deleting_an_account_removes_its_attachment_cache() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let cache = cached_attachments(&db);
 
         delete_account_and_local_data(&db, &SecureStore::in_memory(), cache.path(), "acc1")
@@ -421,7 +420,7 @@ mod tests {
 
     #[test]
     fn test_attachment_cache_is_kept_when_the_account_cannot_be_deleted() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let cache = cached_attachments(&db);
         db.with_conn(|conn| {
             Ok(conn.execute_batch(
@@ -444,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_deleting_an_account_removes_only_its_own_secrets() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let store = SecureStore::in_memory();
         let token = crate::models::account::OAuthTokenData {
             access_token: "at".into(),
@@ -470,7 +469,7 @@ mod tests {
 
     #[test]
     fn test_removing_an_account_is_sensitive_and_leaves_its_id_in_the_audit() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let store = SecureStore::in_memory();
 
         let (out, audit) = crate::test_helpers::dispatch_as(

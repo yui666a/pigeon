@@ -1014,7 +1014,7 @@ mod tests {
     #[tokio::test]
     async fn test_sent_rows_are_looked_up_in_the_server_side_sent_folder() {
         // 同じ名前の "Sent" フォルダが別にあっても、\Sent 属性の付いた方を使う
-        let db = crate::state::DbState(std::sync::Mutex::new(crate::test_helpers::setup_db()));
+        let db = crate::state::DbState::new(crate::test_helpers::setup_db());
         let (mut session, received) = session_with_uid_validity_200().await;
         use crate::mail_sync::sync_service::server_folder_for;
 

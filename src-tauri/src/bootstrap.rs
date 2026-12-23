@@ -7,8 +7,10 @@
 use crate::db::migrations;
 use crate::error::AppError;
 use crate::secure_store::{self, MasterKeyMigration, SecureStore};
+use crate::state::DbState;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// データディレクトリの差し替えに使う環境変数。
 ///
@@ -41,13 +43,53 @@ pub fn resolve_data_dir() -> Result<PathBuf, AppError> {
     Ok(data_dir)
 }
 
+/// 別の接続の書き込みが終わるのを待つ上限。WAL でも書き込み同士とチェックポイントは
+/// 待ち合うため、待たずに `database is locked` で失敗させない。
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `-wal` の上限。WAL は接続を閉じるまで縮まず、GUI は終了時に接続を閉じないため、
+/// 大きな同期で伸びた分がそのまま残らないようにする。
+const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
+
 /// `pigeon.db` を開き、拡張登録・外部キー有効化・マイグレーションまで済ませる。
+///
+/// WAL にするのは、書き込み中でも別の接続から読めるようにするため（ADR 0006 決定 7）。
 pub fn open_db(data_dir: &Path) -> Result<Connection, AppError> {
     let db_path = data_dir.join("pigeon.db");
     crate::db::vec_ext::register();
     let conn = Connection::open(&db_path)?;
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        eprintln!("[warn] db: journal_mode stayed {mode}; reads will wait for writes");
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     migrations::run_migrations(&conn)?;
+    Ok(conn)
+}
+
+/// GUI の DB。WAL で開けたときだけ、画面の読み取り専用の接続を別に持つ。
+/// WAL でないと読み取りと書き込みが互いを待つので、接続を分けても速くならない。
+pub fn open_db_state(data_dir: &Path) -> Result<DbState, AppError> {
+    let writer = open_db(data_dir)?;
+    let mode: String = writer.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Ok(DbState::new(writer));
+    }
+    let reader = open_read_conn(data_dir)?;
+    Ok(DbState::with_reader(writer, reader))
+}
+
+/// 画面の読み取り専用に、`open_db` 済みの `pigeon.db` をもう 1 本開く。
+/// マイグレーションは `open_db` が済ませている前提で、ここでは走らせない。
+pub fn open_read_conn(data_dir: &Path) -> Result<Connection, AppError> {
+    crate::db::vec_ext::register();
+    let conn = Connection::open(data_dir.join("pigeon.db"))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "query_only", true)?;
     Ok(conn)
 }
 

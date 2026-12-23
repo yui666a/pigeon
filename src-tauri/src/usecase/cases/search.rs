@@ -93,7 +93,6 @@ pub fn register_read_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use serde_json::json;
 
@@ -115,7 +114,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),
@@ -141,7 +140,7 @@ mod tests {
         let (db, pending, batches, locks) = build_states();
         // setup_db 済み。件名に "Report" を含むメールを1件入れる
         {
-            let conn = db.0.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Quarterly Report");
         }
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
@@ -201,7 +200,7 @@ mod tests {
         let (db, pending, batches, locks) = build_states();
         // 実データ: メール + チャンク + axis ベクトル埋め込みを挿入する
         {
-            let conn = db.0.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             insert_test_mail(&conn, "m1", "Quarterly Report");
             chunks::insert_chunks(&conn, "m1", &["件名: Quarterly Report\n内容".to_string()])
                 .unwrap();

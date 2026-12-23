@@ -235,7 +235,7 @@ mod tests {
             )
             .unwrap();
         (
-            DbState(std::sync::Mutex::new(crate::test_helpers::setup_db())),
+            DbState::new(crate::test_helpers::setup_db()),
             SecureStore::in_memory(),
             oauth_store,
         )
