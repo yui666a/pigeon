@@ -32,6 +32,20 @@ interface ProjectNoteState {
   restore: (projectId: string, historyId: string) => Promise<void>;
 }
 
+/**
+ * 案件ごとの実行中の処理の鎖。保存・読み込み・戻し・生成を出した順に 1 本ずつ実行する。
+ * バックエンドの command は async で、DB ロック待ちが並ぶと後から出した処理が先に通りうる。
+ * その結果、保存前の本文を読み込んで画面を上書きする、保存どうしが入れ替わって古い本文が残る、
+ * といったことが起きる。Rust 側で順序を保証する案は、command 単位の直列化が全案件に及ぶため採らない。
+ */
+const chains = new Map<string, Promise<unknown>>();
+
+function enqueue<T>(projectId: string, task: () => Promise<T>): Promise<T> {
+  const run = (chains.get(projectId) ?? Promise.resolve()).then(task, task);
+  chains.set(projectId, run.catch(() => undefined));
+  return run;
+}
+
 /** 最新の load だけが結果を反映できるようにする世代番号 */
 let loadSeq = 0;
 
@@ -47,7 +61,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
     const keep = get().note?.project_id === projectId ? get().note : null;
     set({ loading: true, note: keep, ...(keep ? {} : { history: [] }) });
     try {
-      const note = await projectNoteApi.fetchNote(projectId);
+      const note = await enqueue(projectId, () => projectNoteApi.fetchNote(projectId));
       if (seq !== loadSeq) return;
       set({ note: note ?? emptyNote(projectId), loading: false });
     } catch (e) {
@@ -71,7 +85,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
 
   saveUser: async (projectId, userMd) => {
     try {
-      await projectNoteApi.saveUserNote(projectId, userMd);
+      await enqueue(projectId, () => projectNoteApi.saveUserNote(projectId, userMd));
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
     }
@@ -79,7 +93,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
 
   saveAi: async (projectId, aiMd) => {
     try {
-      await projectNoteApi.saveAiNote(projectId, aiMd);
+      await enqueue(projectId, () => projectNoteApi.saveAiNote(projectId, aiMd));
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
     }
@@ -88,7 +102,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
   generate: async (projectId) => {
     set({ generating: true });
     try {
-      const out = await projectNoteApi.generateAiNote(projectId);
+      const out = await enqueue(projectId, () => projectNoteApi.generateAiNote(projectId));
       const cur = get().note;
       // 生成中に別案件へ切り替えた場合、結果はバックエンドに保存済みなので反映しない
       if (cur?.project_id === projectId) {
@@ -115,7 +129,7 @@ export const useProjectNoteStore = create<ProjectNoteState>((set, get) => ({
 
   restore: async (projectId, historyId) => {
     try {
-      await projectNoteApi.restoreAiNote(historyId);
+      await enqueue(projectId, () => projectNoteApi.restoreAiNote(historyId));
       await get().load(projectId);
       await get().loadHistory(projectId);
     } catch (e) {
