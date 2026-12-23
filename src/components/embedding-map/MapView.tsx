@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { emitEvent } from "../../api/events";
 import { embeddingMapApi } from "../../api/embeddingMapApi";
 import { mailApi } from "../../api/mailApi";
@@ -28,18 +28,37 @@ export function MapView({ accountId }: MapViewProps) {
   const [preview, setPreview] = useState<MailPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
+  // 最新の要求の応答だけを反映する世代番号（応答の到着順は保証されない）
+  const previewSeq = useRef(0);
+  const projectsSeq = useRef(0);
+
   useEffect(() => {
+    const seq = ++projectsSeq.current;
     embeddingMapApi.points(accountId).then(setPoints).catch((e) => setError(errorMessage(e)));
-    embeddingMapApi.projects(accountId).then(setProjects).catch((e) => setError(errorMessage(e)));
+    embeddingMapApi
+      .projects(accountId)
+      .then((p) => {
+        if (seq === projectsSeq.current) setProjects(p);
+      })
+      .catch((e) => {
+        if (seq === projectsSeq.current) setError(errorMessage(e));
+      });
   }, [accountId]);
 
   const handlePointClick = (point: MapPoint) => {
+    const seq = ++previewSeq.current;
     setPreviewLoading(true);
     embeddingMapApi
       .preview(point.mail_id)
-      .then(setPreview)
-      .catch((e) => setError(errorMessage(e)))
-      .finally(() => setPreviewLoading(false));
+      .then((p) => {
+        if (seq === previewSeq.current) setPreview(p);
+      })
+      .catch((e) => {
+        if (seq === previewSeq.current) setError(errorMessage(e));
+      })
+      .finally(() => {
+        if (seq === previewSeq.current) setPreviewLoading(false);
+      });
   };
 
   const { drag, startPress } = usePointDrag(handlePointClick);

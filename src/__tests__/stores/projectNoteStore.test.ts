@@ -222,4 +222,70 @@ describe("projectNoteStore", () => {
     expect(projectNoteApi.fetchNote).toHaveBeenCalledTimes(2);
     expect(useProjectNoteStore.getState().note?.ai_md).toBe("復元された要約");
   });
+
+  describe("処理の順序", () => {
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it("後から出した load は、先に出した保存の完了を待つ", async () => {
+      const gate = deferred();
+      const order: string[] = [];
+      vi.mocked(projectNoteApi.saveUserNote).mockImplementation(async () => {
+        await gate.promise;
+        order.push("save");
+      });
+      vi.mocked(projectNoteApi.fetchNote).mockImplementation(async () => {
+        order.push("load");
+        return { ...emptyNote };
+      });
+      const save = useProjectNoteStore.getState().saveUser("p1", "x");
+      const load = useProjectNoteStore.getState().load("p1");
+      await Promise.resolve();
+      expect(order).toEqual([]);
+      gate.resolve();
+      await Promise.all([save, load]);
+      expect(order).toEqual(["save", "load"]);
+    });
+
+    it("保存どうしは出した順に終わる", async () => {
+      const gate = deferred();
+      const order: string[] = [];
+      vi.mocked(projectNoteApi.saveUserNote).mockImplementation(async (_p, md) => {
+        if (md === "a") await gate.promise;
+        order.push(md);
+      });
+      const a = useProjectNoteStore.getState().saveUser("p1", "a");
+      const b = useProjectNoteStore.getState().saveUser("p1", "b");
+      gate.resolve();
+      await Promise.all([a, b]);
+      expect(order).toEqual(["a", "b"]);
+    });
+
+    it("生成中でも、後から出した load と保存は待たされない", async () => {
+      const gate = deferred();
+      vi.mocked(projectNoteApi.generateAiNote).mockImplementation(async () => {
+        await gate.promise;
+        return { ai_md: "gen" } as never;
+      });
+      vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote });
+      vi.mocked(projectNoteApi.saveUserNote).mockResolvedValue(undefined);
+      const gen = useProjectNoteStore.getState().generate("p1");
+      await useProjectNoteStore.getState().load("p1");
+      await useProjectNoteStore.getState().saveUser("p1", "x");
+      expect(projectNoteApi.saveUserNote).toHaveBeenCalled();
+      gate.resolve();
+      await gen;
+    });
+
+    it("保存が失敗しても後続の処理は実行される", async () => {
+      vi.mocked(projectNoteApi.saveUserNote).mockRejectedValue(new Error("x"));
+      vi.mocked(projectNoteApi.fetchNote).mockResolvedValue({ ...emptyNote });
+      await useProjectNoteStore.getState().saveUser("p1", "a");
+      await useProjectNoteStore.getState().load("p1");
+      expect(projectNoteApi.fetchNote).toHaveBeenCalled();
+    });
+  });
 });
