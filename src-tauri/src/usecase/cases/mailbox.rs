@@ -2,7 +2,7 @@
 //! Risk はプラン依存: mail_policy の実効プラン（サーバー反映の有無）を
 //! DB から引いて決める（ADR 0004 D3）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Deserialize;
 
@@ -65,7 +65,9 @@ impl UseCase for DeleteMailUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let mut creds = CredentialCache::new(ctx.secure_store()?);
-        delete_mail_inner(ctx.db(), &mut creds, &input.mail_id).await
+        let account_id = delete_mail_inner(ctx.db(), &mut creds, &input.mail_id).await?;
+        super::follow_threads(ctx, &account_id);
+        Ok(())
     }
 }
 
@@ -149,9 +151,18 @@ impl UseCase for BulkDeleteMailsUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let mut creds = CredentialCache::new(ctx.secure_store()?);
         let mut result = BulkResult::new();
+        let mut accounts = BTreeSet::new();
         for mail_id in input.mail_ids {
-            let outcome = delete_mail_inner(ctx.db(), &mut creds, &mail_id).await;
+            let outcome =
+                delete_mail_inner(ctx.db(), &mut creds, &mail_id)
+                    .await
+                    .map(|account_id| {
+                        accounts.insert(account_id);
+                    });
             result.push(mail_id, outcome);
+        }
+        for account_id in &accounts {
+            super::follow_threads(ctx, account_id);
         }
         creds.finish(result)
     }
@@ -282,12 +293,12 @@ impl<'a> CredentialCache<'a> {
 /// delete_mail の本体。単体（delete_mail）と一括（bulk_delete_mails）の
 /// 両方から呼ばれる。サーバー処理（\Deleted + EXPUNGE）を同期的に実行し、
 /// 成功した場合のみローカル DB から行を削除する（既読と違い楽観更新しない。
-/// 案件割り当て等は CASCADE で消える）。
+/// 案件割り当て等は CASCADE で消える）。消したメールのアカウントの ID を返す。
 async fn delete_mail_inner(
     state: &DbState,
     creds: &mut CredentialCache<'_>,
     mail_id: &str,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     // サーバー処理中は DB ロックを保持しない
     let (account, location) = state.with_conn(|conn| load_target(conn, mail_id))?;
 
@@ -301,7 +312,7 @@ async fn delete_mail_inner(
     // DB削除成功後、添付キャッシュをベストエフォートで掃除する
     // （失敗しても削除自体は成功扱い。孤児化したディスクリークの防止）
     crate::attachment_cache::remove_attachment_cache_for_mail(mail_id);
-    Ok(())
+    Ok(account.id)
 }
 
 /// archive_mail の本体。単体（archive_mail）と一括（bulk_archive_mails）の
@@ -657,6 +668,47 @@ mod tests {
 
         let result = db.with_conn(|conn| crate::db::mails::get_mail_by_id(conn, "arch1"));
         assert!(matches!(result, Err(AppError::MailNotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn test_deleting_the_other_projects_mail_lets_the_thread_follow() {
+        for (name, input) in [
+            ("delete_mail", serde_json::json!({ "mail_id": "m2" })),
+            (
+                "bulk_delete_mails",
+                serde_json::json!({ "mail_ids": ["m2"] }),
+            ),
+        ] {
+            let (db, pending, batches, locks) = build_states();
+            db.with_conn(|conn| {
+                for id in ["p1", "p2"] {
+                    crate::db::projects::insert_project_with_id(
+                        conn, id, "acc1", id, None, None, None,
+                    )?;
+                }
+                crate::test_helpers::insert_test_mail(conn, "m1", "件名");
+                crate::test_helpers::insert_reply(conn, "m2", "m1");
+                crate::test_helpers::insert_reply(conn, "m3", "m1");
+                // サーバーに触れずに消せるよう、消すメールはアーカイブ済みにする
+                crate::db::mails::update_folder(conn, "m2", "Archive")?;
+                crate::db::assignments::assign_mail(conn, "m1", "p1", "user", None)?;
+                crate::db::assignments::assign_mail(conn, "m2", "p2", "user", None)
+            })
+            .unwrap();
+            let store = test_secure_store();
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
+            let mut registry = Registry::new();
+            register_mailbox_cases(&mut registry);
+
+            crate::usecase::dispatch(&registry, name, input, &ctx)
+                .await
+                .unwrap();
+
+            let followed = db
+                .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, "m3")))
+                .unwrap();
+            assert_eq!(followed.as_deref(), Some("p1"), "{name}");
+        }
     }
 
     #[tokio::test]

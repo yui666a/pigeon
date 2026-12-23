@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::classifier::service::PendingClassifications;
 use crate::context::Ctx;
-use crate::db::assignment_review;
+use crate::db::{assignment_review, projects};
 use crate::error::AppError;
 use crate::usecase::{BulkResult, Registry, Risk, UseCase};
 
@@ -32,14 +32,22 @@ impl UseCase for BulkMoveMailsUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let pending = ctx.pending();
-        ctx.with_conn(|conn| {
+        let (result, account_id) = ctx.with_conn(|conn| {
             let mut result = BulkResult::new();
             for mail_id in input.mail_ids {
                 let outcome = move_mail_inner(conn, pending, &mail_id, &input.project_id);
                 result.push(mail_id, outcome);
             }
-            Ok(result)
-        })
+            // 案件が無ければ移動はすべて失敗していて、追従させるものも無い
+            let account_id = projects::get_project(conn, &input.project_id)
+                .ok()
+                .map(|p| p.account_id);
+            Ok((result, account_id))
+        })?;
+        if let Some(account_id) = account_id.filter(|_| !result.succeeded.is_empty()) {
+            super::follow_threads(ctx, &account_id);
+        }
+        Ok(result)
     }
 }
 
@@ -127,6 +135,35 @@ mod tests {
             .with_conn(|conn| assignments::get_mails_by_project(conn, &project_id))
             .unwrap();
         assert_eq!(assigned.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_move_makes_replies_follow_the_thread() {
+        let (db, pending, batches, locks) = build_states();
+        db.with_conn(|conn| {
+            insert_test_mail(conn, "m1", "Hello");
+            crate::test_helpers::insert_reply(conn, "m2", "m1");
+            Ok(())
+        })
+        .unwrap();
+        let project_id = create_project(&db);
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+
+        BulkMoveMailsUseCase
+            .run(
+                BulkMoveMailsInput {
+                    mail_ids: vec!["m1".into()],
+                    project_id: project_id.clone(),
+                },
+                &ctx,
+            )
+            .await
+            .expect("move should succeed");
+
+        let followed = db
+            .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, "m2")))
+            .unwrap();
+        assert_eq!(followed, Some(project_id));
     }
 
     #[tokio::test]

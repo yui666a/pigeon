@@ -54,13 +54,18 @@ impl UseCase for SendMailUseCase {
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
+        let account_id = input.account_id.clone();
         send_mail_service(
             ctx.db(),
             ctx.secure_store()?,
             ctx.approved_attachments(),
             input,
         )
-        .await
+        .await?;
+        // Sent 同期に任せないのは、送信時に入れた行は同期で新規の取り込みに数えられず、
+        // 追従の契機にならないため
+        super::follow_threads(ctx, &account_id);
+        Ok(())
     }
 }
 

@@ -9,12 +9,11 @@ use serde::Deserialize;
 
 use crate::classifier::factory::build_classifier;
 use crate::classifier::service;
-use crate::classifier::service::PendingClassifications;
 use crate::context::Ctx;
-use crate::db::{assignments, mails};
+use crate::db::{accounts, assignments, mails};
 use crate::error::AppError;
 use crate::models::classifier::{
-    ClassifyBatchOutcome, ClassifyResponse, MailSummary, ProjectSuggestion,
+    ClassifyAction, ClassifyBatchOutcome, ClassifyResponse, MailSummary, ProjectSuggestion,
 };
 use crate::models::mail::ThreadPage;
 use crate::usecase::cases::mailbox::resolve_page_window;
@@ -63,7 +62,7 @@ impl UseCase for ClassifyBatchUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
-        service::classify_batch(
+        let outcome = service::classify_batch(
             &ctx.db().0,
             classifier.as_ref(),
             ctx.pending(),
@@ -77,7 +76,10 @@ impl UseCase for ClassifyBatchUseCase {
                 );
             },
         )
-        .await
+        .await;
+        // 成功のときに限らないのは、中断や失敗の前に済んだ割り当ては確定しているため
+        super::follow_threads(ctx, &account_id);
+        outcome
     }
 }
 
@@ -108,13 +110,18 @@ impl UseCase for ClassifyMailUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         classifier.health_check().await?;
-        service::classify_one(
+        let account = ctx.with_conn(|conn| accounts::get_account_of_mail(conn, &input.mail_id))?;
+        let response = service::classify_one(
             &ctx.db().0,
             classifier.as_ref(),
             ctx.pending(),
             &input.mail_id,
         )
-        .await
+        .await?;
+        if matches!(response.result.action, ClassifyAction::Assign { .. }) {
+            super::follow_threads(ctx, &account.id);
+        }
+        Ok(response)
     }
 }
 
@@ -178,13 +185,8 @@ pub struct GetUnclassifiedThreadsInput {
 
 /// 未分類メールをスレッド単位で1ページ分返す。
 ///
-/// 取得の前にスレッド追従の自動分類（`auto_follow_threads`）を行う。
-/// 同一スレッドの既存メールが単一の案件に割り当て済みなら、後から届いた
-/// 返信等の未分類メールをその案件へ自動追従させる
-/// （設計: docs/archive/specs/2026-07-13-thread-follow-classify-design.md）。
-///
-/// 読み取り系の名前だが Risk は Read ではない。追従による割り当ての確定
-/// （取り消し可能な書き込み）を伴うため Reversible とする。
+/// スレッド追従はここでは行わない。メールの取り込みと割り当ての変更の後に済んでいる
+/// （`usecase::cases::follow_threads`）。
 pub struct GetUnclassifiedThreadsUseCase;
 
 #[async_trait::async_trait]
@@ -197,36 +199,25 @@ impl UseCase for GetUnclassifiedThreadsUseCase {
     }
 
     fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
-        // 一覧取得に見えて auto_follow_threads が割り当てを書き込む
-        Ok(Risk::Reversible)
+        Ok(Risk::Read)
     }
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let (limit, offset) = resolve_page_window(input.limit, input.offset);
-        let pending = ctx.pending();
-        ctx.with_conn(|conn| {
-            get_unclassified_thread_page(conn, pending, &input.account_id, limit, offset)
-        })
+        ctx.with_conn(|conn| get_unclassified_thread_page(conn, &input.account_id, limit, offset))
     }
 }
 
-/// 未分類スレッド1ページ分の本体。追従 → 軽量メタでの窓決め → 本文読み出し。
+/// 未分類スレッド1ページ分の本体。軽量メタでの窓決め → 本文読み出し。
 ///
 /// 切り出しはスレッド単位（ADR 0006 決定5）。メール単位で切ると同じスレッドの
 /// 一部だけが窓に入り、mail_count や参加者一覧が実データと食い違う。
 pub(crate) fn get_unclassified_thread_page(
     conn: &rusqlite::Connection,
-    pending: &PendingClassifications,
     account_id: &str,
     limit: usize,
     offset: usize,
 ) -> Result<ThreadPage, AppError> {
-    let followed = crate::classifier::thread_follow::auto_follow_threads(conn, account_id)?;
-    // スレッド追従で割り当てが確定したメールの提案は不要になる
-    for mail_id in &followed {
-        pending.remove(mail_id)?;
-    }
-
     // 1段目: 本文を読まない軽量メタでスレッドを構成し、窓をスレッド境界で切る
     let metas = assignments::get_unclassified_thread_metas(conn, account_id)?;
     let groups = crate::db::mails::group_mail_ids_into_threads(&metas);
@@ -272,48 +263,25 @@ mod tests {
         )
     }
 
-    /// 追従で割り当てが確定したメールの Create 提案も除去される
-    /// （commands::classify_commands から本体と一緒に移設）
+    /// 一覧の取得は読み取りだけで、スレッド追従の割り当てを書き込まない
     #[test]
-    fn test_unclassified_page_removes_followed_pending() {
+    fn test_unclassified_page_does_not_follow_threads() {
         let conn = setup_db();
-        let pending = PendingClassifications::new();
-        let m1 =
-            crate::test_helpers::make_mail("m1", "<m1@ex.com>", "Re: Test", "2026-07-12T10:00:00");
-        let mut m2 =
-            crate::test_helpers::make_mail("m2", "<m2@ex.com>", "Re: Test", "2026-07-12T11:00:00");
-        m2.in_reply_to = Some("<m1@ex.com>".into());
-        crate::db::mails::insert_mail(&conn, &m1).unwrap();
-        crate::db::mails::insert_mail(&conn, &m2).unwrap();
+        crate::test_helpers::insert_test_mail(&conn, "m1", "件名");
+        crate::test_helpers::insert_reply(&conn, "m2", "m1");
         crate::db::projects::insert_project_with_id(&conn, "p1", "acc1", "Proj", None, None, None)
             .unwrap();
         assignments::assign_mail(&conn, "m1", "p1", "user", Some(1.0)).unwrap();
-        pending
-            .insert(
-                "m2".into(),
-                crate::models::classifier::ClassifyResult {
-                    action: crate::models::classifier::ClassifyAction::Create {
-                        project_name: "Suggested".into(),
-                        description: "desc".into(),
-                        parent_project_id: None,
-                    },
-                    confidence: 0.8,
-                    reason: "test".into(),
-                },
-            )
-            .unwrap();
 
-        let page = get_unclassified_thread_page(&conn, &pending, "acc1", 200, 0).unwrap();
+        let page = get_unclassified_thread_page(&conn, "acc1", 200, 0).unwrap();
 
-        assert!(
-            page.threads.is_empty(),
-            "m2 は追従割り当てされ一覧から消える"
-        );
-        assert!(!page.has_more);
-        assert!(
-            !pending.contains("m2").unwrap(),
-            "追従で確定したメールの提案も除去される"
-        );
+        let listed: Vec<&str> = page
+            .threads
+            .iter()
+            .flat_map(|t| t.mails.iter().map(|m| m.id.as_str()))
+            .collect();
+        assert_eq!(listed, ["m2"]);
+        assert_eq!(crate::test_helpers::assigned_project(&conn, "m2"), None);
     }
 
     /// 未分類一覧もスレッド単位で切る（ADR 0006 決定5）。
@@ -321,7 +289,6 @@ mod tests {
     #[test]
     fn test_unclassified_page_pages_by_thread() {
         let conn = setup_db();
-        let pending = PendingClassifications::new();
 
         // 独立3スレッド + 2通スレッド1件（計4スレッド、5通）
         for i in 0..3 {
@@ -341,7 +308,7 @@ mod tests {
         crate::db::mails::insert_mail(&conn, &root).unwrap();
         crate::db::mails::insert_mail(&conn, &reply).unwrap();
 
-        let first = get_unclassified_thread_page(&conn, &pending, "acc1", 1, 0).unwrap();
+        let first = get_unclassified_thread_page(&conn, "acc1", 1, 0).unwrap();
         assert_eq!(first.threads.len(), 1);
         assert!(first.has_more);
         assert_eq!(
@@ -350,7 +317,7 @@ mod tests {
             "最新スレッドは2通揃って返る（メール単位LIMITなら1通に欠ける）"
         );
 
-        let rest = get_unclassified_thread_page(&conn, &pending, "acc1", 10, 1).unwrap();
+        let rest = get_unclassified_thread_page(&conn, "acc1", 10, 1).unwrap();
         assert_eq!(rest.threads.len(), 3, "残りの単独スレッド");
         assert!(!rest.has_more);
 
@@ -368,9 +335,8 @@ mod tests {
         assert_eq!(total, 5, "全メールを網羅する");
     }
 
-    /// 一覧取得に見えるが追従で書き込むため Read ではない
     #[tokio::test]
-    async fn test_unclassified_threads_risk_is_reversible() {
+    async fn test_unclassified_threads_risk_is_read() {
         let (db, pending, batches, sync_locks) = build_states();
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
         let input = GetUnclassifiedThreadsInput {
@@ -380,7 +346,7 @@ mod tests {
         };
         assert_eq!(
             GetUnclassifiedThreadsUseCase.risk(&input, &ctx).unwrap(),
-            Risk::Reversible
+            Risk::Read
         );
     }
 

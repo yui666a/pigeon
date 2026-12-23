@@ -17,7 +17,21 @@ pub mod search;
 pub mod send;
 pub mod sync;
 
+use crate::context::Ctx;
 use crate::usecase::Registry;
+
+/// メールの取り込みや割り当ての変更の後に、アカウントのスレッド追従をやり直す。
+///
+/// 変更そのものは確定済みなので、追従の失敗は操作の失敗にしない（失敗を返すと、
+/// 済んだ送信や移動をやり直させることになる）。取り残しは次の契機で追従する。
+pub(crate) fn follow_threads(ctx: &Ctx, account_id: &str) {
+    let result = ctx.with_conn(|conn| {
+        crate::classifier::thread_follow::follow_threads(conn, ctx.pending(), account_id)
+    });
+    if let Err(e) = result {
+        eprintln!("[warn] thread follow failed for account {account_id}: {e}");
+    }
+}
 
 /// 全 use case をレジストリへ登録する（lib.rs から呼ぶ単一の入口）。
 pub fn register_all(registry: &mut Registry) {
