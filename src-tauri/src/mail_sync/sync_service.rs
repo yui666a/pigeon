@@ -218,30 +218,85 @@ async fn sync_folder_into(
     Ok(count)
 }
 
-/// 取得した 1 バッチを 1 回のロックで反映し、新規に取り込んだ件数を返す（既存行の無視・
-/// uid 更新のみは数えない）。重複の統合で消えた行の添付キャッシュも消す。途中で失敗しても、
-/// それまでの統合は確定しているので、その分は消す。
+/// 1 回のロック・1 回のコミットで反映する通数。1 通ずつのコミットはディスク同期が通数分走る
+/// ため、まとめてコミットする。大きいとロックを長く握って画面操作が待たされるため区切る。
+/// 実測（mails 100 通の挿入）で 1 通ずつ 146ms、1 トランザクション 10ms。
+const STORE_CHUNK_SIZE: usize = 100;
+
+/// 取得した 1 バッチを `STORE_CHUNK_SIZE` 通ごとのトランザクションで反映し、新規に取り込んだ
+/// 件数を返す（既存行の無視・uid 更新のみは数えない）。区切りごとにロックを手放す。
+/// 重複の統合で消えた行の添付キャッシュも消す。途中で失敗しても、それまでの統合は確定して
+/// いるので、その分は消す。
 fn store_batch(
     state: &DbState,
     strategy: MergeStrategy,
     mails: impl Iterator<Item = Mail>,
     cache_root: &Path,
 ) -> Result<u32, AppError> {
+    let mut mails = mails;
     let mut count = 0;
     let mut removed = Vec::new();
-    let result = state.with_conn(|conn| {
-        let repo = SqliteMailRepository::new(conn);
-        for mail in mails {
-            let outcome = strategy.apply(&repo, &mail)?;
-            count += u32::from(outcome.inserted);
-            removed.extend(outcome.removed_mail_id);
+    let result = loop {
+        let chunk: Vec<Mail> = mails.by_ref().take(STORE_CHUNK_SIZE).collect();
+        if chunk.is_empty() {
+            break Ok(());
         }
-        Ok(())
-    });
+        match state.with_conn(|conn| store_chunk(conn, strategy, &chunk)) {
+            Ok(stored) => {
+                count += stored.count;
+                removed.extend(stored.removed);
+                if let Err(e) = stored.result {
+                    break Err(e);
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
     for mail_id in &removed {
         remove_attachment_cache(cache_root, mail_id);
     }
     result.map(|()| count)
+}
+
+struct StoredChunk {
+    count: u32,
+    removed: Vec<String>,
+    result: Result<(), AppError>,
+}
+
+/// 1 区切りを 1 トランザクションで反映する。1 通が失敗したら、その 1 通の書き込みだけを
+/// savepoint で巻き戻し、それまでの通は確定させてからエラーを返す（1 通ずつコミットしていた
+/// ときと同じ「失敗した通より前は残り、後は取り込まない」挙動）。
+/// 外側の `with_conn` の戻り値は常に Ok にし、失敗は `result` で返す。
+fn store_chunk(
+    conn: &rusqlite::Connection,
+    strategy: MergeStrategy,
+    chunk: &[Mail],
+) -> Result<StoredChunk, AppError> {
+    let tx = conn.unchecked_transaction()?;
+    let repo = SqliteMailRepository::new(&tx);
+    let mut stored = StoredChunk {
+        count: 0,
+        removed: Vec::new(),
+        result: Ok(()),
+    };
+    for mail in chunk {
+        tx.execute_batch("SAVEPOINT store_mail")?;
+        match strategy.apply(&repo, mail) {
+            Ok(outcome) => {
+                tx.execute_batch("RELEASE store_mail")?;
+                stored.count += u32::from(outcome.inserted);
+                stored.removed.extend(outcome.removed_mail_id);
+            }
+            Err(e) => {
+                tx.execute_batch("ROLLBACK TO store_mail; RELEASE store_mail")?;
+                stored.result = Err(e);
+                break;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(stored)
 }
 
 /// Sent フォルダをベストエフォートで同期する。
@@ -367,17 +422,10 @@ async fn backfill_folder_into(
         min_uid_exclusive,
         limit,
         |batch, progress| {
-            state.with_conn(|conn| {
-                let repo = SqliteMailRepository::new(conn);
-                for m in batch {
-                    if let Some(mail) = mime_parser::parse_fetched(&m, account_id, "INBOX") {
-                        if strategy.apply(&repo, &mail)?.inserted {
-                            fetched += 1;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+            let mails = batch
+                .into_iter()
+                .filter_map(|m| mime_parser::parse_fetched(&m, account_id, "INBOX"));
+            fetched += store_batch(state, strategy, mails, &attachments_cache_root())?;
             on_progress(progress.done, progress.total);
             Ok(())
         },
@@ -552,6 +600,67 @@ mod tests {
                 "統合で 1 行だけ残る"
             );
         }
+    }
+
+    fn inbox_mail(n: usize) -> Mail {
+        let mut m = make_mail(
+            &format!("m{n}"),
+            &format!("<m{n}@ex.com>"),
+            "A",
+            "2026-07-13T10:00:00",
+        );
+        m.uid = n as u32 + 1;
+        m.uid_confirmed = true;
+        m
+    }
+
+    fn count_mails(state: &DbState) -> i64 {
+        state
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM mails", [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_store_batch_stores_all_mails_across_chunk_boundaries() {
+        for strategy in [
+            MergeStrategy::InsertOrRebind,
+            MergeStrategy::UpsertByMessageId,
+        ] {
+            let state = DbState(std::sync::Mutex::new(setup_db()));
+            let total = STORE_CHUNK_SIZE * 2 + 50;
+            let cache = tempfile::tempdir().unwrap();
+
+            let count =
+                store_batch(&state, strategy, (0..total).map(inbox_mail), cache.path()).unwrap();
+
+            assert_eq!(count as usize, total);
+            assert_eq!(count_mails(&state) as usize, total);
+        }
+    }
+
+    #[test]
+    fn test_store_batch_failure_keeps_earlier_mails_and_skips_later_ones() {
+        let conn = setup_db();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON mails WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let state = DbState(std::sync::Mutex::new(conn));
+        let cache = tempfile::tempdir().unwrap();
+        let fail_at = STORE_CHUNK_SIZE + 30;
+        let mails = (0..STORE_CHUNK_SIZE * 2).map(|n| {
+            let mut m = inbox_mail(n);
+            if n == fail_at {
+                m.id = "bad".into();
+            }
+            m
+        });
+
+        let result = store_batch(&state, MergeStrategy::InsertOrRebind, mails, cache.path());
+
+        assert!(result.is_err());
+        assert_eq!(count_mails(&state) as usize, fail_at);
     }
 
     #[test]
