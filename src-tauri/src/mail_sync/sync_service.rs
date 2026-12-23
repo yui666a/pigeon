@@ -618,7 +618,7 @@ mod tests {
             MergeStrategy::InsertOrRebind,
             MergeStrategy::UpsertByMessageId,
         ] {
-            let state = DbState(std::sync::Mutex::new(setup_db()));
+            let state = DbState::new(setup_db());
             let cache = tempfile::tempdir().unwrap();
 
             let count =
@@ -637,7 +637,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'boom'); END;",
         )
         .unwrap();
-        let state = DbState(std::sync::Mutex::new(conn));
+        let state = DbState::new(conn);
         let cache = tempfile::tempdir().unwrap();
         let mails = (0..100).map(|n| {
             let mut m = inbox_mail(n);
@@ -671,7 +671,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'boom'); END;",
         )
         .unwrap();
-        let state = DbState(std::sync::Mutex::new(conn));
+        let state = DbState::new(conn);
         let cache = tempfile::tempdir().unwrap();
         for id in ["local", "dup"] {
             std::fs::create_dir_all(cache.path().join(id)).unwrap();
