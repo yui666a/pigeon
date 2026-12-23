@@ -77,7 +77,12 @@ impl DbState {
         }
         let conn = self.writer.lock().map_err(AppError::lock_err)?;
         let _query_only = QueryOnly::on(&conn)?;
-        f(&conn)
+        // 読み取り用の接続と同じく包み、読み取りの中で入れ子のトランザクションを
+        // 張る処理を、接続 1 本のテストでも検出できるようにする
+        let tx = conn.unchecked_transaction()?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 }
 
