@@ -80,6 +80,14 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
             pendingProposal: null,
             _accountId: null,
           });
+          // キャンセルでは表示を先に畳むので、classifying の立ち下がりでの取り直しが
+          // バッチの終了より前に済んでいて、終了後のスレッド追従が一覧に映らない
+          if (
+            outcome.status === "cancelled" &&
+            useAccountStore.getState().selectedAccountId === accountId
+          ) {
+            void useMailStore.getState().fetchUnclassified(accountId);
+          }
       }
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
