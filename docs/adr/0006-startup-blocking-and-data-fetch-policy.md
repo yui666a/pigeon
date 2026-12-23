@@ -72,6 +72,8 @@ Stronghold 側のロック競合が長引く根本原因は、`insert` / `delete
 
 同期コマンドは UI スレッドを直接ブロックするため、上記に該当する処理を同期コマンドに置くことを禁止する。
 
+DB の処理は、`DbState` の入口（`with_conn` / `with_conn_mut` / `with_read_conn`）が tokio のマルチスレッドのワーカー上で呼ばれたとき、`block_in_place` で包む。ロック待ちと処理の間、そのワーカーに載っているほかのタスク（IMAP の応答処理、イベントの送出）は別のスレッドで進む。そのため async の command と use case は、DB の処理を個別に `spawn_blocking` へ載せなくてよい。Stronghold・ネットワーク I/O・OS キーチェーンは、従来どおり `run_blocking`（`spawn_blocking`）に載せる。
+
 ### 3. DB ロックを保持したまま他のロックを待たない
 
 `with_conn` のクロージャ内から SecureStore にアクセスしてはならない。秘密情報の参照が必要な場合は、DB ロックを取得する**前**に評価を済ませる。
