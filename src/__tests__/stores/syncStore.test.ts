@@ -103,6 +103,57 @@ describe("syncStore", () => {
       });
     });
 
+    it("refreshes the unclassified list after a sync that imported mails", async () => {
+      // スレッド追従は同期の最後に走り、進捗での取り直しより後に終わる
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account" ? Promise.resolve(3) : Promise.resolve([]),
+      );
+
+      await useSyncStore.getState().syncAccount("acc1");
+
+      expect(mockInvoke).toHaveBeenCalledWith("get_unclassified_threads", {
+        accountId: "acc1",
+        limit: 200,
+        offset: 0,
+      });
+    });
+
+    it("refreshes the unclassified list after a failed sync", async () => {
+      // 失敗の前に取り込んだ分も追従している
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account" ? Promise.reject("IMAP connection failed") : Promise.resolve([]),
+      );
+
+      await useSyncStore.getState().syncAccount("acc1");
+
+      expect(mockInvoke).toHaveBeenCalledWith("get_unclassified_threads", {
+        accountId: "acc1",
+        limit: 200,
+        offset: 0,
+      });
+    });
+
+    it("does not refresh the unclassified list when the sync requires reauth", async () => {
+      // 接続の前に失敗していて、取り込んだメールが無い
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account" ? Promise.reject("Reauth required: acc1") : Promise.resolve([]),
+      );
+
+      await useSyncStore.getState().syncAccount("acc1");
+
+      expect(mockInvoke).not.toHaveBeenCalledWith("get_unclassified_threads", expect.anything());
+    });
+
+    it("does not refresh the unclassified list after a sync that imported nothing", async () => {
+      mockInvoke.mockImplementation((cmd: unknown) =>
+        cmd === "sync_account" ? Promise.resolve(0) : Promise.resolve([]),
+      );
+
+      await useSyncStore.getState().syncAccount("acc1");
+
+      expect(mockInvoke).not.toHaveBeenCalledWith("get_unclassified_threads", expect.anything());
+    });
+
     it("does not set needsReauth on other errors", async () => {
       mockInvoke.mockRejectedValue("IMAP connection failed");
 

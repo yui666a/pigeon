@@ -48,7 +48,7 @@ impl UseCase for SyncAccountUseCase {
             return Ok(0);
         };
         let account_id = input.account_id.as_str();
-        run_with_reruns(
+        let imported = run_with_reruns(
             &running,
             input.notify_new_mail,
             || run_locked(account_id, ctx),
@@ -59,7 +59,27 @@ impl UseCase for SyncAccountUseCase {
                 );
             },
         )
-        .await
+        .await;
+        release_then_follow(running, &imported, || {
+            super::follow_threads(ctx, account_id)
+        });
+        imported
+    }
+}
+
+/// 同期のロックを手放してから、取り込みがあればスレッド追従する。
+///
+/// ロックを持ったまま追従しないのは、その間に届いた新着の同期要求が再実行待ちに
+/// 記録され、ロックの解放とともに消えて取り込まれないため。失敗でも追従を省かないのは、
+/// 失敗の前のバッチが取り込み済みでありうるため。
+fn release_then_follow(
+    running: SyncLockGuard<'_>,
+    imported: &Result<u32, AppError>,
+    follow: impl FnOnce(),
+) {
+    drop(running);
+    if !matches!(imported, Ok(0)) {
+        follow();
     }
 }
 
@@ -179,6 +199,10 @@ impl UseCase for BackfillAccountUseCase {
             });
         };
         let result = backfill_locked(&input, ctx).await;
+        // 失敗でも省かないのは、失敗の前のバッチが取り込み済みでありうるため
+        if !matches!(result, Ok(BackfillOutcome { fetched: 0, .. })) {
+            super::follow_threads(ctx, &input.account_id);
+        }
         release_and_resend_new_mail(running, &input.account_id, ctx);
         result
     }
@@ -266,6 +290,59 @@ mod tests {
             .expect("run");
         assert_eq!(out, 0);
         assert_eq!(running.take_rerun(), Some(true));
+    }
+
+    #[test]
+    fn test_sync_lock_is_released_before_following_threads() {
+        // 追従の間に届いた新着の同期要求は、保持者のもう 1 周が取り込まない。
+        // ロックを持ったままだと、要求が解放とともに消えて誰も同期しない
+        let locks = SyncLocks::new();
+        for (imported, follows) in [
+            (Ok(3), true),
+            (Err(AppError::Imap("切断".into())), true),
+            (Ok(0), false),
+        ] {
+            let running = locks.try_begin("acc1").expect("begin");
+            let mut could_sync = None;
+
+            release_then_follow(running, &imported, || {
+                could_sync = Some(locks.begin_or_request_rerun("acc1", true).is_some());
+            });
+
+            assert_eq!(could_sync, follows.then_some(true), "{imported:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_sync_still_follows_threads() {
+        // 失敗する前のバッチは取り込み済みでありうる。ここでは資格情報の解決で失敗させる
+        let (db, pending, batches, sync_locks) = build_states();
+        db.with_conn(|conn| {
+            crate::db::projects::insert_project_with_id(
+                conn, "p1", "acc1", "p1", None, None, None,
+            )?;
+            crate::test_helpers::insert_test_mail(conn, "m1", "件名");
+            crate::test_helpers::insert_reply(conn, "m2", "m1");
+            crate::db::assignments::assign_mail(conn, "m1", "p1", "user", None)
+        })
+        .unwrap();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
+
+        SyncAccountUseCase
+            .run(
+                SyncAccountInput {
+                    account_id: "acc1".into(),
+                    notify_new_mail: false,
+                },
+                &ctx,
+            )
+            .await
+            .expect_err("資格情報が無い");
+
+        let followed = db
+            .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, "m2")))
+            .unwrap();
+        assert_eq!(followed.as_deref(), Some("p1"));
     }
 
     #[test]

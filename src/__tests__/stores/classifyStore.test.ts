@@ -27,6 +27,7 @@ import { useProjectStore } from "../../stores/projectStore";
 import { useMailStore } from "../../stores/mailStore";
 import { useUiStore } from "../../stores/uiStore";
 import { useErrorStore } from "../../stores/errorStore";
+import { useAccountStore } from "../../stores/accountStore";
 
 const resetStore = () =>
   useClassifyStore.setState({
@@ -68,6 +69,8 @@ const paused = (mailId: string, done: number, total: number) => ({
 
 const batchCalls = () =>
   invokeMock.mock.calls.filter((c) => c[0] === "classify_batch");
+const fetchCalls = () =>
+  invokeMock.mock.calls.filter((c) => c[0] === "get_unclassified_threads");
 
 describe("classifyStore batch flow", () => {
   it("classifyAll は classify_batch を1回だけ invoke し、completed で状態をリセットする", async () => {
@@ -207,6 +210,56 @@ describe("classifyStore batch flow", () => {
     expect(useClassifyStore.getState().pendingProposal).toBeNull();
     expect(useClassifyStore.getState().classifying).toBe(false);
     expect(useClassifyStore.getState().progress).toBeNull();
+  });
+
+  it("実行中のバッチをキャンセルしたら、バッチの終了後に未分類一覧を取り直す", async () => {
+    // 表示を先に畳むので、classifying の立ち下がりでの取り直しはバッチの終了より前に済んでいる。
+    // バッチの後のスレッド追従を一覧へ映す
+    let resolveBatch: (v: unknown) => void = () => {};
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "classify_batch")
+        return new Promise((resolve) => {
+          resolveBatch = resolve;
+        });
+      return Promise.resolve({ threads: [], has_more: false });
+    });
+    useAccountStore.setState({ selectedAccountId: "acc1" });
+
+    for (const outcome of [
+      { status: "cancelled", done: 1, total: 3 },
+      // キャンセルと競合して、バッチが最後まで進んでいることもある
+      { status: "completed", done: 3, total: 3, skipped: 0 },
+    ]) {
+      invokeMock.mockClear();
+      const running = useClassifyStore.getState().classifyAll("acc1");
+      await useClassifyStore.getState().cancelClassification();
+      expect(fetchCalls()).toHaveLength(0);
+      resolveBatch(outcome);
+      await running;
+
+      expect(fetchCalls(), outcome.status).toEqual([
+        ["get_unclassified_threads", { accountId: "acc1", limit: 200, offset: 0 }],
+      ]);
+    }
+  });
+
+  it("キャンセルしたバッチが別アカウントのものなら、表示中の一覧を上書きしない", async () => {
+    let resolveBatch: (v: unknown) => void = () => {};
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "classify_batch")
+        return new Promise((resolve) => {
+          resolveBatch = resolve;
+        });
+      return Promise.resolve({ threads: [], has_more: false });
+    });
+    useAccountStore.setState({ selectedAccountId: "acc2" });
+
+    const running = useClassifyStore.getState().classifyAll("acc1");
+    await useClassifyStore.getState().cancelClassification();
+    resolveBatch({ status: "cancelled", done: 1, total: 3 });
+    await running;
+
+    expect(fetchCalls()).toHaveLength(0);
   });
 
   it("already_running は何もしない（進行中のバッチに任せる）", async () => {

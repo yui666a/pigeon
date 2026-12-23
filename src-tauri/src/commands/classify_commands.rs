@@ -107,8 +107,8 @@ pub async fn reject_classification(app: AppHandle, mail_id: String) -> Result<()
 ///
 /// 本体は `usecase::cases::classify::GetUnclassifiedThreadsUseCase` にあり、
 /// ここでは Tauri の State を Ctx へ束ねて dispatch へ渡すだけ。
-/// スレッド追従の自動分類を伴うため、この use case の Risk は Read ではなく
-/// Reversible である（詳細は use case 側の doc を参照）。
+/// スレッド追従は行わない読み取りだけの use case で、Risk は Read である
+/// （追従はメールの取り込みと、割り当てか案件の構成の変更の後に行う）。
 // dispatch 経由の command は State 6 個の注入で既に上限に達しており、
 // ドメイン引数（account_id / limit / offset）を足すと超える
 #[allow(clippy::too_many_arguments)]

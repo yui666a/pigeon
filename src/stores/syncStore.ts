@@ -60,6 +60,15 @@ function refreshListsIfShowing(accountId: string): void {
   void mail.fetchUnclassified(accountId);
 }
 
+/**
+ * 同期の後に未分類一覧を取り直す。進捗での取り直しで足りないのは、スレッド追従が
+ * 同期の最後に走るため。スレッド一覧は ThreadList が同期の完了後に取り直す
+ */
+function refreshUnclassifiedIfShowing(accountId: string): void {
+  if (getViewContext().accountId !== accountId) return;
+  void useMailStore.getState().fetchUnclassified(accountId);
+}
+
 /** 再認証が必要な失敗は再ログインの案内に、それ以外はトーストにする */
 function reportFailure(accountId: string, e: unknown): void {
   if (isReauthError(e)) markReauthRequired(accountId);
@@ -95,6 +104,7 @@ export const useSyncStore = create<SyncState>((set, get) => ({
       }));
       // 同期でフラグ再同期（他クライアントの既読変更）が反映されるため取り直す
       void useMailStore.getState().fetchUnreadCounts(accountId);
+      if (count > 0) refreshUnclassifiedIfShowing(accountId);
       return count;
     } catch (e) {
       set((state) => ({
@@ -102,6 +112,8 @@ export const useSyncStore = create<SyncState>((set, get) => ({
         syncProgress: null,
       }));
       reportFailure(accountId, e);
+      // 失敗でも省かないのは、失敗の前に取り込んだ分も追従しているため
+      if (!isReauthError(e)) refreshUnclassifiedIfShowing(accountId);
       return 0;
     }
   },

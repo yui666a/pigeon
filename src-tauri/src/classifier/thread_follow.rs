@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 
-use crate::classifier::service::CONFIDENCE_AUTO_ASSIGN;
+use crate::classifier::service::{PendingClassifications, CONFIDENCE_AUTO_ASSIGN};
 use crate::db::assignments::{
     assign_mail, get_assignment_map_by_account, get_follow_exclusions, Assignment,
 };
@@ -34,7 +34,20 @@ use crate::threading::{Correspondents, ThreadMailMeta};
 ///
 /// 戻り値は追従割り当てしたメールIDの一覧。呼び出し側が保留中の分類提案
 /// （`PendingClassifications`）の掃除などの後処理に使う。
+///
+/// 結果が変わるのはメールの取り込みと、割り当てか案件の構成の変更の後だけなので、その契機で
+/// `follow_threads` から呼ぶ。一覧の取得では呼ばない（取得のたびに全メールを走査し、
+/// 書き込みロックを取ることになる）。
 pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<String>, AppError> {
+    auto_follow_threads_except(conn, account_id, &[])
+}
+
+/// `auto_follow_threads` と同じ。ただし `except` のメールは追従させない。
+fn auto_follow_threads_except(
+    conn: &Connection,
+    account_id: &str,
+    except: &[&str],
+) -> Result<Vec<String>, AppError> {
     // 読み出しは4クエリに固定する: 軽量メタ（本文カラムを読まない）・割り当てマップ・除外集合・
     // 自分のアドレス。
     // 以前は本文込み全メールのロード + メール毎の get_assignment_info 発行（N+1）だった
@@ -42,14 +55,15 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
     let thread_mail_ids = mails::group_mail_ids_into_threads(&metas);
     let assigned = get_assignment_map_by_account(conn, account_id)?;
     // ユーザーが却下したメールは追従の対象外（トゥームストーン）
-    let excluded = get_follow_exclusions(conn, account_id)?;
+    let mut excluded = get_follow_exclusions(conn, account_id)?;
+    excluded.extend(except.iter().map(|id| id.to_string()));
     let own_address = accounts::get_account(conn, account_id)?
         .email
         .to_ascii_lowercase();
     let metas_by_id: HashMap<&str, &ThreadMailMeta> =
         metas.iter().map(|m| (m.id.as_str(), m)).collect();
 
-    // 追従の書き込みは1トランザクションに束ねる。本処理は一覧取得のたびに再実行される
+    // 追従の書き込みは1トランザクションに束ねる。本処理は契機のたびに再実行される
     // 冪等な処理のため部分成功でも次回リカバリはされるが、単一コミットにすることで
     // INSERT 毎の autocommit を避けられ、途中失敗時に「スレッドの一部だけ追従された」
     // 中途半端な状態を残さない
@@ -92,6 +106,19 @@ pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<St
     }
     tx.commit()?;
     Ok(followed)
+}
+
+/// スレッド追従を行い、追従で割り当てが確定したメールの提案を除く。
+/// `except` のメールは追従させない。
+pub fn follow_threads(
+    conn: &Connection,
+    pending: &PendingClassifications,
+    account_id: &str,
+    except: &[&str],
+) -> Result<(), AppError> {
+    auto_follow_threads_except(conn, account_id, except)?
+        .iter()
+        .try_for_each(|mail_id| pending.remove(mail_id))
 }
 
 /// スレッドのうち、既存の参加者が送ったメールの ID を返す。
@@ -303,7 +330,7 @@ mod tests {
 
     #[test]
     fn test_auto_follow_keeps_following_person_added_by_followed_mail() {
-        // 追従は一覧を開くたびに走る。前回追従したメールで加わった人も参加者のまま
+        // 追従は契機のたびに走る。前回追従したメールで加わった人も参加者のまま
         let conn = confirmed_thread_with(&[
             ("m2", "client@example.com", "new@example.com"),
             ("m3", "new@example.com", "client@example.com"),
@@ -635,6 +662,56 @@ mod tests {
         assert!(
             !is_follow_excluded(&conn, "m2"),
             "手動割り当てで除外トゥームストーンが解除される（以後は追従の対象に戻る）"
+        );
+    }
+
+    /// 追従で割り当てが確定したメールの、新規案件の提案は不要になる
+    #[test]
+    fn test_follow_threads_drops_proposals_of_followed_mails() {
+        use crate::models::classifier::{ClassifyAction, ClassifyResult};
+
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_reply_pair(&conn);
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+        let pending = PendingClassifications::new();
+        let proposal = ClassifyResult {
+            action: ClassifyAction::Create {
+                project_name: "Suggested".into(),
+                description: "desc".into(),
+                parent_project_id: None,
+            },
+            confidence: 0.8,
+            reason: "test".into(),
+        };
+        pending.insert("m2".into(), proposal).unwrap();
+
+        follow_threads(&conn, &pending, "acc1", &[]).unwrap();
+
+        assert_eq!(
+            get_assignment_info(&conn, "m2").unwrap().unwrap().0,
+            "proj1"
+        );
+        assert!(!pending.contains("m2").unwrap());
+    }
+
+    #[test]
+    fn test_follow_threads_leaves_the_excepted_mail_unclassified() {
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        insert_reply_pair(&conn);
+        let mut m3 = make_mail("m3", "acc1", "Re: Test", "2026-04-13T12:00:00");
+        m3.in_reply_to = Some("<m1@example.com>".into());
+        insert_mail(&conn, &m3);
+        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
+        let pending = crate::classifier::service::PendingClassifications::new();
+
+        follow_threads(&conn, &pending, "acc1", &["m2"]).unwrap();
+
+        assert!(get_assignment_info(&conn, "m2").unwrap().is_none());
+        assert_eq!(
+            get_assignment_info(&conn, "m3").unwrap().unwrap().0,
+            "proj1"
         );
     }
 

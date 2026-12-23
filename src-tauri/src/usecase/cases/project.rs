@@ -115,9 +115,13 @@ impl UseCase for SetProjectParentUseCase {
         Ok(Risk::Reversible)
     }
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        ctx.with_conn(|conn| {
-            projects::set_parent(conn, &input.project_id, input.parent_id.as_deref())
-        })
+        let project = ctx.with_conn(|conn| {
+            let project = projects::get_project(conn, &input.project_id)?;
+            projects::set_parent(conn, &input.project_id, input.parent_id.as_deref())?;
+            Ok(project)
+        })?;
+        super::follow_threads(ctx, &project.account_id);
+        Ok(())
     }
 }
 
@@ -162,7 +166,13 @@ impl UseCase for DeleteProjectUseCase {
         Ok(Risk::Sensitive)
     }
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        ctx.with_conn(|conn| projects::delete_project(conn, &input.project_id))
+        let project = ctx.with_conn(|conn| {
+            let project = projects::get_project(conn, &input.project_id)?;
+            projects::delete_project(conn, &input.project_id)?;
+            Ok(project)
+        })?;
+        super::follow_threads(ctx, &project.account_id);
+        Ok(())
     }
 }
 
@@ -185,11 +195,13 @@ impl UseCase for MergeProjectsUseCase {
         Ok(Risk::Sensitive)
     }
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
-        ctx.with_conn(|conn| {
+        let (moved, target) = ctx.with_conn(|conn| {
             let moved = projects::merge_projects(conn, &input.source_id, &input.target_id)?;
             crate::project_notes_sync::sync_after_merge(conn, &input.target_id);
-            Ok(moved)
-        })
+            Ok((moved, projects::get_project(conn, &input.target_id)?))
+        })?;
+        super::follow_threads(ctx, &target.account_id);
+        Ok(moved)
     }
 }
 
@@ -297,6 +309,78 @@ mod tests {
             .with_conn(|conn| Ok(projects::get_project(conn, "b")?.parent_id))
             .unwrap();
         assert_eq!(parent.as_deref(), Some("a"));
+    }
+
+    /// p1 の m1、p2 の返信 m2、未分類の返信 m3 があるスレッド（案件が割れていて追従しない）。
+    fn split_thread(conn: &rusqlite::Connection) -> Result<(), AppError> {
+        for id in ["p1", "p2"] {
+            projects::insert_project_with_id(conn, id, "acc1", id, None, None, None)?;
+        }
+        crate::test_helpers::insert_test_mail(conn, "m1", "件名");
+        crate::test_helpers::insert_reply(conn, "m2", "m1");
+        crate::test_helpers::insert_reply(conn, "m3", "m1");
+        crate::db::assignments::assign_mail(conn, "m1", "p1", "user", None)?;
+        crate::db::assignments::assign_mail(conn, "m2", "p2", "user", None)
+    }
+
+    #[tokio::test]
+    async fn test_removing_the_other_project_lets_the_thread_follow() {
+        for (name, input) in [
+            ("delete_project", json!({ "project_id": "p2" })),
+            (
+                "merge_projects",
+                json!({ "source_id": "p2", "target_id": "p1" }),
+            ),
+        ] {
+            let (db, pending, batches, locks) = build_states();
+            db.with_conn(split_thread).unwrap();
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+            let mut registry = Registry::new();
+            register_project_cases(&mut registry);
+
+            dispatch(&registry, name, input, &ctx).await.unwrap();
+
+            let followed = db
+                .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, "m3")))
+                .unwrap();
+            assert_eq!(followed.as_deref(), Some("p1"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_moving_out_of_an_archived_project_lets_the_thread_follow() {
+        // アーカイブ済みの案件の下にある間は、返信を追従させない
+        let (db, pending, batches, locks) = build_states();
+        db.with_conn(|conn| {
+            crate::test_helpers::insert_archived_subtree(conn);
+            let mut reply = crate::test_helpers::make_mail(
+                "reply",
+                "<reply@ex.com>",
+                "Re: unmarked",
+                "2026-07-19T10:00:00",
+            );
+            reply.in_reply_to = Some("<unmarked@ex.com>".into());
+            crate::db::mails::insert_mail(conn, &reply)?;
+            Ok(())
+        })
+        .unwrap();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+
+        SetProjectParentUseCase
+            .run(
+                SetProjectParentInput {
+                    project_id: "unmarked".into(),
+                    parent_id: None,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        let followed = db
+            .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, "reply")))
+            .unwrap();
+        assert_eq!(followed.as_deref(), Some("unmarked"));
     }
 
     #[tokio::test]
