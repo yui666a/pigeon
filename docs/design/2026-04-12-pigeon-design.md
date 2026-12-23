@@ -107,14 +107,19 @@ CREATE TABLE mails (
     to_addr      TEXT NOT NULL,
     cc_addr      TEXT,
     subject      TEXT NOT NULL,
-    body_text    TEXT,
-    body_html    TEXT,
     date         DATETIME NOT NULL,  -- UTC の 'YYYY-MM-DDTHH:MM:SSZ' 固定（文字列順 = 時系列順。元のオフセットは保存しない）
     has_attachments BOOLEAN DEFAULT FALSE,
     raw_size     INTEGER,
     uid          INTEGER NOT NULL,
     flags        TEXT,
     fetched_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- メール本文（mails の行に置くと、本文を読まないクエリも本文をたどる。ADR 0006 決定 5）
+CREATE TABLE mail_bodies (
+    mail_id   TEXT PRIMARY KEY REFERENCES mails(id) ON DELETE CASCADE,
+    body_text TEXT,
+    body_html TEXT
 );
 
 -- 添付ファイル
@@ -184,7 +189,7 @@ CREATE TABLE settings (
 
 - `mails.in_reply_to` と `mails.references` でスレッドを構築（RFC 2822準拠）
 - `credentials` はOSキーチェーンで保護（SQLiteに平文保存しない）
-- `fts_mails` はメール保存時にトリガーで自動同期
+- `fts_mails` はメール保存時にアプリ側で同期する（索引には正規化した文字列を入れるため、SQL のトリガーでは作れない）
 - `settings` テーブルでLLMプロバイダ、初回同期期間等をユーザーが設定可能
 
 ---
