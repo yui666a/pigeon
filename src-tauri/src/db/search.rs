@@ -1,4 +1,4 @@
-use crate::db::mails::{row_to_mail, MAIL_COLUMNS_PREFIXED, MAIL_COLUMN_COUNT};
+use crate::db::mails::{row_to_mail, MAIL_BODY_JOIN, MAIL_COLUMNS_PREFIXED, MAIL_COLUMN_COUNT};
 use crate::db::projects::scope_predicate;
 use crate::error::AppError;
 use crate::models::mail::SearchResult;
@@ -89,6 +89,7 @@ pub fn search_mails(
         "SELECT {}, p.id, p.name
          FROM fts_mails fts
          JOIN mails m ON fts.mail_id = m.id
+         {MAIL_BODY_JOIN}
          LEFT JOIN mail_project_assignments mpa ON m.id = mpa.mail_id
          LEFT JOIN projects p ON mpa.project_id = p.id
          WHERE {}

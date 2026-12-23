@@ -33,7 +33,8 @@ pub fn mails_without_chunks(
     limit: u32,
 ) -> Result<Vec<(String, String, Option<String>)>, AppError> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.subject, m.body_text FROM mails m
+        "SELECT m.id, m.subject, b.body_text FROM mails m
+         LEFT JOIN mail_bodies b ON b.mail_id = m.id
          WHERE NOT EXISTS (SELECT 1 FROM mail_chunks c WHERE c.mail_id = m.id)
          ORDER BY m.date DESC
          LIMIT ?1",

@@ -111,7 +111,7 @@ pub fn delete_account(conn: &Connection, id: &str) -> Result<Vec<String>, AppErr
     // 中途半端な状態を残さない）。
     // V1のmailsテーブルにはON DELETE CASCADEがないため、先に手動で削除する。
     // それ以外の関連は FK の CASCADE で消える:
-    //   mails → mail_project_assignments / correction_log / attachments / follow_exclusions
+    //   mails → mail_bodies / mail_project_assignments / correction_log / attachments / follow_exclusions
     //   accounts → projects / drafts、projects → project_directories → project_files 等
     //   fts_mails は db::fts::remove_account_mails で先に削除する（v17 でトリガー廃止）
     let tx = conn.unchecked_transaction()?;

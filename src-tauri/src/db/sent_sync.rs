@@ -8,7 +8,9 @@
 //! 純粋な永続化 CRUD（insert/select/delete）は `db::mails` に置き、本モジュールは
 //! 「どの行を残すか・いつスキップするか」という業務判断を担う。
 
-use crate::db::mails::{delete_mail, get_mail_id_by_message_id, insert_mail, MAIL_COLUMNS};
+use crate::db::mails::{
+    delete_mail, get_mail_id_by_message_id, insert_body_and_index, insert_mail, MAIL_COLUMNS,
+};
 use crate::error::AppError;
 use crate::models::mail::Mail;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -35,9 +37,9 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
     conn.execute(
         &format!(
             "INSERT INTO mails ({})
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                     (SELECT COALESCE(MAX(uid), 0) + 1 FROM mails WHERE account_id = ?2 AND folder = ?3),
-                    ?16, ?17, ?18, ?19, 0, 0",
+                    ?14, ?15, ?16, ?17, 0, 0",
             *MAIL_COLUMNS
         ),
         params![
@@ -51,8 +53,6 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
             mail.to_addr,
             mail.cc_addr,
             mail.subject,
-            mail.body_text,
-            mail.body_html,
             mail.date,
             mail.has_attachments,
             mail.raw_size,
@@ -70,7 +70,7 @@ fn insert_sent_mail_with_next_uid_inner(conn: &Connection, mail: &Mail) -> Resul
     // v17 でトリガー廃止後は明示同期が必須（db::fts 冒頭コメント参照）。
     // uid はここで初めて採番されるが fts_mails には格納しないため、
     // 呼び出し側の `mail`（uid 確定前の値）をそのまま渡してよい。
-    crate::db::fts::index_mail(conn, mail)?;
+    insert_body_and_index(conn, mail)?;
     Ok(uid)
 }
 

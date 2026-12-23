@@ -1,4 +1,4 @@
-use crate::db::mails::{self, row_to_mail, MAIL_COLUMNS_PREFIXED};
+use crate::db::mails::{self, row_to_mail, MAIL_BODY_JOIN, MAIL_COLUMNS_PREFIXED};
 use crate::db::related_projects::{member_mail_ids_sql, numbered_placeholders};
 use crate::error::AppError;
 use crate::models::mail::Mail;
@@ -120,7 +120,8 @@ pub fn get_unclassified_mails_by_ids(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {} FROM mails m WHERE m.id IN ({placeholders}) ORDER BY m.date DESC",
+        "SELECT {} FROM mails m {MAIL_BODY_JOIN}
+         WHERE m.id IN ({placeholders}) ORDER BY m.date DESC",
         *MAIL_COLUMNS_PREFIXED
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -135,10 +136,11 @@ pub fn get_unclassified_mails_by_ids(
 /// 本文込みの全件を返す。AI 要約は案件の全メールを入力にするため上限を持たない。
 /// 一覧表示には `mails::get_thread_page_by_project` を使うこと（ADR 0006 決定5）。
 pub fn get_mails_by_project(conn: &Connection, project_id: &str) -> Result<Vec<Mail>, AppError> {
-    // 割り当て注釈（assigned_by / confidence）は MAIL_COLUMNS の直後に並べ、
+    // 割り当て注釈（assigned_by / confidence）は MAIL_COLUMNS_PREFIXED の直後に並べ、
     // row_to_mail_with_assignment がオフセットで読む
     let mut stmt = conn.prepare(&format!(
         "SELECT {}, mpa.assigned_by, mpa.confidence, mpa.project_id FROM mails m
+         {MAIL_BODY_JOIN}
          LEFT JOIN mail_project_assignments mpa ON mpa.mail_id = m.id
          WHERE m.id IN ({})
          ORDER BY m.date DESC",
