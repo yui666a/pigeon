@@ -291,21 +291,25 @@ mod tests {
         })
         .unwrap();
         let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
-        let input = GetUnclassifiedThreadsInput {
-            account_id: "acc1".into(),
-            limit: None,
-            offset: None,
-        };
+        let mut registry = Registry::new();
+        register_classify_cases(&mut registry);
 
-        let page = GetUnclassifiedThreadsUseCase
-            .run(input, &ctx)
-            .await
-            .unwrap();
+        // dispatch は Read の use case を読み取り専用の接続で実行する。書き込めばエラーになる
+        let page = crate::usecase::dispatch(
+            &registry,
+            "get_unclassified_threads",
+            serde_json::json!({ "account_id": "acc1" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
 
-        let listed: Vec<&str> = page
-            .threads
+        let listed: Vec<&str> = page["threads"]
+            .as_array()
+            .unwrap()
             .iter()
-            .flat_map(|t| t.mails.iter().map(|m| m.id.as_str()))
+            .flat_map(|t| t["mails"].as_array().unwrap())
+            .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert_eq!(listed, ["m2"]);
         let followed = db
