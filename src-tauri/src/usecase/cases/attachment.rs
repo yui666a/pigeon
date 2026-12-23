@@ -110,7 +110,6 @@ pub fn register_attachment_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use serde_json::{json, Value};
 
@@ -155,7 +154,7 @@ mod tests {
         if let Some(dir) = cache {
             cache_attachments(&conn, dir, "m1", MULTIPART_EMAIL).expect("cache");
         }
-        let db = DbState(Mutex::new(conn));
+        let db = DbState::new(conn);
         let store = SecureStoreState::lazy(|| Err(AppError::Stronghold("closed".into())));
         let (pending, batches, locks) = (
             PendingClassifications::new(),

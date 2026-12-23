@@ -34,7 +34,6 @@ use state::EmbeddingRunGuard;
 use state::IdleWatchers;
 use state::SecureStoreState;
 use state::SyncLocks;
-use std::sync::Mutex;
 
 /// Tauri のイベントとして進捗を発行する ProgressSink。GUI driver 用。
 pub struct TauriProgressSink {
@@ -80,8 +79,11 @@ pub fn run() {
         }
     };
 
-    let conn = match bootstrap::open_db(&data_dir) {
-        Ok(conn) => conn,
+    let db = match bootstrap::open_db(&data_dir).and_then(|writer| {
+        let reader = bootstrap::open_read_conn(&data_dir)?;
+        Ok(DbState::with_reader(writer, reader))
+    }) {
+        Ok(db) => db,
         Err(e) => {
             eprintln!("error: failed to open database: {e}");
             std::process::exit(1);
@@ -128,7 +130,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(registry)
-        .manage(DbState(Mutex::new(conn)))
+        .manage(db)
         .manage(secure_store_state)
         .manage(OAuthStateStore::new())
         .manage(state::ApprovedAttachments::new())

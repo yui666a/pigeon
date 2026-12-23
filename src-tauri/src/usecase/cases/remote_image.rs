@@ -264,7 +264,7 @@ mod tests {
         use crate::state::{DbState, SyncLocks};
         use crate::usecase::{dispatch, InMemoryAuditSink};
 
-        let db = DbState(std::sync::Mutex::new(crate::test_helpers::setup_db()));
+        let db = DbState::new(crate::test_helpers::setup_db());
         let (pending, batches, locks) = (
             PendingClassifications::new(),
             ClassifyBatches::new(),

@@ -80,7 +80,6 @@ impl<T: UseCase> ErasedUseCase for T {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -146,7 +145,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),

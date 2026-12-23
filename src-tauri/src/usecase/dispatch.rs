@@ -50,13 +50,15 @@ pub async fn dispatch(
         }
     }
 
-    if risk != Risk::Read {
-        let entry = AuditEntry::new(name, risk, ctx.driver(), &input);
-        ctx.with_conn(|conn| {
-            ctx.audit().record(conn, &entry);
-            Ok(())
-        })?;
+    if risk == Risk::Read {
+        return uc.run_json(input, &ctx.for_read()).await;
     }
+
+    let entry = AuditEntry::new(name, risk, ctx.driver(), &input);
+    ctx.with_conn(|conn| {
+        ctx.audit().record(conn, &entry);
+        Ok(())
+    })?;
 
     uc.run_json(input, ctx).await
 }
@@ -64,7 +66,7 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -134,7 +136,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),
@@ -224,6 +226,60 @@ mod tests {
             .expect("read use case should dispatch");
         assert_eq!(out, json!({ "echoed": "hi" }));
         assert!(sink.entries().is_empty(), "Read は監査対象外");
+    }
+
+    /// DB に書き込む use case（Risk は構築時指定）。
+    struct WriteUseCase(Risk);
+    #[async_trait::async_trait]
+    impl UseCase for WriteUseCase {
+        type Input = NoInput;
+        type Output = NoOutput;
+        fn name(&self) -> &'static str {
+            "write"
+        }
+        fn risk(&self, _input: &Self::Input, _ctx: &Ctx) -> Result<Risk, AppError> {
+            Ok(self.0)
+        }
+        async fn run(&self, _input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
+            ctx.with_conn(|conn| {
+                conn.execute("UPDATE accounts SET name = 'renamed' WHERE id = 'acc1'", [])?;
+                Ok(NoOutput {})
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_use_case_runs_on_a_read_only_connection() {
+        let (db, pending, batches, locks) = build_states();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+        let mut reg = Registry::new();
+        reg.register(WriteUseCase(Risk::Read));
+
+        let result = dispatch(&reg, "write", json!({}), &ctx).await;
+
+        assert!(result.is_err(), "Read の use case は書き込めない");
+        let name: String = db
+            .with_conn(|conn| {
+                Ok(
+                    conn.query_row("SELECT name FROM accounts WHERE id = 'acc1'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(name, "Test");
+    }
+
+    #[tokio::test]
+    async fn test_writing_use_case_runs_on_the_writable_connection() {
+        let (db, pending, batches, locks) = build_states();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+        let mut reg = Registry::new();
+        reg.register(WriteUseCase(Risk::Reversible));
+
+        dispatch(&reg, "write", json!({}), &ctx)
+            .await
+            .expect("Reversible の use case は書き込める");
     }
 
     #[tokio::test]

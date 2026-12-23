@@ -12,7 +12,7 @@
 //! `SqliteMailRepository` は既存の自由関数（`db::mails` / `db::sent_sync`）へ
 //! 委譲するだけで、SQL は一切持たない。
 //!
-//! ライフタイム設計: 接続は `DbState(Mutex<Connection>)` が所有し、ロックは
+//! ライフタイム設計: 接続は `DbState` が所有し、ロックは
 //! `with_conn` クロージャのスコープに閉じる。そのためリポジトリは接続を
 //! 所有せず `&Connection` を借用し、クロージャ内で都度構築する
 //! （`SqliteMailRepository::new(conn)`）。await を跨いで保持しない。

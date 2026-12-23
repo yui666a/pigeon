@@ -235,8 +235,6 @@ mod tests {
     /// メールを返す tool は、どれも本文の続き・HTML・宛先を返さない（ADR 0002）。
     #[tokio::test]
     async fn test_mail_tools_return_only_what_adr_0002_allows() {
-        use std::sync::Mutex;
-
         use crate::classifier::service::{ClassifyBatches, PendingClassifications};
         use crate::context::Ctx;
         use crate::db::{assignments, mails, projects};
@@ -257,7 +255,7 @@ mod tests {
         }
         assignments::assign_mail(&conn, "assigned", "p1", "user", None).expect("assign");
 
-        let db = DbState(Mutex::new(conn));
+        let db = DbState::new(conn);
         let (pending, batches, locks) = (
             PendingClassifications::new(),
             ClassifyBatches::new(),
@@ -303,8 +301,6 @@ mod tests {
     /// `instructions` で案内する手順が、承認を求められずに通る。
     #[tokio::test]
     async fn test_proposed_mail_can_be_filed_without_the_app() {
-        use std::sync::Mutex;
-
         use crate::classifier::service::{ClassifyBatches, PendingClassifications};
         use crate::context::Ctx;
         use crate::state::{DbState, SyncLocks};
@@ -312,7 +308,7 @@ mod tests {
 
         let conn = setup_db();
         insert_test_mail(&conn, "m1", "件名");
-        let db = DbState(Mutex::new(conn));
+        let db = DbState::new(conn);
         let (pending, batches, locks) = (
             PendingClassifications::new(),
             ClassifyBatches::new(),

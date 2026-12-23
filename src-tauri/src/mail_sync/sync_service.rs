@@ -520,7 +520,7 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'boom'); END;",
             )
             .unwrap();
-            let state = DbState(std::sync::Mutex::new(conn));
+            let state = DbState::new(conn);
             let cache = tempfile::tempdir().unwrap();
             for id in ["local", "dup"] {
                 std::fs::create_dir_all(cache.path().join(id)).unwrap();

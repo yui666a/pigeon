@@ -111,7 +111,7 @@ mod tests {
     use crate::usecase::{AuditEntry, Driver, Risk};
 
     fn db() -> DbState {
-        DbState(std::sync::Mutex::new(setup_db()))
+        DbState::new(setup_db())
     }
 
     /// acc1（setup_db のアカウント）のパスワードだけが入った SecureStore。

@@ -130,7 +130,6 @@ mod tests {
     use crate::state::{DbState, SyncLocks};
     use crate::usecase::{dispatch, AuditEntry, InMemoryAuditSink};
     use serde_json::json;
-    use std::sync::Mutex;
 
     fn make_request() -> SaveDraftRequest {
         SaveDraftRequest {
@@ -270,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_drafts_leave_no_content_in_the_audit() {
-        let db = DbState(Mutex::new(crate::test_helpers::setup_db()));
+        let db = DbState::new(crate::test_helpers::setup_db());
         // 画面が送る形（件名のキーは subject）から始める
         let req: SaveDraftRequest = serde_json::from_value(json!({
             "account_id": "acc1",

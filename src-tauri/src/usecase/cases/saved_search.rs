@@ -93,7 +93,6 @@ mod tests {
     use crate::test_helpers::setup_db;
     use crate::usecase::{dispatch, AuditEntry, InMemoryAuditSink};
     use serde_json::json;
-    use std::sync::Mutex;
 
     /// 画面からの実行と同じくバスを通し、監査の記録と結果を返す。
     async fn dispatch_from_ui(
@@ -116,7 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_rename_and_delete_through_the_bus() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let names = || {
             db.with_conn(saved_searches::list_saved_searches)
                 .unwrap()
