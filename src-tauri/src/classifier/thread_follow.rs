@@ -35,7 +35,7 @@ use crate::threading::{Correspondents, ThreadMailMeta};
 /// 戻り値は追従割り当てしたメールIDの一覧。呼び出し側が保留中の分類提案
 /// （`PendingClassifications`）の掃除などの後処理に使う。
 ///
-/// 結果が変わるのはメールの取り込みと割り当ての変更の後だけなので、その契機で
+/// 結果が変わるのはメールの取り込みと、割り当てか案件の構成の変更の後だけなので、その契機で
 /// `follow_threads` から呼ぶ。一覧の取得では呼ばない（取得のたびに全メールを走査し、
 /// 書き込みロックを取ることになる）。
 pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<String>, AppError> {

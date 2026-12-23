@@ -185,7 +185,7 @@ pub struct GetUnclassifiedThreadsInput {
 
 /// 未分類メールをスレッド単位で1ページ分返す。
 ///
-/// スレッド追従はここでは行わない。メールの取り込みと割り当ての変更の後に済んでいる
+/// スレッド追従はここでは行わない。メールの取り込みと、割り当てか案件の構成の変更の後に済んでいる
 /// （`usecase::cases::follow_threads`）。
 pub struct GetUnclassifiedThreadsUseCase;
 
@@ -264,16 +264,29 @@ mod tests {
     }
 
     /// 一覧の取得は読み取りだけで、スレッド追従の割り当てを書き込まない
-    #[test]
-    fn test_unclassified_page_does_not_follow_threads() {
-        let conn = setup_db();
-        crate::test_helpers::insert_test_mail(&conn, "m1", "件名");
-        crate::test_helpers::insert_reply(&conn, "m2", "m1");
-        crate::db::projects::insert_project_with_id(&conn, "p1", "acc1", "Proj", None, None, None)
-            .unwrap();
-        assignments::assign_mail(&conn, "m1", "p1", "user", Some(1.0)).unwrap();
+    #[tokio::test]
+    async fn test_unclassified_threads_does_not_follow_threads() {
+        let (db, pending, batches, sync_locks) = build_states();
+        db.with_conn(|conn| {
+            crate::test_helpers::insert_test_mail(conn, "m1", "件名");
+            crate::test_helpers::insert_reply(conn, "m2", "m1");
+            crate::db::projects::insert_project_with_id(
+                conn, "p1", "acc1", "Proj", None, None, None,
+            )?;
+            assignments::assign_mail(conn, "m1", "p1", "user", Some(1.0))
+        })
+        .unwrap();
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &sync_locks);
+        let input = GetUnclassifiedThreadsInput {
+            account_id: "acc1".into(),
+            limit: None,
+            offset: None,
+        };
 
-        let page = get_unclassified_thread_page(&conn, "acc1", 200, 0).unwrap();
+        let page = GetUnclassifiedThreadsUseCase
+            .run(input, &ctx)
+            .await
+            .unwrap();
 
         let listed: Vec<&str> = page
             .threads
@@ -281,7 +294,10 @@ mod tests {
             .flat_map(|t| t.mails.iter().map(|m| m.id.as_str()))
             .collect();
         assert_eq!(listed, ["m2"]);
-        assert_eq!(crate::test_helpers::assigned_project(&conn, "m2"), None);
+        let followed = db
+            .with_conn(|conn| Ok(crate::test_helpers::assigned_project(conn, "m2")))
+            .unwrap();
+        assert_eq!(followed, None);
     }
 
     /// 未分類一覧もスレッド単位で切る（ADR 0006 決定5）。
