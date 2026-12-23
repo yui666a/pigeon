@@ -60,11 +60,26 @@ impl UseCase for SyncAccountUseCase {
             },
         )
         .await;
-        // 失敗でも省かないのは、失敗の前のバッチが取り込み済みでありうるため
-        if !matches!(imported, Ok(0)) {
-            super::follow_threads(ctx, account_id);
-        }
+        release_then_follow(running, &imported, || {
+            super::follow_threads(ctx, account_id)
+        });
         imported
+    }
+}
+
+/// 同期のロックを手放してから、取り込みがあればスレッド追従する。
+///
+/// ロックを持ったまま追従しないのは、その間に届いた新着の同期要求が再実行待ちに
+/// 記録され、ロックの解放とともに消えて取り込まれないため。失敗でも追従を省かないのは、
+/// 失敗の前のバッチが取り込み済みでありうるため。
+fn release_then_follow(
+    running: SyncLockGuard<'_>,
+    imported: &Result<u32, AppError>,
+    follow: impl FnOnce(),
+) {
+    drop(running);
+    if !matches!(imported, Ok(0)) {
+        follow();
     }
 }
 
@@ -275,6 +290,27 @@ mod tests {
             .expect("run");
         assert_eq!(out, 0);
         assert_eq!(running.take_rerun(), Some(true));
+    }
+
+    #[test]
+    fn test_sync_lock_is_released_before_following_threads() {
+        // 追従の間に届いた新着の同期要求は、保持者のもう 1 周が取り込まない。
+        // ロックを持ったままだと、要求が解放とともに消えて誰も同期しない
+        let locks = SyncLocks::new();
+        for (imported, follows) in [
+            (Ok(3), true),
+            (Err(AppError::Imap("切断".into())), true),
+            (Ok(0), false),
+        ] {
+            let running = locks.try_begin("acc1").expect("begin");
+            let mut could_sync = None;
+
+            release_then_follow(running, &imported, || {
+                could_sync = Some(locks.begin_or_request_rerun("acc1", true).is_some());
+            });
+
+            assert_eq!(could_sync, follows.then_some(true), "{imported:?}");
+        }
     }
 
     #[tokio::test]
