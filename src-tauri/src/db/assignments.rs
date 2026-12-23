@@ -257,30 +257,45 @@ pub fn insert_correction(
     Ok(())
 }
 
+/// 1 つの行き先が訂正例の中で占めてよい件数。
+const MAX_CORRECTIONS_PER_DESTINATION: u32 = 3;
+
 /// Get recent corrections for an account (used as few-shot examples in LLM prompts).
 /// Returns the last `limit` corrections with mail subjects and path snapshots.
+/// 行き先（`to_path`）ごとに新しい順で `MAX_CORRECTIONS_PER_DESTINATION` 件までに絞る。
 pub fn get_recent_corrections(
     conn: &Connection,
     account_id: &str,
     limit: u32,
 ) -> Result<Vec<crate::models::classifier::CorrectionEntry>, AppError> {
     // projects への JOIN はしない: 参照先が削除された訂正もスナップショットで返す
+    // 未分類からの一括割り当てを記録から外す形にはしない: 手で割り当てた事例も
+    // 分類の手がかりであり、絞るのは例として渡すときだけでよい
     let mut stmt = conn.prepare(
-        "SELECT m.subject, cl.from_path, cl.to_path
-         FROM correction_log cl
-         JOIN mails m ON cl.mail_id = m.id
-         WHERE m.account_id = ?1
-         ORDER BY cl.corrected_at DESC, cl.id DESC
+        "SELECT subject, from_path, to_path FROM (
+             SELECT m.subject, cl.from_path, cl.to_path, cl.corrected_at, cl.id,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY cl.to_path ORDER BY cl.corrected_at DESC, cl.id DESC
+                    ) AS nth
+             FROM correction_log cl
+             JOIN mails m ON cl.mail_id = m.id
+             WHERE m.account_id = ?1
+         )
+         WHERE nth <= ?3
+         ORDER BY corrected_at DESC, id DESC
          LIMIT ?2",
     )?;
     let corrections = stmt
-        .query_map(params![account_id, limit], |row| {
-            Ok(crate::models::classifier::CorrectionEntry {
-                mail_subject: row.get(0)?,
-                from_path: row.get(1)?,
-                to_path: row.get(2)?,
-            })
-        })?
+        .query_map(
+            params![account_id, limit, MAX_CORRECTIONS_PER_DESTINATION],
+            |row| {
+                Ok(crate::models::classifier::CorrectionEntry {
+                    mail_subject: row.get(0)?,
+                    from_path: row.get(1)?,
+                    to_path: row.get(2)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(corrections)
 }
@@ -791,6 +806,38 @@ mod tests {
         assert_eq!(corrections.len(), 3);
         // Most recent first
         assert_eq!(corrections[0].mail_subject, "Subject 4");
+    }
+
+    /// 同じ案件へまとめて割り当てた直後でも、ほかの案件への訂正が例から押し出されない
+    #[test]
+    fn test_corrections_keep_other_destinations_after_a_bulk_move() {
+        let conn = setup_db();
+        create_project(&conn, "proj1", "acc1", "Project Alpha");
+        create_project(&conn, "proj2", "acc1", "Project Beta");
+
+        let old = make_mail("old", "acc1", "Old subject", "2026-04-13T09:00:00");
+        insert_mail(&conn, &old);
+        insert_correction(&conn, "old", None, None, "proj1", "Project Alpha").unwrap();
+        for i in 0..5 {
+            let id = format!("bulk{i}");
+            insert_mail(
+                &conn,
+                &make_mail(&id, "acc1", &format!("Bulk {i}"), "2026-04-13T10:00:00"),
+            );
+            insert_correction(&conn, &id, None, None, "proj2", "Project Beta").unwrap();
+        }
+
+        let corrections = get_recent_corrections(&conn, "acc1", 4).unwrap();
+
+        let to_beta = corrections
+            .iter()
+            .filter(|c| c.to_path == "Project Beta")
+            .count();
+        assert_eq!(to_beta, 3, "1 つの行き先が占めるのは 3 件まで");
+        assert!(
+            corrections.iter().any(|c| c.to_path == "Project Alpha"),
+            "古い訂正も、行き先が違えば例に残る"
+        );
     }
 
     // --- トランザクション境界（B-2: assignment 更新と correction_log の原子性） ---
