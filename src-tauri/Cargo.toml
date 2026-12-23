@@ -65,7 +65,7 @@ dotenvy = "0.15"
 async-trait = "0.1"
 gcp_auth = "0.12.7"
 # OAuth id_token の JWKS 署名検証（RS256）
-jsonwebtoken = "9"
+jsonwebtoken = "10"
 unicode-normalization = "0.1"
 sqlite-vec = "0.1.9"
 zerocopy = "0.8"
