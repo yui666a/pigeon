@@ -264,7 +264,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),

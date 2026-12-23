@@ -69,7 +69,6 @@ pub fn register_related_project_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use serde_json::{json, Value};
 
@@ -101,7 +100,7 @@ mod tests {
             projects::insert_project_with_id(&conn, id, "acc1", id, None, None, None).unwrap();
         }
         assignments::assign_mail(&conn, "m1", "a", "user", None).unwrap();
-        let db = DbState(Mutex::new(conn));
+        let db = DbState::new(conn);
 
         assert_eq!(
             call(&db, "add_related_project", "b").await,

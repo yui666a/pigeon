@@ -142,7 +142,7 @@ fn stop_until_reauth(app: &AppHandle, account_id: &str) -> SessionOutcome {
 async fn run_watch_session(app: &AppHandle, account_id: &str) -> SessionOutcome {
     let account = {
         let db = app.state::<DbState>();
-        let conn = match db.0.lock() {
+        let conn = match db.writer().lock() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[warn] idle: DB lock poisoned ({}), stopping watch", e);

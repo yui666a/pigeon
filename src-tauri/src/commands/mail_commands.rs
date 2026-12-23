@@ -1,6 +1,7 @@
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+use crate::commands::blocking::run_blocking;
 use crate::commands::bus;
 use crate::context::Ctx;
 use crate::usecase::cases::sync::BackfillOutcome;
@@ -203,12 +204,16 @@ pub async fn get_unread_counts(
 /// デスクトップ通知の件名プレビュー用に、直近の未読メール件名を返す
 /// （2026-07-12-desktop-notification-design.md「v2: 通知の強化」）。
 #[tauri::command]
-pub fn get_recent_unread_subjects(
-    state: State<DbState>,
+pub async fn get_recent_unread_subjects(
+    app: AppHandle,
     account_id: String,
     limit: u32,
 ) -> Result<Vec<String>, AppError> {
-    state.with_conn(|conn| mails::get_recent_unread_subjects(conn, &account_id, limit))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| mails::get_recent_unread_subjects(conn, &account_id, limit))
+    })
+    .await
 }
 
 // dispatch 経由の command は State 6 個の注入で既に上限に達しており、

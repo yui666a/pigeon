@@ -31,6 +31,8 @@ pub struct Ctx<'a> {
     progress: Option<&'a dyn ProgressSink>,
     /// None なら DenyConfirmer（confirmer() 参照）。確認を取れる driver だけが設定する。
     confirmer: Option<&'a dyn Confirmer>,
+    /// Risk が Read の use case の実行中。DB は読み取り専用の接続で引く。
+    read_only: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -54,6 +56,7 @@ impl<'a> Ctx<'a> {
             audit: None,
             progress: None,
             confirmer: None,
+            read_only: false,
         }
     }
 
@@ -81,6 +84,7 @@ impl<'a> Ctx<'a> {
             audit: None,
             progress: None,
             confirmer: None,
+            read_only: false,
         }
     }
 
@@ -124,6 +128,7 @@ impl<'a> Ctx<'a> {
             audit: None,
             progress: None,
             confirmer: None,
+            read_only: false,
         }
     }
 
@@ -140,20 +145,43 @@ impl<'a> Ctx<'a> {
         self
     }
 
+    /// Risk が Read の use case を実行するための Ctx。DB は読み取り専用の接続で引き、
+    /// 同期や分類の書き込みが進行中でも待たない。書き込もうとするとエラーになる。
+    pub fn for_read(&self) -> Self {
+        Self {
+            read_only: true,
+            ..*self
+        }
+    }
+
+    /// Risk が Read の use case の実行中か。
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// DB 接続を借りてクロージャを実行する（`DbState::with_conn` へ委譲）。
     /// クロージャ内で await を挟まないこと（ロック保持のため）。
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
+        if self.read_only {
+            return self.db.with_read_conn(f);
+        }
         self.db.with_conn(f)
     }
 
-    /// `with_conn` の可変版。
+    /// `with_conn` の可変版。読み取り専用の Ctx では使えない（書き込み用の接続を
+    /// 渡すと、Read の use case が書き込みを待たないという前提が崩れるため）。
     pub fn with_conn_mut<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
+        if self.read_only {
+            return Err(AppError::Validation(
+                "a read-only use case cannot take a writable connection".into(),
+            ));
+        }
         self.db.with_conn_mut(f)
     }
 
@@ -250,14 +278,13 @@ impl<'a> Ctx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use super::*;
     use crate::test_helpers::setup_db;
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),

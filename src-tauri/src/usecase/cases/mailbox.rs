@@ -497,7 +497,6 @@ pub fn register_mailbox_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use super::*;
     use crate::classifier::service::{ClassifyBatches, PendingClassifications};
@@ -506,7 +505,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),
@@ -1024,7 +1023,7 @@ mod tests {
 
     /// acc1 と acc2 に、それぞれ別の IMAP サーバーと INBOX のメール（m1 / m2）を用意する。
     fn two_accounts() -> (DbState, SecureStore, [FakeImapServer; 2]) {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let store = test_secure_store();
         let servers = [FakeImapServer::start(), FakeImapServer::start()];
         db.with_conn(|conn| {

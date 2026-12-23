@@ -1,6 +1,7 @@
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::classifier::service::{ClassifyBatches, PendingClassifications};
+use crate::commands::blocking::run_blocking;
 use crate::context::Ctx;
 use crate::db::projects;
 use crate::error::AppError;
@@ -65,11 +66,15 @@ pub async fn get_projects(
 /// `get_projects` + 案件ごとの `get_project_directory` だと案件数ぶんの IPC 往復に
 /// なるため、1 クエリ・1 往復に集約する。
 #[tauri::command]
-pub fn get_projects_with_directories(
-    state: State<DbState>,
+pub async fn get_projects_with_directories(
+    app: AppHandle,
     account_id: String,
 ) -> Result<Vec<ProjectWithDirectory>, AppError> {
-    state.with_conn(|conn| projects::list_projects_with_directories(conn, &account_id))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| projects::list_projects_with_directories(conn, &account_id))
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
@@ -188,11 +193,15 @@ pub async fn merge_projects(
 /// 各エントリの定義元ノードが明示されるので、クラウド送信可否は呼び出し側が
 /// 定義元ノードの `allow_cloud_context` に従って個別判定する（ルールの合成はしない）。
 #[tauri::command]
-pub fn get_effective_context(
-    state: State<DbState>,
+pub async fn get_effective_context(
+    app: AppHandle,
     project_id: String,
 ) -> Result<Vec<projects::EffectiveContextEntry>, AppError> {
-    state.with_conn(|conn| projects::build_effective_context(conn, &project_id))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| projects::build_effective_context(conn, &project_id))
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -203,20 +212,23 @@ pub struct DeleteImpact {
 
 /// 削除確認ダイアログ用: サブツリーの案件数とメール件数を返す（Read 系・直呼び）。
 #[tauri::command]
-pub fn get_project_delete_impact(
-    state: State<DbState>,
+pub async fn get_project_delete_impact(
+    app: AppHandle,
     project_id: String,
 ) -> Result<DeleteImpact, AppError> {
-    state.with_conn(|conn| {
-        let ids = projects::subtree_ids(conn, &project_id)?;
-        if ids.is_empty() {
-            return Err(AppError::ProjectNotFound(project_id.clone()));
-        }
-        Ok(DeleteImpact {
-            projects: ids.len() as u32,
-            mails: projects::count_subtree_mails(conn, &project_id)?,
+    run_blocking(app, move |app| {
+        app.state::<DbState>().with_conn(|conn| {
+            let ids = projects::subtree_ids(conn, &project_id)?;
+            if ids.is_empty() {
+                return Err(AppError::ProjectNotFound(project_id.clone()));
+            }
+            Ok(DeleteImpact {
+                projects: ids.len() as u32,
+                mails: projects::count_subtree_mails(conn, &project_id)?,
+            })
         })
     })
+    .await
 }
 
 #[cfg(test)]

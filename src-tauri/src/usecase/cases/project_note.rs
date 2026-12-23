@@ -225,7 +225,6 @@ mod tests {
     use crate::test_helpers::setup_db;
     use crate::usecase::{dispatch, AuditEntry, InMemoryAuditSink};
     use serde_json::json;
-    use std::sync::Mutex;
 
     fn create_project(conn: &Connection) {
         conn.execute(
@@ -323,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_saving_notes_leaves_only_their_length_in_the_audit() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         db.with_conn(|conn| {
             create_project(conn);
             Ok(())
@@ -356,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_restore_error_reaches_the_caller_unchanged() {
-        let db = DbState(Mutex::new(setup_db()));
+        let db = DbState::new(setup_db());
         let (out, audit) = dispatch_from_ui(
             &db,
             "restore_project_note_ai",

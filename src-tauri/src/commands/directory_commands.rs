@@ -2,6 +2,7 @@ use serde_json::json;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::commands::blocking::run_blocking;
 use crate::commands::bus;
 use crate::db::{cloud_rules, directories, project_contexts, project_files};
 use crate::error::AppError;
@@ -58,11 +59,15 @@ pub async fn unlink_project_directory(app: AppHandle, project_id: String) -> Res
 }
 
 #[tauri::command]
-pub fn get_project_directory(
-    db: State<DbState>,
+pub async fn get_project_directory(
+    app: AppHandle,
     project_id: String,
 ) -> Result<Option<ProjectDirectory>, AppError> {
-    db.with_conn(|conn| directories::get_directory_by_project(conn, &project_id))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| directories::get_directory_by_project(conn, &project_id))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -75,11 +80,15 @@ pub async fn rescan_project_directory(
 }
 
 #[tauri::command]
-pub fn list_project_files(
-    db: State<DbState>,
+pub async fn list_project_files(
+    app: AppHandle,
     directory_id: String,
 ) -> Result<Vec<ProjectFile>, AppError> {
-    db.with_conn(|conn| project_files::list_files(conn, &directory_id))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| project_files::list_files(conn, &directory_id))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -100,11 +109,15 @@ pub async fn set_cloud_rule(
 }
 
 #[tauri::command]
-pub fn get_cloud_rules(
-    db: State<DbState>,
+pub async fn get_cloud_rules(
+    app: AppHandle,
     directory_id: String,
 ) -> Result<Vec<CloudRule>, AppError> {
-    db.with_conn(|conn| cloud_rules::list_rules(conn, &directory_id))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| cloud_rules::list_rules(conn, &directory_id))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -118,9 +131,13 @@ pub async fn set_allow_cloud_context(
 }
 
 #[tauri::command]
-pub fn get_project_context(
-    db: State<DbState>,
+pub async fn get_project_context(
+    app: AppHandle,
     project_id: String,
 ) -> Result<Option<ProjectContext>, AppError> {
-    db.with_conn(|conn| project_contexts::get_context(conn, &project_id))
+    run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| project_contexts::get_context(conn, &project_id))
+    })
+    .await
 }

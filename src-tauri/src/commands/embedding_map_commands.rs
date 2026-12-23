@@ -8,7 +8,7 @@ use crate::db::mails::get_mail_by_id;
 use crate::error::AppError;
 use crate::pca::project_2d;
 use crate::state::DbState;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 #[derive(serde::Serialize)]
 pub struct MapPoint {
@@ -142,8 +142,12 @@ fn body_excerpt(body: Option<&str>, max_chars: usize) -> String {
 }
 
 #[tauri::command]
-pub fn mail_preview(db: State<DbState>, mail_id: String) -> Result<MailPreview, AppError> {
-    let mail = db.with_conn(|conn| get_mail_by_id(conn, &mail_id))?;
+pub async fn mail_preview(app: AppHandle, mail_id: String) -> Result<MailPreview, AppError> {
+    let mail = run_blocking(app, move |app| {
+        app.state::<DbState>()
+            .with_conn(|conn| get_mail_by_id(conn, &mail_id))
+    })
+    .await?;
     Ok(MailPreview {
         mail_id: mail.id,
         subject: mail.subject,
@@ -162,11 +166,14 @@ pub struct MapProject {
 }
 
 #[tauri::command]
-pub fn embedding_map_projects(
-    db: State<DbState>,
+pub async fn embedding_map_projects(
+    app: AppHandle,
     account_id: String,
 ) -> Result<Vec<MapProject>, AppError> {
-    map_projects(&db, &account_id)
+    run_blocking(app, move |app| {
+        map_projects(&app.state::<DbState>(), &account_id)
+    })
+    .await
 }
 
 fn map_projects(db: &DbState, account_id: &str) -> Result<Vec<MapProject>, AppError> {
@@ -234,7 +241,7 @@ mod tests {
                ('x', 'acc2', 'Xray', '2026-01-03');",
         )
         .unwrap();
-        let db = DbState(std::sync::Mutex::new(conn));
+        let db = DbState::new(conn);
 
         let projects = map_projects(&db, "acc1").unwrap();
 

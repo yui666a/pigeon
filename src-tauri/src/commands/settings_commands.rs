@@ -131,10 +131,7 @@ mod tests {
     use crate::usecase::{AuditEntry, Driver, Risk};
 
     fn setup() -> (DbState, SecureStore) {
-        (
-            DbState(std::sync::Mutex::new(setup_db())),
-            SecureStore::in_memory(),
-        )
+        (DbState::new(setup_db()), SecureStore::in_memory())
     }
 
     /// 全項目が既定値と違う設定。

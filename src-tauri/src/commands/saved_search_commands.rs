@@ -1,18 +1,22 @@
 //! 保存検索（スマートビュー）の command。書き換えの本体は usecase::cases::saved_search。
 
 use serde_json::json;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager};
 
+use crate::commands::blocking::run_blocking;
 use crate::commands::bus;
 use crate::db::saved_searches;
 use crate::models::saved_search::SavedSearch;
 use crate::state::DbState;
 
 #[tauri::command]
-pub fn list_saved_searches(state: State<DbState>) -> Result<Vec<SavedSearch>, String> {
-    state
-        .with_conn(saved_searches::list_saved_searches)
-        .map_err(|e| e.to_string())
+pub async fn list_saved_searches(app: AppHandle) -> Result<Vec<SavedSearch>, String> {
+    run_blocking(app, |app| {
+        app.state::<DbState>()
+            .with_conn(saved_searches::list_saved_searches)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

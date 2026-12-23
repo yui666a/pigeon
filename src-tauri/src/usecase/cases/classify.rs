@@ -63,7 +63,7 @@ impl UseCase for ClassifyBatchUseCase {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
         let outcome = service::classify_batch(
-            &ctx.db().0,
+            ctx.db().writer(),
             classifier.as_ref(),
             ctx.pending(),
             ctx.batches(),
@@ -127,7 +127,7 @@ impl UseCase for ClassifyMailUseCase {
         classifier.health_check().await?;
         let account = ctx.with_conn(|conn| accounts::get_account_of_mail(conn, &input.mail_id))?;
         let response = service::classify_one(
-            &ctx.db().0,
+            ctx.db().writer(),
             classifier.as_ref(),
             ctx.pending(),
             &input.mail_id,
@@ -262,7 +262,6 @@ pub fn register_classify_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use super::*;
     use crate::classifier::service::{ClassifyBatches, PendingClassifications};
@@ -271,7 +270,7 @@ mod tests {
 
     fn build_states() -> (DbState, PendingClassifications, ClassifyBatches, SyncLocks) {
         (
-            DbState(Mutex::new(setup_db())),
+            DbState::new(setup_db()),
             PendingClassifications::new(),
             ClassifyBatches::new(),
             SyncLocks::new(),

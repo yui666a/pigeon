@@ -6,7 +6,6 @@ use crate::error::AppError;
 use crate::secure_store::SecureStore;
 use crate::state::{DbState, SyncLocks};
 use crate::usecase::{cases, Driver, Registry};
-use std::sync::Mutex;
 
 /// CLI / MCP プロセスが持つ実行環境。GUI の Tauri State 群に相当する。
 pub struct CliRuntime {
@@ -49,7 +48,7 @@ impl CliRuntime {
         };
 
         Ok(Self {
-            db: DbState(Mutex::new(conn)),
+            db: DbState::new(conn),
             secure_store,
             pending: PendingClassifications::new(),
             batches: ClassifyBatches::new(),

@@ -125,14 +125,14 @@ mod tests {
     use crate::test_helpers::{make_mail, setup_db};
 
     fn db() -> DbState {
-        DbState(std::sync::Mutex::new(setup_db()))
+        DbState::new(setup_db())
     }
 
     #[tokio::test]
     async fn test_pass_chunks_and_embeds_all_mails() {
         let db = db();
         {
-            let conn = db.0.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             let mut m = make_mail("m1", "<m1@ex.com>", "照明の件", "2026-07-17T10:00:00");
             m.body_text = Some("仕込み図を送ります".into());
             mails::insert_mail(&conn, &m).unwrap();
@@ -146,7 +146,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(done, 1);
-        let conn = db.0.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         assert_eq!(chunks::pending_totals(&conn).unwrap(), (0, 0));
         assert!(!calls.is_empty(), "進捗コールバックが呼ばれる");
     }
@@ -155,7 +155,7 @@ mod tests {
     async fn test_pass_leaves_queue_when_embedder_down() {
         let db = db();
         {
-            let conn = db.0.lock().unwrap();
+            let conn = db.writer().lock().unwrap();
             mails::insert_mail(
                 &conn,
                 &make_mail("m1", "<m1@ex.com>", "S", "2026-07-17T10:00:00"),
@@ -170,7 +170,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(done, 0, "接続エラーはOkで打ち切り");
-        let conn = db.0.lock().unwrap();
+        let conn = db.writer().lock().unwrap();
         let (_, unembedded) = chunks::pending_totals(&conn).unwrap();
         assert!(unembedded >= 1, "チャンク化は済みキューに残る");
     }

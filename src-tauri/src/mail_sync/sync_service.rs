@@ -218,8 +218,11 @@ async fn sync_folder_into(
     Ok(count)
 }
 
-/// 取得した 1 バッチを 1 回のロックで反映し、新規に取り込んだ件数を返す（既存行の無視・
-/// uid 更新のみは数えない）。重複の統合で消えた行の添付キャッシュも消す。途中で失敗しても、
+/// 取得した 1 バッチを 1 回のロック・1 トランザクションで反映し、新規に取り込んだ件数を返す
+/// （既存行の無視・uid 更新のみは数えない）。1 通ずつコミットするとディスク同期が通数分走る
+/// （実測で mails 100 通の挿入が 146ms、1 トランザクションなら 10ms）。バッチの大きさは
+/// IMAP の取得側（`plan_batches` / `plan_backfill_batches`）が 100 UID 以下に抑えるので、
+/// ここでは区切らない。重複の統合で消えた行の添付キャッシュも消す。途中で失敗しても、
 /// それまでの統合は確定しているので、その分は消す。
 fn store_batch(
     state: &DbState,
@@ -227,21 +230,65 @@ fn store_batch(
     mails: impl Iterator<Item = Mail>,
     cache_root: &Path,
 ) -> Result<u32, AppError> {
-    let mut count = 0;
-    let mut removed = Vec::new();
-    let result = state.with_conn(|conn| {
-        let repo = SqliteMailRepository::new(conn);
-        for mail in mails {
-            let outcome = strategy.apply(&repo, &mail)?;
-            count += u32::from(outcome.inserted);
-            removed.extend(outcome.removed_mail_id);
-        }
-        Ok(())
-    });
+    let mails: Vec<Mail> = mails.collect();
+    let stored = state.with_conn(|conn| store_in_tx(conn, strategy, &mails));
+    let (count, removed, result) = match stored {
+        Ok(s) => (s.count, s.removed, s.result),
+        Err(e) => (0, Vec::new(), Err(e)),
+    };
     for mail_id in &removed {
         remove_attachment_cache(cache_root, mail_id);
     }
     result.map(|()| count)
+}
+
+struct Stored {
+    count: u32,
+    removed: Vec<String>,
+    result: Result<(), AppError>,
+}
+
+/// バッチを 1 トランザクションで反映する。1 通が失敗したら、その 1 通の書き込みだけを
+/// savepoint で巻き戻し、それまでの通は確定させてからエラーを返す（1 通ずつコミットしていた
+/// ときと同じ「失敗した通より前は残り、後は取り込まない」挙動）。
+/// 失敗は外側の `Result` ではなく `Stored::result` で返し、確定済みの分を呼び出し側に渡す。
+fn store_in_tx(
+    conn: &rusqlite::Connection,
+    strategy: MergeStrategy,
+    mails: &[Mail],
+) -> Result<Stored, AppError> {
+    let tx = conn.unchecked_transaction()?;
+    let repo = SqliteMailRepository::new(&tx);
+    let mut stored = Stored {
+        count: 0,
+        removed: Vec::new(),
+        result: Ok(()),
+    };
+    for mail in mails {
+        tx.execute_batch("SAVEPOINT store_mail")?;
+        match strategy.apply(&repo, mail) {
+            Ok(outcome) => {
+                tx.execute_batch("RELEASE store_mail")?;
+                stored.count += u32::from(outcome.inserted);
+                stored.removed.extend(outcome.removed_mail_id);
+            }
+            Err(e) => {
+                // 巻き戻せないと失敗した 1 通の途中の書き込みが残る。commit せず、全体を
+                // Drop に戻させて元のエラーを返す（SQLITE_FULL 等で自動で巻き戻し済みでも同じ）。
+                // 失敗を無視して commit へ進む形は、途中の書き込みを確定させるので採らない
+                if tx
+                    .execute_batch("ROLLBACK TO store_mail; RELEASE store_mail")
+                    .is_err()
+                {
+                    return Err(e);
+                }
+                stored.result = Err(e);
+                break;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(stored)
 }
 
 /// Sent フォルダをベストエフォートで同期する。
@@ -367,17 +414,10 @@ async fn backfill_folder_into(
         min_uid_exclusive,
         limit,
         |batch, progress| {
-            state.with_conn(|conn| {
-                let repo = SqliteMailRepository::new(conn);
-                for m in batch {
-                    if let Some(mail) = mime_parser::parse_fetched(&m, account_id, "INBOX") {
-                        if strategy.apply(&repo, &mail)?.inserted {
-                            fetched += 1;
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+            let mails = batch
+                .into_iter()
+                .filter_map(|m| mime_parser::parse_fetched(&m, account_id, "INBOX"));
+            fetched += store_batch(state, strategy, mails, &attachments_cache_root())?;
             on_progress(progress.done, progress.total);
             Ok(())
         },
@@ -520,7 +560,7 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'boom'); END;",
             )
             .unwrap();
-            let state = DbState(std::sync::Mutex::new(conn));
+            let state = DbState::new(conn);
             let cache = tempfile::tempdir().unwrap();
             for id in ["local", "dup"] {
                 std::fs::create_dir_all(cache.path().join(id)).unwrap();
@@ -551,6 +591,103 @@ mod tests {
                 1,
                 "統合で 1 行だけ残る"
             );
+        }
+    }
+
+    fn inbox_mail(n: usize) -> Mail {
+        let mut m = make_mail(
+            &format!("m{n}"),
+            &format!("<m{n}@ex.com>"),
+            "A",
+            "2026-07-13T10:00:00",
+        );
+        m.uid = n as u32 + 1;
+        m.uid_confirmed = true;
+        m
+    }
+
+    fn count_mails(state: &DbState) -> i64 {
+        state
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM mails", [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_store_batch_stores_all_mails_in_one_transaction() {
+        for strategy in [
+            MergeStrategy::InsertOrRebind,
+            MergeStrategy::UpsertByMessageId,
+        ] {
+            let state = DbState::new(setup_db());
+            let cache = tempfile::tempdir().unwrap();
+
+            let count =
+                store_batch(&state, strategy, (0..250).map(inbox_mail), cache.path()).unwrap();
+
+            assert_eq!(count, 250);
+            assert_eq!(count_mails(&state), 250);
+        }
+    }
+
+    #[test]
+    fn test_store_batch_failure_keeps_earlier_mails_and_skips_later_ones() {
+        let conn = setup_db();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON mails WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let state = DbState::new(conn);
+        let cache = tempfile::tempdir().unwrap();
+        let mails = (0..100).map(|n| {
+            let mut m = inbox_mail(n);
+            if n == 30 {
+                m.id = "bad".into();
+            }
+            m
+        });
+
+        let result = store_batch(&state, MergeStrategy::InsertOrRebind, mails, cache.path());
+
+        assert!(result.is_err());
+        assert_eq!(count_mails(&state), 30);
+    }
+
+    #[test]
+    fn test_store_batch_rolls_back_partial_writes_of_failed_mail() {
+        let sent = |id: &str, uid: u32, confirmed: bool| {
+            let mut mail = make_mail(id, "<mid@ex.com>", "A", "2026-07-13T10:00:00");
+            mail.folder = "Sent".into();
+            mail.uid = uid;
+            mail.uid_confirmed = confirmed;
+            mail
+        };
+        let conn = setup_db();
+        crate::db::mails::insert_mail(&conn, &sent("local", 1, false)).unwrap();
+        crate::db::mails::insert_mail(&conn, &sent("dup", 5000, true)).unwrap();
+        // 統合は重複行の DELETE の後に uid 確定の UPDATE を行う。後半で失敗させる
+        conn.execute_batch(
+            "CREATE TRIGGER fail_update BEFORE UPDATE ON mails
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let state = DbState::new(conn);
+        let cache = tempfile::tempdir().unwrap();
+        for id in ["local", "dup"] {
+            std::fs::create_dir_all(cache.path().join(id)).unwrap();
+        }
+
+        let result = store_batch(
+            &state,
+            MergeStrategy::UpsertByMessageId,
+            std::iter::once(sent("server", 5000, true)),
+            cache.path(),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(count_mails(&state), 2, "DELETE が巻き戻される");
+        for id in ["local", "dup"] {
+            assert!(cache.path().join(id).exists(), "{id} のキャッシュは残る");
         }
     }
 

@@ -37,7 +37,7 @@ pub async fn rescan_all_linked(
     }
     let classifier = build_classifier(db, secure_store.get()?)?;
     for project_id in project_ids {
-        if let Err(e) = rescan_project(&db.0, classifier.as_ref(), &project_id).await {
+        if let Err(e) = rescan_project(db.writer(), classifier.as_ref(), &project_id).await {
             eprintln!("[warn] startup scan failed for {project_id}: {e}");
         }
     }
@@ -308,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rescan_all_does_not_open_the_secure_store_without_links() {
-        let db = DbState(Mutex::new(crate::test_helpers::setup_db()));
+        let db = DbState::new(crate::test_helpers::setup_db());
         let store = SecureStoreState::lazy(|| panic!("紐付けが無ければ開かない"));
         rescan_all_linked(&db, &store).await.unwrap();
     }
@@ -317,7 +317,7 @@ mod tests {
     async fn test_rescan_all_reports_why_it_could_not_start() {
         // API キー未設定で黙って打ち切ると、スキャンされない理由が分からない
         let dir = tempfile::tempdir().unwrap();
-        let db = DbState(setup(&dir.path().to_string_lossy()));
+        let db = DbState::new(setup(&dir.path().to_string_lossy()).into_inner().unwrap());
         db.with_conn(|conn| crate::db::settings::set(conn, "llm_provider", "claude"))
             .unwrap();
         let store = SecureStoreState::ready(crate::secure_store::SecureStore::in_memory());

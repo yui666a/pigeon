@@ -164,7 +164,6 @@ pub fn register_classification_review_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use serde_json::{json, Value};
 
@@ -193,7 +192,7 @@ mod tests {
                     .expect("project");
             }
             Self {
-                db: DbState(Mutex::new(conn)),
+                db: DbState::new(conn),
                 pending: PendingClassifications::new(),
                 batches: ClassifyBatches::new(),
                 locks: SyncLocks::new(),

@@ -154,10 +154,7 @@ impl MergeOutcome {
 /// 特に `merge_duplicate_sent_rows` は DELETE → UPDATE の複数書き込みのため、
 /// 途中失敗で削除だけが残ると案件割り当ての保持という設計意図が崩れる。
 pub fn upsert_sent_mail(conn: &Connection, mail: &Mail) -> Result<MergeOutcome, AppError> {
-    let tx = conn.unchecked_transaction()?;
-    let outcome = upsert_sent_mail_in_tx(&tx, mail)?;
-    tx.commit()?;
-    Ok(outcome)
+    crate::db::tx::with_tx(conn, |conn| upsert_sent_mail_in_tx(conn, mail))
 }
 
 /// `upsert_sent_mail` の本体。呼び出し側でトランザクション境界を張ること。
