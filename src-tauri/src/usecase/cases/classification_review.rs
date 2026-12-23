@@ -78,15 +78,19 @@ impl UseCase for RejectClassificationUseCase {
         ctx.pending().remove(&input.mail_id)?;
         let rejected = ctx.with_conn(|conn| {
             let account = accounts::get_account_of_mail(conn, &input.mail_id)?;
-            assignment_review::reject_classification(conn, &input.mail_id)?;
-            Ok(account)
+            match assignment_review::reject_classification(conn, &input.mail_id) {
+                // 新規案件の提案を却下したときは、消す割り当てがまだ無い。それでも追従するのは、
+                // 提案中は追従から外していたため（一括分類が提案で止まったとき）
+                Ok(()) | Err(AppError::MailNotFound(_)) => Ok(account),
+                Err(e) => Err(e),
+            }
         });
         match rejected {
             Ok(account) => {
                 super::follow_threads(ctx, &account.id);
                 Ok(())
             }
-            // 新規案件の提案を却下したときは、消す割り当てがまだ無い
+            // メール自体が無い
             Err(AppError::MailNotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
@@ -382,6 +386,20 @@ mod tests {
 
         assert_eq!(f.project_of("m3").as_deref(), Some("p1"));
         assert_eq!(f.project_of("m2"), None, "却下したメールは追従させない");
+    }
+
+    #[tokio::test]
+    async fn test_rejecting_a_proposal_lets_the_mail_follow_its_thread() {
+        // 新規案件の提案中は追従から外していたメールを、却下の後は追従させる
+        let f = Fixture::new();
+        f.assign("p1", "user");
+        f.add_reply("m2");
+
+        f.dispatch("reject_classification", json!({ "mail_id": "m2" }))
+            .await
+            .expect("提案だけの却下も成功する");
+
+        assert_eq!(f.project_of("m2").as_deref(), Some("p1"));
     }
 
     #[tokio::test]

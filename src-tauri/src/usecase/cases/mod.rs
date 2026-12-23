@@ -25,8 +25,13 @@ use crate::usecase::Registry;
 /// 変更そのものは確定済みなので、追従の失敗は操作の失敗にしない（失敗を返すと、
 /// 済んだ送信や移動をやり直させることになる）。取り残しは次の契機で追従する。
 pub(crate) fn follow_threads(ctx: &Ctx, account_id: &str) {
+    follow_threads_except(ctx, account_id, &[]);
+}
+
+/// `follow_threads` と同じ。ただし `except` のメールは追従させない。
+pub(crate) fn follow_threads_except(ctx: &Ctx, account_id: &str, except: &[&str]) {
     let result = ctx.with_conn(|conn| {
-        crate::classifier::thread_follow::follow_threads(conn, ctx.pending(), account_id)
+        crate::classifier::thread_follow::follow_threads(conn, ctx.pending(), account_id, except)
     });
     if let Err(e) = result {
         eprintln!("[warn] thread follow failed for account {account_id}: {e}");

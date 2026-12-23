@@ -62,7 +62,6 @@ impl UseCase for ClassifyBatchUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
-        let assigned = std::sync::atomic::AtomicBool::new(false);
         let outcome = service::classify_batch(
             &ctx.db().0,
             classifier.as_ref(),
@@ -70,9 +69,6 @@ impl UseCase for ClassifyBatchUseCase {
             ctx.batches(),
             &account_id,
             |current, total, assigned_mail_id| {
-                if assigned_mail_id.is_some() {
-                    assigned.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 // 進捗はベストエフォート（送出失敗で分類は止めない）
                 ctx.progress().emit(
                     "classify-progress",
@@ -81,20 +77,25 @@ impl UseCase for ClassifyBatchUseCase {
             },
         )
         .await;
-        if follows_after_batch(&outcome, assigned.into_inner()) {
-            super::follow_threads(ctx, &account_id);
+        if let Some(except) = mails_kept_out_of_follow(&outcome) {
+            super::follow_threads_except(ctx, &account_id, &except);
         }
         outcome
     }
 }
 
-/// 一括分類の後にスレッド追従するか。`assigned` はこの呼び出しで案件へ割り当てたか。
+/// 一括分類の後のスレッド追従で、追従させないメール。None なら追従しない。
 ///
-/// 成功に限らないのは、中断や失敗の前に済んだ割り当ては確定しているため。
-/// 新規案件の提案で止まったときに追従しないのは、提案中のメールが追従で割り当てられると
-/// 提案が消え、承認も却下もできなくなるため（止まった後の承認・却下・再開が追従する）。
-fn follows_after_batch(outcome: &Result<ClassifyBatchOutcome, AppError>, assigned: bool) -> bool {
-    assigned && !matches!(outcome, Ok(ClassifyBatchOutcome::Paused { .. }))
+/// 成功に限らないのは、中断や失敗の前に済んだ割り当ては確定しているため。新規案件の
+/// 提案で止まったときも追従するのは、止まったまま再開されずに終わる（キャンセル・
+/// 提案だけの却下）ことがあるため。ただし提案中のメールは外す。追従で割り当てると
+/// 提案が消え、承認も却下もできなくなる（却下と新規案件の承認の後に追従する）。
+fn mails_kept_out_of_follow(outcome: &Result<ClassifyBatchOutcome, AppError>) -> Option<Vec<&str>> {
+    match outcome {
+        Ok(ClassifyBatchOutcome::AlreadyRunning) => None,
+        Ok(ClassifyBatchOutcome::Paused { proposal, .. }) => Some(vec![proposal.mail_id.as_str()]),
+        _ => Some(Vec::new()),
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -381,25 +382,23 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_batch_follows_threads_only_after_assigning_and_not_while_paused() {
-        let completed = || ClassifyBatchOutcome::Completed {
+    fn test_classify_batch_follows_threads_except_the_proposal_it_paused_on() {
+        let completed = Ok(ClassifyBatchOutcome::Completed {
             done: 1,
             total: 1,
             skipped: 0,
-        };
-        let aborted = || AppError::LlmTransient("混雑".into());
-        assert!(follows_after_batch(&Ok(completed()), true));
-        assert!(follows_after_batch(&Err(aborted()), true));
-        assert!(!follows_after_batch(&Ok(completed()), false));
-        // 死活確認で失敗したときや、別のバッチが進行中のときは割り当てていない
-        assert!(!follows_after_batch(&Err(aborted()), false));
-        assert!(!follows_after_batch(
-            &Ok(ClassifyBatchOutcome::AlreadyRunning),
-            false
-        ));
-        // 提案中のメールを追従で割り当てると、提案の承認も却下も壊れる。
-        // 止まった後の承認・却下・再開がそれぞれ追従する
-        let paused = ClassifyBatchOutcome::Paused {
+        });
+        assert_eq!(mails_kept_out_of_follow(&completed), Some(vec![]));
+        let aborted = Err(AppError::LlmTransient("混雑".into()));
+        assert_eq!(mails_kept_out_of_follow(&aborted), Some(vec![]));
+        let cancelled = Ok(ClassifyBatchOutcome::Cancelled { done: 1, total: 2 });
+        assert_eq!(mails_kept_out_of_follow(&cancelled), Some(vec![]));
+        // 別のバッチが進行中で、この呼び出しは何も割り当てていない
+        let already_running = Ok(ClassifyBatchOutcome::AlreadyRunning);
+        assert_eq!(mails_kept_out_of_follow(&already_running), None);
+        // 止まったまま再開されずに終わることもあるので、止まった時点で追従する。
+        // 提案中のメールを追従で割り当てると、提案の承認も却下も壊れるので外す
+        let paused = Ok(ClassifyBatchOutcome::Paused {
             proposal: ClassifyResponse {
                 mail_id: "m1".into(),
                 result: crate::models::classifier::ClassifyResult {
@@ -410,8 +409,8 @@ mod tests {
             },
             done: 1,
             total: 2,
-        };
-        assert!(!follows_after_batch(&Ok(paused), true));
+        });
+        assert_eq!(mails_kept_out_of_follow(&paused), Some(vec!["m1"]));
     }
 
     #[tokio::test]
