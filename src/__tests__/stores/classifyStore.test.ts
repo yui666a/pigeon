@@ -225,15 +225,22 @@ describe("classifyStore batch flow", () => {
     });
     useAccountStore.setState({ selectedAccountId: "acc1" });
 
-    const running = useClassifyStore.getState().classifyAll("acc1");
-    await useClassifyStore.getState().cancelClassification();
-    expect(fetchCalls()).toHaveLength(0);
-    resolveBatch({ status: "cancelled", done: 1, total: 3 });
-    await running;
+    for (const outcome of [
+      { status: "cancelled", done: 1, total: 3 },
+      // キャンセルと競合して、バッチが最後まで進んでいることもある
+      { status: "completed", done: 3, total: 3, skipped: 0 },
+    ]) {
+      invokeMock.mockClear();
+      const running = useClassifyStore.getState().classifyAll("acc1");
+      await useClassifyStore.getState().cancelClassification();
+      expect(fetchCalls()).toHaveLength(0);
+      resolveBatch(outcome);
+      await running;
 
-    expect(fetchCalls()).toEqual([
-      ["get_unclassified_threads", { accountId: "acc1", limit: 200, offset: 0 }],
-    ]);
+      expect(fetchCalls(), outcome.status).toEqual([
+        ["get_unclassified_threads", { accountId: "acc1", limit: 200, offset: 0 }],
+      ]);
+    }
   });
 
   it("キャンセルしたバッチが別アカウントのものなら、表示中の一覧を上書きしない", async () => {
