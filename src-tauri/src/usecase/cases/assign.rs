@@ -167,6 +167,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_failed_thread_follow_does_not_fail_the_move() {
+        let (db, pending, batches, locks) = build_states();
+        db.with_conn(|conn| {
+            insert_test_mail(conn, "m1", "Hello");
+            crate::test_helpers::insert_reply(conn, "m2", "m1");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_follow BEFORE INSERT ON mail_project_assignments
+                 WHEN NEW.mail_id = 'm2'
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let project_id = create_project(&db);
+        let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks);
+
+        let result = BulkMoveMailsUseCase
+            .run(
+                BulkMoveMailsInput {
+                    mail_ids: vec!["m1".into()],
+                    project_id: project_id.clone(),
+                },
+                &ctx,
+            )
+            .await
+            .expect("追従の失敗で移動を失敗にしない");
+
+        assert_eq!(result.succeeded.len(), 1);
+        let (moved, followed) = db
+            .with_conn(|conn| {
+                Ok((
+                    crate::test_helpers::assigned_project(conn, "m1"),
+                    crate::test_helpers::assigned_project(conn, "m2"),
+                ))
+            })
+            .unwrap();
+        assert_eq!(moved, Some(project_id));
+        assert_eq!(followed, None);
+    }
+
+    #[tokio::test]
     async fn test_bulk_move_collects_partial_failures() {
         let (db, pending, batches, locks) = build_states();
         db.with_conn(|conn| {
