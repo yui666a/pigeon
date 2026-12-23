@@ -62,6 +62,7 @@ impl UseCase for ClassifyBatchUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
+        let assigned = std::sync::atomic::AtomicBool::new(false);
         let outcome = service::classify_batch(
             &ctx.db().0,
             classifier.as_ref(),
@@ -69,6 +70,9 @@ impl UseCase for ClassifyBatchUseCase {
             ctx.batches(),
             &account_id,
             |current, total, assigned_mail_id| {
+                if assigned_mail_id.is_some() {
+                    assigned.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 // 進捗はベストエフォート（送出失敗で分類は止めない）
                 ctx.progress().emit(
                     "classify-progress",
@@ -77,10 +81,20 @@ impl UseCase for ClassifyBatchUseCase {
             },
         )
         .await;
-        // 成功のときに限らないのは、中断や失敗の前に済んだ割り当ては確定しているため
-        super::follow_threads(ctx, &account_id);
+        if follows_after_batch(&outcome, assigned.into_inner()) {
+            super::follow_threads(ctx, &account_id);
+        }
         outcome
     }
+}
+
+/// 一括分類の後にスレッド追従するか。`assigned` はこの呼び出しで案件へ割り当てたか。
+///
+/// 成功に限らないのは、中断や失敗の前に済んだ割り当ては確定しているため。
+/// 新規案件の提案で止まったときに追従しないのは、提案中のメールが追従で割り当てられると
+/// 提案が消え、承認も却下もできなくなるため（止まった後の承認・却下・再開が追従する）。
+fn follows_after_batch(outcome: &Result<ClassifyBatchOutcome, AppError>, assigned: bool) -> bool {
+    assigned && !matches!(outcome, Ok(ClassifyBatchOutcome::Paused { .. }))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -364,6 +378,40 @@ mod tests {
             GetUnclassifiedThreadsUseCase.risk(&input, &ctx).unwrap(),
             Risk::Read
         );
+    }
+
+    #[test]
+    fn test_classify_batch_follows_threads_only_after_assigning_and_not_while_paused() {
+        let completed = || ClassifyBatchOutcome::Completed {
+            done: 1,
+            total: 1,
+            skipped: 0,
+        };
+        let aborted = || AppError::LlmTransient("混雑".into());
+        assert!(follows_after_batch(&Ok(completed()), true));
+        assert!(follows_after_batch(&Err(aborted()), true));
+        assert!(!follows_after_batch(&Ok(completed()), false));
+        // 死活確認で失敗したときや、別のバッチが進行中のときは割り当てていない
+        assert!(!follows_after_batch(&Err(aborted()), false));
+        assert!(!follows_after_batch(
+            &Ok(ClassifyBatchOutcome::AlreadyRunning),
+            false
+        ));
+        // 提案中のメールを追従で割り当てると、提案の承認も却下も壊れる。
+        // 止まった後の承認・却下・再開がそれぞれ追従する
+        let paused = ClassifyBatchOutcome::Paused {
+            proposal: ClassifyResponse {
+                mail_id: "m1".into(),
+                result: crate::models::classifier::ClassifyResult {
+                    action: ClassifyAction::Unclassified,
+                    confidence: 0.0,
+                    reason: String::new(),
+                },
+            },
+            done: 1,
+            total: 2,
+        };
+        assert!(!follows_after_batch(&Ok(paused), true));
     }
 
     #[tokio::test]
