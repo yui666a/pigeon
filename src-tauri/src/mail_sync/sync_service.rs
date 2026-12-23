@@ -273,9 +273,15 @@ fn store_in_tx(
                 stored.removed.extend(outcome.removed_mail_id);
             }
             Err(e) => {
-                // SQLITE_FULL / IOERR 等でトランザクション全体が自動で巻き戻された場合は
-                // savepoint が無く失敗するが、元のエラーを返したいので結果は見ない
-                let _ = tx.execute_batch("ROLLBACK TO store_mail; RELEASE store_mail");
+                // 巻き戻せないと失敗した 1 通の途中の書き込みが残る。commit せず、全体を
+                // Drop に戻させて元のエラーを返す（SQLITE_FULL 等で自動で巻き戻し済みでも同じ）。
+                // 失敗を無視して commit へ進む形は、途中の書き込みを確定させるので採らない
+                if tx
+                    .execute_batch("ROLLBACK TO store_mail; RELEASE store_mail")
+                    .is_err()
+                {
+                    return Err(e);
+                }
                 stored.result = Err(e);
                 break;
             }
