@@ -48,6 +48,11 @@ impl UseCase for ListAttachmentsUseCase {
         let mail_id = input.mail_id.as_str();
         let (location, account) = match locate(ctx, mail_id)? {
             Source::Local(attachments) => return Ok(attachments),
+            Source::Server { .. } if ctx.is_read_only() => {
+                // 手元にあると判定した後にキャッシュが消えた。監査を通さずに
+                // サーバーへ取りに行かないよう、取り直しを求める
+                return Err(AppError::AttachmentCacheMissing(mail_id.to_string()));
+            }
             Source::Server { location, account } => (location, account),
         };
         let raw = fetch_raw_mail(ctx, &account, location).await?;

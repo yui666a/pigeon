@@ -154,6 +154,11 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Risk が Read の use case の実行中か。
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// DB 接続を借りてクロージャを実行する（`DbState::with_conn` へ委譲）。
     /// クロージャ内で await を挟まないこと（ロック保持のため）。
     pub fn with_conn<T>(

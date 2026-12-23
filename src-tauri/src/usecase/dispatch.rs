@@ -27,7 +27,9 @@ pub async fn dispatch(
         .filter(|uc| ctx.driver() == Driver::Ui || !uc.ui_only())
         .ok_or_else(|| AppError::Validation(format!("unknown use case: {name}")))?;
 
-    let risk = uc.risk_json(&input, ctx)?;
+    // 判定は読み取りだけなので、書き込みを待たない接続で行う。Read の use case では、
+    // 判定と実行が同じ接続の内容を見ることにもなる
+    let risk = uc.risk_json(&input, &ctx.for_read())?;
 
     match gate::check(risk, ctx.driver()) {
         GateOutcome::Allow => {}

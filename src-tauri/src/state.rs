@@ -68,13 +68,34 @@ impl DbState {
     ) -> Result<T, AppError> {
         if let Some(reader) = &self.reader {
             let conn = reader.lock().map_err(AppError::lock_err)?;
-            return f(&conn);
+            // 文ごとに読む時点が変わると、間に挟まった書き込み（案件の削除など）で
+            // 1 回の読み取りの中の結果が食い違うため、読み取りトランザクションで包む
+            let tx = conn.unchecked_transaction()?;
+            let result = f(&tx)?;
+            tx.commit()?;
+            return Ok(result);
         }
         let conn = self.writer.lock().map_err(AppError::lock_err)?;
+        let _query_only = QueryOnly::on(&conn)?;
+        f(&conn)
+    }
+}
+
+/// 書き込み用の接続を一時的に `query_only` にし、エラーやパニックで抜けても戻す。
+struct QueryOnly<'c>(&'c Connection);
+
+impl<'c> QueryOnly<'c> {
+    fn on(conn: &'c Connection) -> Result<Self, AppError> {
         conn.pragma_update(None, "query_only", true)?;
-        let result = f(&conn);
-        conn.pragma_update(None, "query_only", false)?;
-        result
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for QueryOnly<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.pragma_update(None, "query_only", false) {
+            eprintln!("[warn] db: failed to make the connection writable again: {e}");
+        }
     }
 }
 
@@ -426,6 +447,11 @@ mod tests {
             .unwrap();
         let reader = crate::bootstrap::open_read_conn(dir.path()).expect("open reader");
         let db = DbState::with_reader(writer, reader);
+        assert!(
+            db.with_read_conn(|conn| Ok(conn.execute(INSERT_ACCOUNT, [])?))
+                .is_err(),
+            "読み取り用の接続は書き込めない"
+        );
 
         db.with_conn_mut(|conn| {
             let tx = conn.transaction()?;

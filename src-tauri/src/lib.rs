@@ -29,7 +29,6 @@ pub mod usecase;
 pub mod test_helpers;
 
 use mail_sync::oauth::OAuthStateStore;
-use state::DbState;
 use state::EmbeddingRunGuard;
 use state::IdleWatchers;
 use state::SecureStoreState;
@@ -79,10 +78,7 @@ pub fn run() {
         }
     };
 
-    let db = match bootstrap::open_db(&data_dir).and_then(|writer| {
-        let reader = bootstrap::open_read_conn(&data_dir)?;
-        Ok(DbState::with_reader(writer, reader))
-    }) {
+    let db = match bootstrap::open_db_state(&data_dir) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: failed to open database: {e}");
