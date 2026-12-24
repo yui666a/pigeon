@@ -40,13 +40,13 @@ Respond with ONLY a JSON object in this format:
 Return exactly one entry for every thread, with "n" set to its thread number.
 
 Fields:
-- subjects: names of the things the work is about, such as an event, a
-  construction job, a product or a contract, including any reference number.
+- subjects: names of the things the work is about, such as a product, a
+  construction job, a contract or an event, including any reference number.
   Give proper names, not generic words like "estimate" or "meeting".
-- places: venues, sites or cities where the work happens. Leave out postal
+- places: offices, sites or cities where the work happens. Leave out postal
   addresses that only appear in a signature.
-- dates: dates of the work itself, such as the event day, delivery day or
-  deadline, each with what it is. Write them as YYYY-MM-DD when the year is
+- dates: dates of the work itself, such as the delivery day, inspection day
+  or deadline, each with what it is. Write them as YYYY-MM-DD when the year is
   clear from the text or from the email's Date; otherwise copy them as
   written. Do not record the date the email was sent.
 - parties: companies and people involved, including the sender's organization.
@@ -75,8 +75,8 @@ currently in progress. You write a ledger of those cases. Afterwards each
 thread is placed using your ledger, so what matters most is a reliable way to
 tell the cases apart.
 
-A case is a unit of work with a beginning and an end, such as one event, one
-construction job or one contract. Being from the same sender, the same company
+A case is a unit of work with a beginning and an end, such as one contract,
+one construction job or one event. Being from the same sender, the same company
 or the same service does NOT make threads one case.
 
 Respond with ONLY a JSON object in this format:
@@ -88,9 +88,9 @@ How to work:
 1. Compare the threads by what the work is, where and when it happens, and who
    is involved. Threads from different senders often belong to the same case.
 2. Go through each sender who appears in several threads. Decide whether all of
-   their threads concern one case (for example a venue manager responsible for
-   a single event) or several cases (for example a supplier that works on
-   several cases at once).
+   their threads concern one case (for example a client contact for a single
+   contract) or several cases (for example an accountant or a printing
+   company that works on several orders at once).
 3. Match the cases you found against the existing projects. Only cases that no
    existing project covers become candidates.
 
@@ -105,8 +105,8 @@ the most threads):
 - Different spellings, abbreviations or partial names of the same work are one
   case. Merge them when the place, date or parties agree.
 - Work with a different date or place is normally a different case, even when
-  the supplier, the client or the series name is the same. Several dates within
-  one piece of work, such as preparation and the day itself, are one case.
+  the supplier, the client or a recurring title is the same. Several dates
+  within one piece of work, such as an inspection and the delivery, are one case.
 - Threads that do not say which case they concern are not a case of their own.
   Leave them out.
 - key: N1, N2, N3 and so on, each used once.
