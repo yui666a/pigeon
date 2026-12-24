@@ -37,14 +37,14 @@ fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let id: String = row.get(0)?;
     let auth_str: String = row.get(7)?;
     let provider_str: String = row.get(8)?;
-    let auth_type = AuthType::try_from(auth_str.as_str()).unwrap_or_else(|e| {
+    let auth_type = auth_str.parse::<AuthType>().unwrap_or_else(|e| {
         eprintln!(
             "[warn] account {}: {} — falling back to auth_type=plain",
             id, e
         );
         AuthType::Plain
     });
-    let provider = AccountProvider::try_from(provider_str.as_str()).unwrap_or_else(|e| {
+    let provider = provider_str.parse::<AccountProvider>().unwrap_or_else(|e| {
         eprintln!(
             "[warn] account {}: {} — falling back to provider=other",
             id, e
