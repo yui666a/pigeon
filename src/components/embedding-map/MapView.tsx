@@ -82,7 +82,8 @@ export function MapView({ accountId }: MapViewProps) {
 
   return (
     <div className="flex h-screen">
-      <div className="flex-1 flex items-center justify-center overflow-hidden">
+      {/* 拡大縮小ボタンの基準。地図が表示域より大きくてもボタンが切れない */}
+      <div className="relative flex-1 flex items-center justify-center overflow-hidden">
         {points === null ? (
           <p className="text-sm text-gray-500">読み込み中…</p>
         ) : points.length < 2 ? (

@@ -84,6 +84,19 @@ export function zoomAt(v: View, cx: number, cy: number, factor: number): View {
   };
 }
 
+const WHEEL_ZOOM_PER_PX = 0.001;
+const MAX_WHEEL_PX = 100;
+
+/**
+ * ホイールのスクロール量に応じたズーム倍率。
+ * イベント 1 回ごとに固定倍率を掛ける形にはしない。トラックパッドは細かい
+ * イベントを大量に出すため、わずかな操作で上限まで拡大してしまう。
+ */
+export function wheelZoomFactor(deltaY: number): number {
+  const px = Math.max(-MAX_WHEEL_PX, Math.min(MAX_WHEEL_PX, deltaY));
+  return Math.exp(-px * WHEEL_ZOOM_PER_PX);
+}
+
 export function panBy(v: View, dx: number, dy: number): View {
   return { k: v.k, ox: v.ox + dx, oy: v.oy + dy };
 }

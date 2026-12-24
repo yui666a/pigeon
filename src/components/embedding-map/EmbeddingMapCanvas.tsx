@@ -6,9 +6,12 @@ import {
   worldToScreen,
   applyView,
   zoomAt,
+  wheelZoomFactor,
   panBy,
   hitTest,
   IDENTITY_VIEW,
+  MIN_ZOOM,
+  MAX_ZOOM,
   type Transform,
   type View,
 } from "./mapGeometry";
@@ -17,7 +20,11 @@ const PADDING = 40;
 const UNASSIGNED_COLOR = "#cccccc";
 const DEFAULT_PROJECT_COLOR = "#6b7280";
 const HIT_RADIUS = 6;
-const WHEEL_FACTOR = 1.2;
+const CANVAS_SIZE = 800;
+const BUTTON_ZOOM_FACTOR = 1.5;
+
+const ZOOM_BUTTON_CLASS =
+  "h-8 w-8 text-lg leading-none text-gray-700 hover:bg-gray-100 disabled:text-gray-300 disabled:hover:bg-white";
 
 interface Props {
   points: MapPoint[];
@@ -93,12 +100,16 @@ export function EmbeddingMapCanvas({ points, onPointMouseDown }: Props) {
       const rect = canvas.getBoundingClientRect();
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? WHEEL_FACTOR : 1 / WHEEL_FACTOR;
-      setView((v) => zoomAt(v, cx, cy, factor));
+      setView((v) => zoomAt(v, cx, cy, wheelZoomFactor(e.deltaY)));
     };
     canvas.addEventListener("wheel", handleWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", handleWheel);
   }, []);
+
+  const zoomFromCenter = (factor: number) => {
+    setHover(null);
+    setView((v) => zoomAt(v, CANVAS_SIZE / 2, CANVAS_SIZE / 2, factor));
+  };
 
   const canvasPos = (e: React.MouseEvent): { sx: number; sy: number } | null => {
     const canvas = canvasRef.current;
@@ -149,26 +160,50 @@ export function EmbeddingMapCanvas({ points, onPointMouseDown }: Props) {
   };
 
   return (
-    <div className="relative">
-      <canvas
-        ref={canvasRef}
-        width={800}
-        height={800}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseLeave={() => setHover(null)}
-        onDoubleClick={() => setView(IDENTITY_VIEW)}
-        className="bg-white"
-        style={{ cursor: hover ? "pointer" : "default" }}
-      />
-      {hover && (
-        <div
-          className="pointer-events-none absolute z-10 max-w-xs truncate rounded bg-gray-800 px-2 py-1 text-xs text-white opacity-90"
-          style={{ left: hover.sx + 12, top: hover.sy + 12 }}
+    <>
+      <div className="relative shrink-0">
+        <canvas
+          ref={canvasRef}
+          width={CANVAS_SIZE}
+          height={CANVAS_SIZE}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={() => setHover(null)}
+          onDoubleClick={() => setView(IDENTITY_VIEW)}
+          className="bg-white"
+          style={{ cursor: hover ? "pointer" : "default" }}
+        />
+        {hover && (
+          <div
+            className="pointer-events-none absolute z-10 max-w-xs truncate rounded bg-gray-800 px-2 py-1 text-xs text-white opacity-90"
+            style={{ left: hover.sx + 12, top: hover.sy + 12 }}
+          >
+            {hover.subject}
+          </div>
+        )}
+      </div>
+      <div className="absolute bottom-4 right-4 z-10 flex flex-col overflow-hidden rounded border bg-white shadow">
+        <button
+          type="button"
+          aria-label="拡大"
+          title="拡大"
+          disabled={view.k >= MAX_ZOOM}
+          onClick={() => zoomFromCenter(BUTTON_ZOOM_FACTOR)}
+          className={ZOOM_BUTTON_CLASS}
         >
-          {hover.subject}
-        </div>
-      )}
-    </div>
+          +
+        </button>
+        <button
+          type="button"
+          aria-label="縮小"
+          title="縮小"
+          disabled={view.k <= MIN_ZOOM}
+          onClick={() => zoomFromCenter(1 / BUTTON_ZOOM_FACTOR)}
+          className={`border-t ${ZOOM_BUTTON_CLASS}`}
+        >
+          −
+        </button>
+      </div>
+    </>
   );
 }
