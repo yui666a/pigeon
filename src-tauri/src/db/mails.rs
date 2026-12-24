@@ -3,7 +3,7 @@ use crate::db::related_projects::{member_mail_ids_sql, numbered_placeholders};
 use crate::error::AppError;
 use crate::models::mail::{Mail, ServerLocation, Thread, ThreadPage, UnreadCounts};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 // スレッド判定アルゴリズムは DB 非依存のドメインロジックとして
@@ -525,6 +525,23 @@ pub fn get_unread_counts(conn: &Connection, account_id: &str) -> Result<UnreadCo
     })
 }
 
+/// 案件と同じアカウントの未読メールの ID。`get_unread_counts` と同じく INBOX だけを数え、
+/// 未読のみの一覧と未読バッジの対象を揃える。
+fn get_unread_inbox_mail_ids(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<HashSet<String>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM mails
+         WHERE account_id = (SELECT account_id FROM projects WHERE id = ?1)
+           AND folder = 'INBOX' AND is_read = 0",
+    )?;
+    let ids = stmt
+        .query_map(params![project_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(ids)
+}
+
 /// サブツリー集約表示で、選択ノード以外の案件に直接所属するメールを含む
 /// スレッドへ相対パス注釈を付ける。
 fn annotate_subtree_projects(
@@ -647,6 +664,7 @@ pub fn get_thread_page_by_project(
     project_id: &str,
     limit: usize,
     offset: usize,
+    unread_only: bool,
 ) -> Result<ThreadPage, AppError> {
     let ids = crate::db::projects::visible_subtree_ids(conn, project_id)?;
     if ids.is_empty() {
@@ -654,7 +672,11 @@ pub fn get_thread_page_by_project(
     }
 
     let metas = get_thread_metas_by_projects(conn, &ids)?;
-    let groups = group_mail_ids_into_threads(&metas);
+    let mut groups = group_mail_ids_into_threads(&metas);
+    if unread_only {
+        let unread = get_unread_inbox_mail_ids(conn, project_id)?;
+        groups.retain(|mail_ids| mail_ids.iter().any(|id| unread.contains(id)));
+    }
     let mut page = page_threads_from_groups(conn, groups, limit, offset)?;
 
     let assignment_map = assignments::get_assignment_map(conn, &ids)?;
@@ -1540,7 +1562,7 @@ mod tests {
         }
 
         // root 選択: 両方のメールが見え、leaf 所属スレッドには相対パスチップ
-        let threads = get_thread_page_by_project(&conn, "root", 100, 0)
+        let threads = get_thread_page_by_project(&conn, "root", 100, 0, false)
             .unwrap()
             .threads;
         assert_eq!(threads.len(), 2);
@@ -1559,7 +1581,7 @@ mod tests {
         );
 
         // leaf 選択: 自分の1通のみ
-        let threads = get_thread_page_by_project(&conn, "leaf", 100, 0)
+        let threads = get_thread_page_by_project(&conn, "leaf", 100, 0, false)
             .unwrap()
             .threads;
         assert_eq!(threads.len(), 1);
@@ -1606,7 +1628,7 @@ mod tests {
         // 子をアーカイブ
         crate::db::projects::archive_project(&conn, "arch_child").unwrap();
 
-        let threads = get_thread_page_by_project(&conn, "root", 100, 0)
+        let threads = get_thread_page_by_project(&conn, "root", 100, 0, false)
             .unwrap()
             .threads;
         assert_eq!(
@@ -1638,7 +1660,7 @@ mod tests {
 
         // 選択ノード自身がアーカイブ済みでも ProjectNotFound にはならず、自分の
         // メールは表示される（選択ノードは常にフィルタ対象から除外する）
-        let threads = get_thread_page_by_project(&conn, "arch", 100, 0)
+        let threads = get_thread_page_by_project(&conn, "arch", 100, 0, false)
             .unwrap()
             .threads;
         assert_eq!(threads.len(), 1);
@@ -1682,7 +1704,7 @@ mod tests {
         crate::db::assignments::assign_mail(&conn, "m1", "sub", "user", None).unwrap();
         crate::db::assignments::assign_mail(&conn, "m2", "sub", "user", None).unwrap();
 
-        let threads = get_thread_page_by_project(&conn, "root", 100, 0)
+        let threads = get_thread_page_by_project(&conn, "root", 100, 0, false)
             .unwrap()
             .threads;
         assert_eq!(threads.len(), 1, "In-Reply-Toで同一スレッドにまとまる");
@@ -1872,15 +1894,49 @@ mod tests {
             crate::db::assignments::assign_mail(&conn, id, "p1", "user", None).unwrap();
         }
 
-        let page = get_thread_page_by_project(&conn, "p1", 1, 0).unwrap();
+        let page = get_thread_page_by_project(&conn, "p1", 1, 0, false).unwrap();
         assert_eq!(page.threads.len(), 1);
         assert!(page.has_more);
         // 最新スレッドは rep を含む m0000 のスレッド（2通揃う）
         assert_eq!(page.threads[0].mails.len(), 2, "スレッドが分断されない");
 
-        let all = get_thread_page_by_project(&conn, "p1", 10, 0).unwrap();
+        let all = get_thread_page_by_project(&conn, "p1", 10, 0, false).unwrap();
         assert_eq!(all.threads.len(), 3, "全スレッド");
         assert!(!all.has_more);
+    }
+
+    #[test]
+    fn test_get_thread_page_by_project_unread_only() {
+        let conn = setup_db();
+        crate::db::projects::insert_project_with_id(&conn, "p1", "acc1", "P", None, None, None)
+            .unwrap();
+        insert_independent_mails(&conn, 5);
+        let mut reply = make_mail(
+            "rep",
+            "<rep@ex.com>",
+            "Re: Subject 0000",
+            "2026-07-02T10:00:00",
+        );
+        reply.in_reply_to = Some("<m0000@ex.com>".into());
+        insert_mail(&conn, &reply).unwrap();
+        for id in ["m0000", "m0001", "m0002", "m0003", "m0004", "rep"] {
+            crate::db::assignments::assign_mail(&conn, id, "p1", "user", None).unwrap();
+            mark_read(&conn, id).unwrap();
+        }
+        // 未読: スレッドの片方 / 単独 2 通 / INBOX 外（未読バッジに数えない）
+        for id in ["m0000", "m0001", "m0002", "m0003"] {
+            mark_unread(&conn, id).unwrap();
+        }
+        update_folder(&conn, "m0003", "Archive").unwrap();
+
+        let all = get_thread_page_by_project(&conn, "p1", 10, 0, true).unwrap();
+        assert_eq!(all.threads.len(), 3);
+        assert!(!all.has_more);
+        assert_eq!(all.threads[0].mails.len(), 2, "既読のメールも揃えて返す");
+
+        let first = get_thread_page_by_project(&conn, "p1", 2, 0, true).unwrap();
+        assert_eq!(first.threads.len(), 2, "絞ってからページを切る");
+        assert!(first.has_more);
     }
 
     #[test]
@@ -1889,7 +1945,7 @@ mod tests {
         crate::db::projects::insert_project_with_id(&conn, "p1", "acc1", "P", None, None, None)
             .unwrap();
 
-        let empty = get_thread_page_by_project(&conn, "p1", 10, 0).unwrap();
+        let empty = get_thread_page_by_project(&conn, "p1", 10, 0, false).unwrap();
         assert!(empty.threads.is_empty());
         assert!(!empty.has_more);
 
@@ -1897,11 +1953,11 @@ mod tests {
         for id in ["m0000", "m0001"] {
             crate::db::assignments::assign_mail(&conn, id, "p1", "user", None).unwrap();
         }
-        let exact = get_thread_page_by_project(&conn, "p1", 2, 0).unwrap();
+        let exact = get_thread_page_by_project(&conn, "p1", 2, 0, false).unwrap();
         assert_eq!(exact.threads.len(), 2);
         assert!(!exact.has_more, "上限ちょうど");
 
-        let past = get_thread_page_by_project(&conn, "p1", 2, 5).unwrap();
+        let past = get_thread_page_by_project(&conn, "p1", 2, 5, false).unwrap();
         assert!(past.threads.is_empty());
     }
 
@@ -1933,7 +1989,7 @@ mod tests {
         insert_mail(&conn, &m).unwrap();
         crate::db::assignments::assign_mail(&conn, "m1", "leaf", "user", None).unwrap();
 
-        let page = get_thread_page_by_project(&conn, "root", 10, 0).unwrap();
+        let page = get_thread_page_by_project(&conn, "root", 10, 0, false).unwrap();
         assert_eq!(page.threads.len(), 1);
         assert_eq!(page.threads[0].projects.len(), 1);
         assert_eq!(page.threads[0].projects[0].display_path, "音響");
@@ -1943,7 +1999,7 @@ mod tests {
     fn test_get_thread_page_by_project_missing_project() {
         let conn = setup_db();
         assert!(matches!(
-            get_thread_page_by_project(&conn, "no-such", 10, 0),
+            get_thread_page_by_project(&conn, "no-such", 10, 0, false),
             Err(AppError::ProjectNotFound(_))
         ));
     }

@@ -263,6 +263,7 @@ pub async fn get_threads_by_project(
     project_id: String,
     limit: Option<usize>,
     offset: Option<usize>,
+    unread_only: Option<bool>,
 ) -> Result<ThreadPage, AppError> {
     let ctx = Ctx::new(&state, &secure_store, &pending, &batches, &sync_locks);
     let out = dispatch(
@@ -272,6 +273,7 @@ pub async fn get_threads_by_project(
             "project_id": project_id,
             "limit": limit,
             "offset": offset,
+            "unread_only": unread_only,
         }),
         &ctx,
     )
@@ -332,7 +334,7 @@ mod tests {
         assignments::assign_mail(&conn, "m1", &proj.id, "ai", Some(0.9)).unwrap();
         assignments::assign_mail(&conn, "m2", &proj.id, "ai", Some(0.85)).unwrap();
 
-        let threads = mails::get_thread_page_by_project(&conn, &proj.id, 100, 0)
+        let threads = mails::get_thread_page_by_project(&conn, &proj.id, 100, 0, false)
             .unwrap()
             .threads;
         assert_eq!(threads.len(), 1);
@@ -350,7 +352,7 @@ mod tests {
             parent_id: None,
         };
         let proj = projects::insert_project(&conn, &req).unwrap();
-        let threads = mails::get_thread_page_by_project(&conn, &proj.id, 100, 0)
+        let threads = mails::get_thread_page_by_project(&conn, &proj.id, 100, 0, false)
             .unwrap()
             .threads;
         assert!(threads.is_empty());
