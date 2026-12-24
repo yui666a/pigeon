@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -20,9 +21,9 @@ impl AccountProvider {
     }
 }
 
-impl TryFrom<&str> for AccountProvider {
-    type Error = String;
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+impl FromStr for AccountProvider {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "google" => Ok(AccountProvider::Google),
             "other" => Ok(AccountProvider::Other),
@@ -63,9 +64,9 @@ impl AuthType {
     }
 }
 
-impl TryFrom<&str> for AuthType {
-    type Error = String;
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+impl FromStr for AuthType {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "plain" => Ok(AuthType::Plain),
             "oauth2" => Ok(AuthType::Oauth2),
@@ -114,19 +115,19 @@ mod tests {
     #[test]
     fn test_account_provider_try_from_valid() {
         assert_eq!(
-            AccountProvider::try_from("google").unwrap(),
+            AccountProvider::from_str("google").unwrap(),
             AccountProvider::Google
         );
         assert_eq!(
-            AccountProvider::try_from("other").unwrap(),
+            AccountProvider::from_str("other").unwrap(),
             AccountProvider::Other
         );
     }
 
     #[test]
     fn test_account_provider_try_from_invalid() {
-        assert!(AccountProvider::try_from("yahoo").is_err());
-        assert!(AccountProvider::try_from("").is_err());
+        assert!(AccountProvider::from_str("yahoo").is_err());
+        assert!(AccountProvider::from_str("").is_err());
     }
 
     #[test]
@@ -138,26 +139,26 @@ mod tests {
     #[test]
     fn test_auth_type_try_from_valid() {
         assert!(matches!(
-            AuthType::try_from("plain").unwrap(),
+            AuthType::from_str("plain").unwrap(),
             AuthType::Plain
         ));
         assert!(matches!(
-            AuthType::try_from("oauth2").unwrap(),
+            AuthType::from_str("oauth2").unwrap(),
             AuthType::Oauth2
         ));
     }
 
     #[test]
     fn test_auth_type_try_from_invalid() {
-        assert!(AuthType::try_from("basic").is_err());
-        assert!(AuthType::try_from("PLAIN").is_err());
+        assert!(AuthType::from_str("basic").is_err());
+        assert!(AuthType::from_str("PLAIN").is_err());
     }
 
     #[test]
     fn test_account_provider_roundtrip() {
         for provider in [AccountProvider::Google, AccountProvider::Other] {
             let s = provider.as_str();
-            let back = AccountProvider::try_from(s).unwrap();
+            let back = AccountProvider::from_str(s).unwrap();
             assert_eq!(back, provider);
         }
     }
