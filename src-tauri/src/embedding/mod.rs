@@ -11,12 +11,11 @@ use std::time::Duration;
 pub mod worker;
 
 /// 埋め込み専用の HTTP クライアントを構築する（classifier::build_http_client と
-/// 構造は同じ、タイムアウトのみ異なる）。
-/// classifier のチャット用クライアントは 30 秒だが、埋め込みは bge-m3 の
-/// コールドロード＋16件バッチの合計で 30 秒を正当に超えうる。同じ 30 秒に
-/// 揃えると reqwest タイムアウトが OllamaConnection にマップされ、バックフィルが
+/// 構造は同じ、プロキシを使わない点だけが異なる）。
+/// 埋め込みは bge-m3 のコールドロード＋16件バッチの合計で 30 秒を正当に超えうる。
+/// 30 秒で打ち切ると reqwest タイムアウトが OllamaConnection にマップされ、バックフィルが
 /// 無進捗のままキューに滞留し続ける（cold load を毎回払ってゼロ進捗）ため、
-/// 埋め込みには専用の長めのタイムアウトを設ける。
+/// 長めのタイムアウトを設ける。
 /// 埋め込みはローカルの Ollama にしか送らないので、常にプロキシを使わない。
 fn build_embedding_http_client() -> Result<reqwest::Client, AppError> {
     crate::classifier::ollama::local_http_client(Duration::from_secs(120))

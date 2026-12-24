@@ -7,8 +7,9 @@ use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
 use crate::error::AppError;
 
 // 思考トークンもこの上限に含まれる。思考は thinking_config で絞るが、切ることは
-// できないモデルがあるため、分類 JSON が途中で切れないだけの余裕を取る。
-const MAX_OUTPUT_TOKENS: u32 = 4096;
+// できないモデルがあるため、数十スレッド分の JSON が途中で切れないだけの余裕を取る
+// （Claude の MAX_TOKENS と同じ値）。
+const MAX_OUTPUT_TOKENS: u32 = 8192;
 /// Gemini 2.5 系の思考予算。0 は 2.5 Pro が、512 未満は 2.5 Flash-Lite が受け付けない。
 const THINKING_BUDGET_2_5: u32 = 512;
 const PUBLISHER: &str = "google";
@@ -294,10 +295,7 @@ mod tests {
         assert_eq!(json["systemInstruction"]["parts"][0]["text"], "sys");
         assert_eq!(json["contents"][0]["role"], "user");
         assert_eq!(json["contents"][0]["parts"][0]["text"], "usr");
-        assert_eq!(
-            json["generationConfig"]["maxOutputTokens"],
-            MAX_OUTPUT_TOKENS
-        );
+        assert_eq!(json["generationConfig"]["maxOutputTokens"], 8192);
         // Claude 用フィールドが混入していないこと
         assert!(json.get("anthropic_version").is_none());
         assert!(json.get("messages").is_none());

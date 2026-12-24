@@ -9,6 +9,7 @@
 //! はこのモジュールに集約する。
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Mutex;
 
 use rusqlite::Connection;
@@ -405,6 +406,26 @@ const RETRY_DELAYS: [std::time::Duration; 2] = [
 #[cfg(test)]
 const RETRY_DELAYS: [std::time::Duration; 2] = [std::time::Duration::ZERO; 2];
 
+pub(crate) async fn with_retry<T, F, Fut>(call: F) -> Result<T, AppError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let mut delays = RETRY_DELAYS.iter();
+    loop {
+        match call().await {
+            Err(AppError::LlmTransient(e)) => match delays.next() {
+                Some(delay) => {
+                    eprintln!("[warn] LLM の一時的な失敗のため再試行します: {e}");
+                    tokio::time::sleep(*delay).await;
+                }
+                None => return Err(AppError::LlmTransient(e)),
+            },
+            other => return other,
+        }
+    }
+}
+
 /// LLM の応答待ちの間にキャンセルを確かめる間隔。
 const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -456,22 +477,8 @@ pub async fn classify_one(
     };
 
     // --- 2. LLM 実行（ロック外） ---
-    let mut delays = RETRY_DELAYS.iter();
-    let raw = loop {
-        match classifier
-            .classify(&mail_summary, &project_summaries, &corrections)
-            .await
-        {
-            Err(AppError::LlmTransient(e)) => match delays.next() {
-                Some(delay) => {
-                    eprintln!("[warn] LLM の一時的な失敗のため再試行します: {e}");
-                    tokio::time::sleep(*delay).await;
-                }
-                None => return Err(AppError::LlmTransient(e)),
-            },
-            other => break other?,
-        }
-    };
+    let raw =
+        with_retry(|| classifier.classify(&mail_summary, &project_summaries, &corrections)).await?;
 
     // --- 3. 確信度ゲート + 永続化（ロック内） ---
     let model_id = classifier.model_id();

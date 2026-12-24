@@ -1,13 +1,21 @@
+use crate::classifier::overview_prompt::{
+    build_place_prompt, build_read_prompt, build_survey_prompt, PLACE_SYSTEM_PROMPT,
+    READ_SYSTEM_PROMPT, SURVEY_SYSTEM_PROMPT,
+};
 use crate::classifier::parse::extract_json;
 use crate::classifier::service::{
-    sanitize_proposed_text, PROPOSED_DESCRIPTION_MAX_CHARS, PROPOSED_NAME_MAX_CHARS,
+    sanitize_proposed_text, with_retry, PROPOSED_DESCRIPTION_MAX_CHARS, PROPOSED_NAME_MAX_CHARS,
 };
+use crate::classifier::LlmClassifier;
 use crate::error::AppError;
-use crate::models::classifier::MailSummary;
+use crate::models::classifier::{CorrectionEntry, MailSummary, ProjectSummary};
 use serde_json::Value;
 use std::collections::HashSet;
 
+pub const READ_CHUNK: usize = 10;
+pub const PLACE_CHUNK: usize = 40;
 pub const MAX_CANDIDATES: usize = 20;
+const SURVEY_MIN_DIGESTS: usize = 10;
 const MEMO_MAX_CHARS: usize = 100;
 const MEMO_MAX_ITEMS: usize = 5;
 const MAX_SHARED_SENDERS: usize = 50;
@@ -71,6 +79,119 @@ pub struct Placement {
     pub target: Target,
     pub confidence: f64,
     pub reason: String,
+}
+
+pub fn chunk_threads(threads: Vec<ThreadInput>, budget: Option<usize>) -> Vec<Vec<ThreadInput>> {
+    chunk_by_budget(threads, READ_CHUNK, budget, |chunk| {
+        prompt_chars(READ_SYSTEM_PROMPT, &build_read_prompt(chunk))
+    })
+}
+
+pub fn chunk_digests(
+    digests: Vec<ThreadDigest>,
+    ledger: &Ledger,
+    projects: &[ProjectSummary],
+    budget: Option<usize>,
+) -> Vec<Vec<ThreadDigest>> {
+    chunk_by_budget(digests, PLACE_CHUNK, budget, |chunk| {
+        prompt_chars(
+            PLACE_SYSTEM_PROMPT,
+            &build_place_prompt(chunk, ledger, projects),
+        )
+    })
+}
+
+pub async fn read_chunk(
+    llm: &dyn LlmClassifier,
+    threads: &[ThreadInput],
+) -> Result<Vec<ThreadDigest>, AppError> {
+    let prompt = build_read_prompt(threads);
+    let content = with_retry(|| llm.generate_text(READ_SYSTEM_PROMPT, &prompt)).await?;
+    parse_digests(&content, threads)
+}
+
+/// `digests` は新しい順に並べて渡す。入力に収まらない分は末尾から取り除く。
+/// 2 つ目の値は、取り除いたスレッドの番号。
+pub async fn survey(
+    llm: &dyn LlmClassifier,
+    digests: &mut Vec<ThreadDigest>,
+    projects: &[ProjectSummary],
+    corrections: &[CorrectionEntry],
+) -> Result<(Ledger, Vec<usize>), AppError> {
+    let keep = fitting_count(
+        SURVEY_MIN_DIGESTS,
+        digests.len(),
+        llm.input_char_budget(),
+        |count| {
+            prompt_chars(
+                SURVEY_SYSTEM_PROMPT,
+                &build_survey_prompt(&digests[..count], projects, corrections),
+            )
+        },
+    );
+    let dropped = digests.split_off(keep).iter().map(|d| d.number).collect();
+
+    let prompt = build_survey_prompt(digests, projects, corrections);
+    let content = with_retry(|| llm.generate_text(SURVEY_SYSTEM_PROMPT, &prompt)).await?;
+    Ok((parse_ledger(&content, &project_ids(projects))?, dropped))
+}
+
+/// `digests` は `chunk_digests` で分けた 1 つ分を渡す。
+pub async fn place_chunk(
+    llm: &dyn LlmClassifier,
+    digests: &[ThreadDigest],
+    ledger: &Ledger,
+    projects: &[ProjectSummary],
+) -> Result<Vec<Placement>, AppError> {
+    let prompt = build_place_prompt(digests, ledger, projects);
+    let content = with_retry(|| llm.generate_text(PLACE_SYSTEM_PROMPT, &prompt)).await?;
+    let numbers: Vec<usize> = digests.iter().map(|d| d.number).collect();
+    parse_placements(&content, &numbers, ledger, &project_ids(projects))
+}
+
+fn project_ids(projects: &[ProjectSummary]) -> HashSet<&str> {
+    projects.iter().map(|p| p.id.as_str()).collect()
+}
+
+fn prompt_chars(system: &str, user: &str) -> usize {
+    system.chars().count() + user.chars().count()
+}
+
+fn chunk_by_budget<T>(
+    mut items: Vec<T>,
+    max: usize,
+    budget: Option<usize>,
+    chars: impl Fn(&[T]) -> usize,
+) -> Vec<Vec<T>> {
+    let mut chunks = Vec::new();
+    while !items.is_empty() {
+        let count = fitting_count(1, max.min(items.len()), budget, |n| chars(&items[..n]));
+        let rest = items.split_off(count);
+        chunks.push(std::mem::replace(&mut items, rest));
+    }
+    chunks
+}
+
+/// 先頭から何件までなら `budget` に収まるか。収まらなくても `min` 件は残す。
+fn fitting_count(
+    min: usize,
+    max: usize,
+    budget: Option<usize>,
+    chars: impl Fn(usize) -> usize,
+) -> usize {
+    let Some(budget) = budget else {
+        return max;
+    };
+    let (mut low, mut high) = (min.min(max), max);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if chars(middle) <= budget {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
 }
 
 pub fn parse_digests(
@@ -272,6 +393,73 @@ fn known_id(value: &Value, project_ids: &HashSet<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classifier::TextGenerator;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+
+    /// 用意した応答を順に返し、受け取ったプロンプトを記録するスタブ。
+    struct ScriptedLlm {
+        budget: Option<usize>,
+        responses: Mutex<Vec<Result<String, AppError>>>,
+        prompts: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ScriptedLlm {
+        fn new(budget: Option<usize>, responses: Vec<Result<String, AppError>>) -> Self {
+            Self {
+                budget,
+                responses: Mutex::new(responses),
+                prompts: Mutex::new(vec![]),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TextGenerator for ScriptedLlm {
+        async fn generate_text(&self, system: &str, user: &str) -> Result<String, AppError> {
+            self.prompts
+                .lock()
+                .unwrap()
+                .push((system.into(), user.into()));
+            self.responses.lock().unwrap().remove(0)
+        }
+    }
+
+    #[async_trait]
+    impl LlmClassifier for ScriptedLlm {
+        fn model_id(&self) -> String {
+            "stub:test".into()
+        }
+
+        async fn health_check(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn input_char_budget(&self) -> Option<usize> {
+            self.budget
+        }
+    }
+
+    fn digests(count: usize) -> Vec<ThreadDigest> {
+        let threads: Vec<_> = (1..=count).map(thread).collect();
+        parse_digests(r#"{"threads":[]}"#, &threads).unwrap()
+    }
+
+    fn project(id: &str, description: &str) -> ProjectSummary {
+        ProjectSummary {
+            id: id.into(),
+            name: "案件".into(),
+            path: "案件".into(),
+            description: Some(description.into()),
+            recent_subjects: vec![],
+            top_senders: vec![],
+            context: None,
+        }
+    }
+
+    fn sizes<T>(chunks: &[Vec<T>]) -> Vec<usize> {
+        chunks.iter().map(Vec::len).collect()
+    }
 
     fn mail(subject: &str, from: &str, date: &str) -> MailSummary {
         MailSummary {
@@ -624,5 +812,159 @@ mod tests {
             parse_placements("なし", &[1], &ledger(&[]), &HashSet::new()),
             Err(AppError::InvalidLlmResponse(_))
         ));
+    }
+
+    // --- chunk_threads / chunk_digests ---
+
+    #[test]
+    fn test_chunk_threads_splits_by_ten() {
+        let chunks = chunk_threads((1..=25).map(thread).collect(), None);
+        assert_eq!(sizes(&chunks), [10, 10, 5]);
+        let numbers: Vec<_> = chunks.iter().flatten().map(|t| t.number).collect();
+        assert_eq!(numbers, (1..=25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_chunk_threads_respects_budget() {
+        let mut threads: Vec<_> = (1..=12).map(thread).collect();
+        for thread in &mut threads {
+            thread.mails[0].body_preview = "あ".repeat(900);
+        }
+        let size =
+            |chunk: &[ThreadInput]| prompt_chars(READ_SYSTEM_PROMPT, &build_read_prompt(chunk));
+        let budget = size(&threads[..3]);
+
+        let chunks = chunk_threads(threads.clone(), Some(budget));
+        assert_eq!(chunks[0].len(), 3);
+        assert!(chunks.iter().all(|chunk| size(chunk) <= budget));
+        assert_eq!(chunks.iter().flatten().count(), 12);
+
+        let chunks = chunk_threads(threads, Some(1));
+        assert_eq!(sizes(&chunks), [1; 12]);
+    }
+
+    #[test]
+    fn test_chunk_digests_splits_by_forty_and_budget() {
+        let (ledger, projects) = (ledger(&["N1"]), [project("p1", "説明")]);
+        let chunks = chunk_digests(digests(90), &ledger, &projects, None);
+        assert_eq!(sizes(&chunks), [40, 40, 10]);
+
+        let size = |chunk: &[ThreadDigest]| {
+            prompt_chars(
+                PLACE_SYSTEM_PROMPT,
+                &build_place_prompt(chunk, &ledger, &projects),
+            )
+        };
+        let budget = size(&digests(15));
+        let chunks = chunk_digests(digests(40), &ledger, &projects, Some(budget));
+        assert_eq!(chunks[0].len(), 15);
+        assert!(chunks.iter().all(|chunk| size(chunk) <= budget));
+        assert_eq!(chunks.iter().flatten().count(), 40);
+    }
+
+    // --- read_chunk / survey / place_chunk ---
+
+    #[tokio::test]
+    async fn test_read_chunk_retries_transient_failure() {
+        let llm = ScriptedLlm::new(
+            None,
+            vec![
+                Err(AppError::LlmTransient("429".into())),
+                Ok(r#"{"threads":[{"n":1,"topic":"用件"}]}"#.into()),
+            ],
+        );
+        let digests = read_chunk(&llm, &[thread(1)]).await.unwrap();
+        assert_eq!(digests[0].topic, "用件");
+        let prompts = llm.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], prompts[1]);
+        assert_eq!(prompts[0].0, READ_SYSTEM_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn test_read_chunk_does_not_retry_broken_response() {
+        let llm = ScriptedLlm::new(None, vec![Ok("なし".into())]);
+        assert!(matches!(
+            read_chunk(&llm, &[thread(1)]).await,
+            Err(AppError::InvalidLlmResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_survey_drops_oldest_digests_over_budget() {
+        let projects = [project("p1", "説明")];
+        let budget = prompt_chars(
+            SURVEY_SYSTEM_PROMPT,
+            &build_survey_prompt(&digests(12), &projects, &[]),
+        );
+        let llm = ScriptedLlm::new(
+            Some(budget),
+            vec![Ok(
+                r#"{"known":[{"project_id":"p1","how_to_tell":"送信者"}]}"#.into(),
+            )],
+        );
+        let mut digests = digests(15);
+
+        let (ledger, dropped) = survey(&llm, &mut digests, &projects, &[]).await.unwrap();
+
+        assert_eq!(dropped, [13, 14, 15]);
+        assert_eq!(digests.len(), 12);
+        assert_eq!(ledger.known[0].project_id, "p1");
+        let prompts = llm.prompts.lock().unwrap();
+        let (system, user) = &prompts[0];
+        assert_eq!(system, SURVEY_SYSTEM_PROMPT);
+        assert!(prompt_chars(system, user) <= budget);
+        assert!(user.contains("- n: 12\n") && !user.contains("- n: 13\n"));
+    }
+
+    #[tokio::test]
+    async fn test_survey_keeps_at_least_ten_digests() {
+        let projects = [project("p1", &"長".repeat(9000))];
+        for (count, kept) in [(15, 10), (4, 4)] {
+            let llm = ScriptedLlm::new(Some(5000), vec![Ok(r#"{"candidates":[]}"#.into())]);
+            let mut digests = digests(count);
+            let (_, dropped) = survey(&llm, &mut digests, &projects, &[]).await.unwrap();
+            assert_eq!(digests.len(), kept);
+            assert_eq!(dropped.len(), count - kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_survey_keeps_every_digest_without_budget() {
+        let llm = ScriptedLlm::new(None, vec![Ok(r#"{"candidates":[]}"#.into())]);
+        let mut digests = digests(200);
+        let (_, dropped) = survey(&llm, &mut digests, &[], &[]).await.unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(digests.len(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_place_chunk_returns_one_placement_per_digest() {
+        let llm = ScriptedLlm::new(
+            None,
+            vec![Ok(r#"{"placements":[
+                {"n":1,"to":"p1","confidence":0.8},
+                {"n":2,"to":"N1","confidence":0.6}
+            ]}"#
+            .into())],
+        );
+        let placements = place_chunk(
+            &llm,
+            &digests(3),
+            &ledger(&["N1"]),
+            &[project("p1", "説明")],
+        )
+        .await
+        .unwrap();
+        let targets: Vec<_> = placements.into_iter().map(|p| p.target).collect();
+        assert_eq!(
+            targets,
+            [
+                Target::Project("p1".into()),
+                Target::Candidate("N1".into()),
+                Target::Undecided
+            ]
+        );
+        assert_eq!(llm.prompts.lock().unwrap()[0].0, PLACE_SYSTEM_PROMPT);
     }
 }
