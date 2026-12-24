@@ -122,6 +122,17 @@ describe("一括分類の実行", () => {
     expect(store().progress).toBeNull();
   });
 
+  it("終わったら、表示中のアカウントの未読数を取り直す", async () => {
+    respond({ classify_batch: () => completed() });
+    await store().classifyAll("acc1");
+    expect(callsOf("get_unread_counts")).toEqual([["get_unread_counts", { accountId: "acc1" }]]);
+
+    invokeMock.mockClear();
+    useAccountStore.setState({ selectedAccountId: "acc2" });
+    await store().classifyAll("acc1");
+    expect(callsOf("get_unread_counts")).toHaveLength(0);
+  });
+
   it("候補を通数の多い順に並べる", async () => {
     respond({
       classify_batch: () =>

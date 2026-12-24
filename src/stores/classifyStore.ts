@@ -86,6 +86,8 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
       if (run !== generation && isSelected(accountId)) {
         void useMailStore.getState().fetchUnclassified(accountId);
       }
+      // 途中で終わった分類も、書き込み済みの割り当てで案件ごとの未読数が変わっている
+      if (isSelected(accountId)) void useMailStore.getState().fetchUnreadCounts(accountId);
     }
   };
 
