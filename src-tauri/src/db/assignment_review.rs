@@ -125,7 +125,7 @@ pub(crate) fn add_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(
 
 /// スレッド追従の除外トゥームストーンからメールを取り除く（冪等）。
 /// ユーザーが手動で割り当て直したときに「意思を変えた」として除外を解く。
-fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
+pub(crate) fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     conn.execute(
         "DELETE FROM follow_exclusions WHERE mail_id = ?1",
         params![mail_id],

@@ -164,6 +164,7 @@ impl UseCase for ApproveProjectCandidateUseCase {
             )?;
             for mail_id in included {
                 assignments::assign_mail(&tx, mail_id, &project.id, "user", Some(1.0))?;
+                assignment_review::remove_follow_exclusion(&tx, mail_id)?;
             }
             for mail_id in excluded {
                 assignment_review::add_follow_exclusion(&tx, mail_id)?;
@@ -497,6 +498,8 @@ mod tests {
     async fn test_approve_candidate_creates_project_and_assigns_mails() {
         let f = Fixture::new();
         f.add_mail("m2");
+        f.db.with_conn(|conn| assignment_review::add_follow_exclusion(conn, "m2"))
+            .expect("exclusion");
         f.propose(&["m1", "m2"]);
 
         let project = f
@@ -509,6 +512,7 @@ mod tests {
         assert_eq!(project["parent_id"], "p1");
         let project_id = project["id"].as_str().expect("id").to_string();
         assert_eq!(f.project_of("m2"), Some(project_id.clone()));
+        assert!(!f.is_follow_excluded("m2"), "以前の却下を取り消す");
         assert_eq!(f.assignment(), Some((project_id, "user".into())));
         assert!(!f.has_candidate());
         assert_eq!(
