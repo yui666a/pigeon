@@ -133,7 +133,8 @@ pub fn insert_archived_subtree(conn: &Connection) {
 
 /// 案件の一覧に出るメールの ID（昇順）。
 pub fn listed_mail_ids(conn: &Connection, project_id: &str) -> Vec<String> {
-    let page = crate::db::mails::get_thread_page_by_project(conn, project_id, 100, 0).unwrap();
+    let page =
+        crate::db::mails::get_thread_page_by_project(conn, project_id, 100, 0, false).unwrap();
     let mut ids: Vec<String> = page
         .threads
         .into_iter()

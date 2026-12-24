@@ -432,6 +432,8 @@ pub struct GetThreadsByProjectInput {
     /// 続きを取るには前回の `limit` + `offset` を渡し、`has_more` が
     /// false になるまで繰り返す。
     pub offset: Option<usize>,
+    /// true なら、INBOX の未読メールを含むスレッドだけを返す。省略時は false。
+    pub unread_only: Option<bool>,
 }
 
 /// 案件に紐づくスレッド一覧を1ページ分返す（読み取り）。
@@ -453,7 +455,13 @@ impl UseCase for GetThreadsByProjectUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let (limit, offset) = resolve_page_window(input.limit, input.offset);
         ctx.with_conn(|conn| {
-            mails::get_thread_page_by_project(conn, &input.project_id, limit, offset)
+            mails::get_thread_page_by_project(
+                conn,
+                &input.project_id,
+                limit,
+                offset,
+                input.unread_only.unwrap_or(false),
+            )
         })
     }
 }
@@ -778,6 +786,7 @@ mod tests {
             project_id: "p1".into(),
             limit: None,
             offset: None,
+            unread_only: None,
         };
         assert_eq!(
             GetThreadsByProjectUseCase.risk(&input, &ctx).expect("risk"),
@@ -955,6 +964,7 @@ mod tests {
                     project_id: "p1".into(),
                     limit: Some(2),
                     offset: Some(0),
+                    unread_only: None,
                 },
                 &ctx,
             )

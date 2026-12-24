@@ -86,6 +86,7 @@ describe("ThreadList paging", () => {
         projectId: "p1",
         limit: 200,
         offset: 200,
+        unreadOnly: false,
       });
     });
     await waitFor(() => expect(screen.getByText("件名 200")).toBeInTheDocument());

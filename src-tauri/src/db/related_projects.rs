@@ -258,7 +258,7 @@ mod tests {
         let conn = setup();
         create_project(&conn, "b-child", Some("b"));
         add_related_project(&conn, "m1", "b-child").unwrap();
-        let page = mails::get_thread_page_by_project(&conn, "b", 10, 0).unwrap();
+        let page = mails::get_thread_page_by_project(&conn, "b", 10, 0, false).unwrap();
         let labels: Vec<&str> = page.threads[0]
             .projects
             .iter()
