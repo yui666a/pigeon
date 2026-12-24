@@ -344,7 +344,10 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         let mut current = 0;
         for chunk in chunk_digests(digests, ledger, projects, budget) {
             let mut assigned = Vec::new();
-            match place_chunk(self.classifier, &chunk, ledger, projects).await {
+            // 見渡す段階で読んだものを使い回さない。実行中に送信の許可を取り消した
+            // コンテキストや、アーカイブした案件を送り続けることになるため
+            let projects = self.project_summaries()?;
+            match place_chunk(self.classifier, &chunk, ledger, &projects).await {
                 Ok(placements) => {
                     tally.consecutive_failures = 0;
                     tally.placed_threads += chunk.len();
@@ -1290,6 +1293,38 @@ mod tests {
         assert_eq!(f.project_of("a").as_deref(), Some("p2"));
         assert_eq!(f.project_of("b").as_deref(), Some("p2"));
         assert_eq!(mail_ids(&done.candidates[0]), ["c"]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_stops_sending_context_revoked_meanwhile() {
+        let f = Fixture::with_threads(PLACE_CHUNK + 1);
+        let allow = |allowed| {
+            f.db.with_conn(|conn| {
+                crate::db::project_contexts::set_allow_cloud_context(conn, "p1", allowed)
+            })
+            .unwrap();
+        };
+        f.db.with_conn(|conn| {
+            crate::db::project_contexts::upsert_generated(conn, "p1", "許可した資料の内容", "h1")
+        })
+        .unwrap();
+        allow(true);
+        let llm = StageLlm::undecided().before(|call, nth| {
+            if (call, nth) == (Call::Place, 1) {
+                allow(false);
+            }
+            Reply::Answer
+        });
+
+        f.complete(&llm).await;
+
+        let calls = llm.calls.lock().unwrap();
+        let sent: Vec<bool> = calls
+            .iter()
+            .filter(|(call, _)| *call == Call::Place)
+            .map(|(_, prompt)| prompt.contains("許可した資料の内容"))
+            .collect();
+        assert_eq!(sent, [true, false]);
     }
 
     #[tokio::test]
