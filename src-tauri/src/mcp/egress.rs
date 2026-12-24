@@ -72,10 +72,10 @@ const ALLOWED_KEYS: &[&str] = &[
     "unclassified",
     "succeeded",
     "status",
-    "done",
-    "total",
-    "skipped",
-    "proposal",
+    "assigned",
+    "skipped_threads",
+    "remaining_threads",
+    "candidates",
     "fetched",
     "exhausted",
 ];
@@ -87,6 +87,9 @@ const CLASSIFICATION_MARKER: &str = "action";
 /// LLM の出力で、外部へ出す許可の無い案件コンテキストを引用しうるため返さない。
 /// 承認済みの案件と同じキー名（project_name / description）なので、別に扱う。
 const CLASSIFICATION_KEYS: &[&str] = &["mail_id", CLASSIFICATION_MARKER];
+
+/// 一括分類の新規案件の候補だけが持つキー。同じ理由で、対象のメール ID だけを返す。
+const CANDIDATE_MARKER: &str = "candidate_id";
 
 /// キーが案件 ID のマップ。中のキーは許可リストと照合せず、値が数値のものだけを返す。
 const COUNTS_BY_ID_KEY: &str = "by_project";
@@ -122,6 +125,9 @@ fn restrict_object(map: Map<String, Value>) -> Map<String, Value> {
             .filter(|(key, _)| CLASSIFICATION_KEYS.contains(&key.as_str()))
             .collect();
     }
+    if map.contains_key(CANDIDATE_MARKER) {
+        return Map::from_iter([("mail_ids".to_string(), candidate_mail_ids(&map))]);
+    }
     let mut out = Map::new();
     for (key, value) in map {
         if key == BODY_KEY {
@@ -139,6 +145,16 @@ fn restrict_object(map: Map<String, Value>) -> Map<String, Value> {
         }
     }
     out
+}
+
+fn candidate_mail_ids(candidate: &Map<String, Value>) -> Value {
+    candidate
+        .get("mails")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|mail| mail.get("mail_id")?.as_str())
+        .collect()
 }
 
 fn counts_only(value: Value) -> Value {
@@ -195,7 +211,7 @@ pub fn error_message(error: &AppError) -> String {
         } => {
             return format!(
                 "Classification aborted after repeated LLM failures \
-                 (processed: {processed}, skipped: {skipped})"
+                 (threads processed: {processed}, skipped: {skipped})"
             )
         }
         AppError::Database(_) => "Database error",
@@ -378,9 +394,11 @@ mod tests {
             unclassified: 1,
         };
         let done = ClassifyBatchOutcome::Completed {
-            done: 1,
-            total: 2,
-            skipped: 0,
+            assigned: 3,
+            unclassified: 2,
+            skipped_threads: 1,
+            remaining_threads: 4,
+            candidates: vec![],
         };
 
         let classified = ClassifyResponse {
@@ -397,7 +415,7 @@ mod tests {
         let cases = [
             case(GetAccountsUseCase, accounts, None),
             case(BulkMoveMailsUseCase, bulk.clone(), bulk_out.clone()),
-            // 提案で止まったときの形は別のテストで固定する
+            // 新規案件の候補の形は別のテストで固定する
             case(ClassifyBatchUseCase, done, None),
             case(
                 ClassifyMailUseCase,
@@ -479,21 +497,32 @@ mod tests {
                 reason: "資料によると…".into(),
             },
         };
-        let allowed = json!({ "mail_id": "m1", "action": "create" });
-
-        let paused = ClassifyBatchOutcome::Paused {
-            proposal: response.clone(),
-            done: 1,
-            total: 2,
-        };
-        assert_eq!(
-            restrict(serde_json::to_value(paused).expect("serialize")),
-            json!({ "status": "paused", "proposal": allowed, "done": 1, "total": 2 })
-        );
-        // classify_mail は分類結果をそのまま返す
         assert_eq!(
             restrict(serde_json::to_value(response).expect("serialize")),
-            allowed
+            json!({ "mail_id": "m1", "action": "create" })
+        );
+    }
+
+    #[test]
+    fn test_candidate_tells_only_mail_ids() {
+        let candidate = crate::classifier::candidates::ProjectCandidate {
+            parent_project_id: Some("p1".into()),
+            ..crate::test_helpers::project_candidate("c1", &["m1", "m2"])
+        };
+        let outcome = ClassifyBatchOutcome::Completed {
+            assigned: 3,
+            unclassified: 0,
+            skipped_threads: 0,
+            remaining_threads: 0,
+            candidates: vec![candidate],
+        };
+        assert_eq!(
+            restrict(serde_json::to_value(outcome).expect("serialize")),
+            json!({
+                "status": "completed", "assigned": 3, "unclassified": 0,
+                "skipped_threads": 0, "remaining_threads": 0,
+                "candidates": [{ "mail_ids": ["m1", "m2"] }],
+            })
         );
     }
 

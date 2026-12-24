@@ -205,8 +205,10 @@ impl UseCase for RejectProjectCandidateUseCase {
 
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         // もう無い候補の却下は、望んだ状態になっているので失敗にしない
-        if let Some((account_id, _)) = ctx.pending().get(&input.candidate_id)? {
+        if let Some((account_id, candidate)) = ctx.pending().get(&input.candidate_id)? {
             ctx.pending().remove_candidate(&input.candidate_id)?;
+            let mail_ids = candidate.mails.into_iter().map(|mail| mail.mail_id);
+            ctx.batches().defer(&account_id, mail_ids)?;
             super::follow_threads(ctx, &account_id);
         }
         Ok(())

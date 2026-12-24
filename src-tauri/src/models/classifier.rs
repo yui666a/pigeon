@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::classifier::candidates::ProjectCandidate;
+
 /// 分類プロンプトに載せる本文プレビューの最大文字数。
 pub const BODY_PREVIEW_CHARS: usize = 1000;
 
@@ -90,29 +92,43 @@ pub struct ClassifyResponse {
     pub result: ClassifyResult,
 }
 
-/// `classify_batch` の戻り値。1 invoke で「次の停止点（create 提案）or 完了/中断」
-/// まで進んだ結果を表す（設計: 2026-07-13-classify-batch-backend-design.md）。
-///
-/// `done` は処理済み件数、`total` はバッチ開始時のキュー長（再開しても不変）。
+/// `classify_batch` の戻り値。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ClassifyBatchOutcome {
-    /// キューを最後まで処理した。`skipped` は LLM の失敗で分類できずに飛ばした件数
+    /// 最後まで進んだ。`assigned` と `unclassified` は対象のスレッドのメールの通数で、
+    /// スレッド追従を済ませた後の値。候補に載ったメールはどちらにも入らない
     Completed {
-        done: usize,
-        total: usize,
-        skipped: usize,
+        assigned: usize,
+        unclassified: usize,
+        /// LLM の失敗で分類できなかったスレッド数
+        skipped_threads: usize,
+        /// 1 回の上限や LLM の入力に収まらず、対象にしなかったスレッド数
+        remaining_threads: usize,
+        candidates: Vec<ProjectCandidate>,
     },
-    /// 新規案件提案（create）で停止。承認/却下後に再 invoke で続きから再開する
-    Paused {
-        proposal: ClassifyResponse,
-        done: usize,
-        total: usize,
-    },
-    /// `cancel_classification` により中断（バッチは破棄済み）
-    Cancelled { done: usize, total: usize },
-    /// 同一アカウントのバッチが実行中のため何もしなかった
+    /// `cancel_classification` により中断した。書き込み済みの割り当ては残る
+    Cancelled,
+    /// 同じアカウントの一括分類が実行中のため、何もしなかった
     AlreadyRunning,
+}
+
+/// 一括分類の進捗。`current` と `total` はスレッド数。
+#[derive(Debug, Clone, Serialize)]
+pub struct ClassifyProgress {
+    pub phase: ClassifyPhase,
+    pub current: usize,
+    pub total: usize,
+    /// 直前の 1 回分で既存の案件に割り当てたメール
+    pub assigned_mail_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifyPhase {
+    Reading,
+    Surveying,
+    Placing,
 }
 
 #[cfg(test)]

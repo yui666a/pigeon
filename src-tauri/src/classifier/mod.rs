@@ -1,4 +1,5 @@
 pub mod anthropic_common;
+pub mod batch;
 pub mod candidates;
 pub mod claude;
 pub mod claude_vertex;
