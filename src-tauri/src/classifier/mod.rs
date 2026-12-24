@@ -4,6 +4,8 @@ pub mod claude_vertex;
 pub mod factory;
 pub mod gemini_vertex;
 pub mod ollama;
+pub mod overview;
+pub mod overview_prompt;
 pub mod parse;
 pub mod project_summaries;
 pub mod prompt;
