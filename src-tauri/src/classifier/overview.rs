@@ -110,33 +110,40 @@ pub async fn read_chunk(
     parse_digests(&content, threads)
 }
 
+/// 見渡す段階に渡す、案件と訂正履歴。
+pub type SurveyContext = (Vec<ProjectSummary>, Vec<CorrectionEntry>);
+
 /// `digests` は優先する順（後ろへ回したスレッドは最後）に並べて渡す。入力か応答に
 /// 収まらない分は末尾から取り除く。2 つ目の値は、取り除いたスレッドの番号。
 /// 失敗したとき、`digests` には最後に渡した分が残る。
+///
+/// 案件と訂正履歴を値で受け取らないのは、やり直すまでの間に送信の許可を取り消された
+/// コンテキストを、送り続けないため。
 pub async fn survey(
     llm: &dyn LlmClassifier,
     digests: &mut Vec<ThreadDigest>,
-    projects: &[ProjectSummary],
-    corrections: &[CorrectionEntry],
+    load_context: impl Fn() -> Result<SurveyContext, AppError>,
 ) -> Result<(Ledger, Vec<usize>), AppError> {
-    let keep = fitting_count(
-        MIN_DIGESTS,
-        digests.len(),
-        llm.input_char_budget(),
-        |count| {
-            prompt_chars(
-                SURVEY_SYSTEM_PROMPT,
-                &build_survey_prompt(&digests[..count], projects, corrections),
-            )
-        },
-    );
-    let mut dropped: Vec<usize> = digests.split_off(keep).iter().map(|d| d.number).collect();
-
+    let mut dropped = Vec::new();
     loop {
-        let prompt = build_survey_prompt(digests, projects, corrections);
+        let (projects, corrections) = load_context()?;
+        let keep = fitting_count(
+            MIN_DIGESTS,
+            digests.len(),
+            llm.input_char_budget(),
+            |count| {
+                prompt_chars(
+                    SURVEY_SYSTEM_PROMPT,
+                    &build_survey_prompt(&digests[..count], &projects, &corrections),
+                )
+            },
+        );
+        dropped.extend(digests.split_off(keep).iter().map(|d| d.number));
+
+        let prompt = build_survey_prompt(digests, &projects, &corrections);
         let ledger = with_retry(|| llm.generate_text(SURVEY_SYSTEM_PROMPT, &prompt))
             .await
-            .and_then(|content| parse_ledger(&content, &project_ids(projects)));
+            .and_then(|content| parse_ledger(&content, &project_ids(&projects)));
         match ledger {
             // 同じ入力では聞き直さない。案件が多くて出力の上限で切れた応答は、また同じ所で切れる
             Err(AppError::InvalidLlmResponse(e)) if digests.len() > MIN_DIGESTS => {
@@ -912,6 +919,10 @@ mod tests {
         ));
     }
 
+    fn context(projects: &[ProjectSummary]) -> impl Fn() -> Result<SurveyContext, AppError> + '_ {
+        || Ok((projects.to_vec(), vec![]))
+    }
+
     #[tokio::test]
     async fn test_survey_drops_oldest_digests_over_budget() {
         let projects = [project("p1", "説明")];
@@ -927,7 +938,9 @@ mod tests {
         );
         let mut digests = digests(15);
 
-        let (ledger, dropped) = survey(&llm, &mut digests, &projects, &[]).await.unwrap();
+        let (ledger, dropped) = survey(&llm, &mut digests, context(&projects))
+            .await
+            .unwrap();
 
         assert_eq!(dropped, [13, 14, 15]);
         assert_eq!(digests.len(), 12);
@@ -945,7 +958,9 @@ mod tests {
         for (count, kept) in [(15, 10), (4, 4)] {
             let llm = ScriptedLlm::new(Some(5000), vec![Ok(r#"{"candidates":[]}"#.into())]);
             let mut digests = digests(count);
-            let (_, dropped) = survey(&llm, &mut digests, &projects, &[]).await.unwrap();
+            let (_, dropped) = survey(&llm, &mut digests, context(&projects))
+                .await
+                .unwrap();
             assert_eq!(digests.len(), kept);
             assert_eq!(dropped.len(), count - kept);
         }
@@ -955,7 +970,7 @@ mod tests {
     async fn test_survey_keeps_every_digest_without_budget() {
         let llm = ScriptedLlm::new(None, vec![Ok(r#"{"candidates":[]}"#.into())]);
         let mut digests = digests(200);
-        let (_, dropped) = survey(&llm, &mut digests, &[], &[]).await.unwrap();
+        let (_, dropped) = survey(&llm, &mut digests, context(&[])).await.unwrap();
         assert!(dropped.is_empty());
         assert_eq!(digests.len(), 200);
     }
@@ -980,7 +995,7 @@ mod tests {
         );
         let mut digests = digests(52);
 
-        let (_, mut dropped) = survey(&llm, &mut digests, &[], &[]).await.unwrap();
+        let (_, mut dropped) = survey(&llm, &mut digests, context(&[])).await.unwrap();
 
         dropped.sort_unstable();
         assert_eq!(dropped, (13..=52).collect::<Vec<_>>());
@@ -998,7 +1013,7 @@ mod tests {
             let llm = ScriptedLlm::new(None, vec![cut_off(), cut_off()]);
             let mut digests = digests(count);
 
-            let error = survey(&llm, &mut digests, &[], &[]).await.unwrap_err();
+            let error = survey(&llm, &mut digests, context(&[])).await.unwrap_err();
 
             assert!(matches!(error, AppError::InvalidLlmResponse(_)), "{error}");
             assert_eq!(llm.prompts.lock().unwrap().len(), calls);
@@ -1016,7 +1031,7 @@ mod tests {
         let llm = ScriptedLlm::new(None, vec![busy(), busy(), busy()]);
         let mut digests = digests(40);
 
-        let error = survey(&llm, &mut digests, &[], &[]).await.unwrap_err();
+        let error = survey(&llm, &mut digests, context(&[])).await.unwrap_err();
 
         assert!(matches!(error, AppError::LlmTransient(_)), "{error}");
         assert_eq!(digests.len(), 40);

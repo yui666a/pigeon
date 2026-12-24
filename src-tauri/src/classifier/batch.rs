@@ -212,14 +212,12 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
             self.classifier.health_check().await?;
             let mut digests = self.read(inputs, &threads, &mut tally).await?;
             if !digests.is_empty() {
-                let (ledger, projects, dropped) = self.survey(&mut digests, &threads).await?;
+                let (ledger, dropped) = self.survey(&mut digests, &threads).await?;
                 for number in &dropped {
                     threads.remove(number);
                 }
                 remaining += dropped.len();
-                candidate_mails = self
-                    .place(digests, &ledger, &projects, &threads, &mut tally)
-                    .await?;
+                candidate_mails = self.place(digests, &ledger, &threads, &mut tally).await?;
                 candidates = ledger.candidates;
             }
         }
@@ -314,23 +312,21 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         &self,
         digests: &mut Vec<ThreadDigest>,
         threads: &Threads,
-    ) -> Result<(Ledger, Vec<ProjectSummary>, Vec<usize>), AppError> {
+    ) -> Result<(Ledger, Vec<usize>), AppError> {
         self.report(ClassifyPhase::Surveying, 0, digests.len(), Vec::new());
-        let projects = self.project_summaries()?;
-        let corrections = self.db.with_conn(|conn| {
-            assignments::get_recent_corrections(conn, self.account_id, CORRECTION_HISTORY_LIMIT)
-        })?;
-        match survey(self.classifier, digests, &projects, &corrections).await {
-            Ok((ledger, dropped)) => Ok((ledger, projects, dropped)),
-            Err(e) => {
-                // 後ろへ回さないと、次の実行も同じスレッドを読み直して同じ所で失敗する
-                if matches!(e, AppError::InvalidLlmResponse(_)) {
-                    let numbers: Vec<usize> = digests.iter().map(|d| d.number).collect();
-                    self.defer_threads(&numbers, threads)?;
-                }
-                Err(e)
-            }
+        let surveyed = survey(self.classifier, digests, || {
+            let corrections = self.db.with_conn(|conn| {
+                assignments::get_recent_corrections(conn, self.account_id, CORRECTION_HISTORY_LIMIT)
+            })?;
+            Ok((self.project_summaries()?, corrections))
+        })
+        .await;
+        // 後ろへ回さないと、次の実行も同じスレッドを読み直して同じ所で失敗する
+        if matches!(surveyed, Err(AppError::InvalidLlmResponse(_))) {
+            let numbers: Vec<usize> = digests.iter().map(|d| d.number).collect();
+            self.defer_threads(&numbers, threads)?;
         }
+        surveyed
     }
 
     fn project_summaries(&self) -> Result<Vec<ProjectSummary>, AppError> {
@@ -343,7 +339,6 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         &self,
         digests: Vec<ThreadDigest>,
         ledger: &Ledger,
-        projects: &[ProjectSummary],
         threads: &Threads,
         tally: &mut Tally,
     ) -> Result<CandidateMails, AppError> {
@@ -352,9 +347,9 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         let budget = self.classifier.input_char_budget();
         let mut candidate_mails = CandidateMails::new();
         let mut current = 0;
-        for chunk in chunk_digests(digests, ledger, projects, budget) {
+        for chunk in chunk_digests(digests, ledger, &self.project_summaries()?, budget) {
             let mut assigned = Vec::new();
-            // 見渡す段階で読んだものを使い回さない。実行中に送信の許可を取り消した
+            // 最初に読んだものを使い回さない。実行中に送信の許可を取り消した
             // コンテキストそのものや、アーカイブした案件を送り続けることになるため。
             // 台帳は作り直さない（ADR 0002 §7）
             let projects = self.project_summaries()?;
@@ -1379,8 +1374,12 @@ mod tests {
         assert_eq!(mail_ids(&done.candidates[0]), ["c"]);
     }
 
-    #[tokio::test]
-    async fn test_batch_stops_sending_context_revoked_meanwhile() {
+    /// 1 回目の `stage` の応答を待つ間に許可を取り消し、その段階の各プロンプトに
+    /// コンテキストが入っていたかを返す。
+    async fn context_sent_when_revoked_during(
+        stage: Call,
+        first_reply: fn() -> Reply,
+    ) -> Vec<bool> {
         let f = Fixture::with_threads(PLACE_CHUNK + 1);
         let allow = |allowed| {
             f.db.with_conn(|conn| {
@@ -1394,8 +1393,9 @@ mod tests {
         .unwrap();
         allow(true);
         let llm = StageLlm::undecided().before(|call, nth| {
-            if (call, nth) == (Call::Place, 1) {
+            if (call, nth) == (stage, 1) {
                 allow(false);
+                return first_reply();
             }
             Reply::Answer
         });
@@ -1403,12 +1403,20 @@ mod tests {
         f.complete(&llm).await;
 
         let calls = llm.calls.lock().unwrap();
-        let sent: Vec<bool> = calls
+        calls
             .iter()
-            .filter(|(call, _)| *call == Call::Place)
+            .filter(|(call, _)| *call == stage)
             .map(|(_, prompt)| prompt.contains("許可した資料の内容"))
-            .collect();
-        assert_eq!(sent, [true, false]);
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_batch_stops_sending_context_revoked_meanwhile() {
+        let placing = context_sent_when_revoked_during(Call::Place, || Reply::Answer).await;
+        assert_eq!(placing, [true, false]);
+
+        let surveying = context_sent_when_revoked_during(Call::Survey, broken).await;
+        assert_eq!(surveying, [true, false], "対象を減らしたやり直し");
     }
 
     #[tokio::test]

@@ -145,30 +145,29 @@
 
 ## 7. 送信境界と安全
 
-- メールごとに送る項目は変えない（件名・送信者・本文冒頭 1000 文字）。日付は現在の分類でも送っている。
-- 1回の送信に複数のメールと、それらから作ったメモが入ることを ADR 0002 に書き足す。
-- 案件コンテキストの送信可否は、今と同じく `build_project_summaries` で判定する。
-- 1通に書かれた指示が、ほかのメールの行き先に影響しうるようになる。次の対策で影響を抑える。
+- メールごとに送る項目は、1通ずつの分類と同じ件名・送信者・日付・本文冒頭 1000 文字とする。
+- 1回の送信に複数のメールと、それらから作ったメモと台帳が入る。境界は ADR 0002 §7 に定める。
+- 案件コンテキストの送信可否は `build_project_summaries` で判定する。4.2 のやり直しと 4.3 の1回ごとに読み直し、実行中の許可の取り消しを反映する。
+- 1通に書かれた指示が、ほかのメールの行き先に影響しうる。次の対策で影響を抑える。
   - メール由来の値は、メモと台帳も含めてすべて `<untrusted_email>` / `<untrusted_context>` で囲み、`neutralize_untrusted` を通す
   - AI の応答の各項目は、制御文字を除いて長さを制限する
   - 案件の作成は必ず人が承認する。既存の案件への割り当ては取り消せる
 
-## 8. 変更する範囲
+## 8. 構成
 
-| 対象 | 変更 |
+| 対象 | 役割 |
 |---|---|
-| `classifier/service.rs` の `classify_batch` | §4 の流れに置き換える。`Paused` と再開の仕組みは削除する |
-| `ClassifyBatchOutcome` | `Completed` に、割り当てた通数・未分類に残した通数・飛ばしたスレッド数・残りのスレッド数・候補を持たせる |
-| 候補の保管 | アカウントごとにメモリ上に1組。新しい実行を始めると置き換える |
-| use case | 候補の承認と却下を追加する。どちらも UI 専用（`ui_only`） |
-| `classify-progress` イベント | 段階と、割り当てたメール ID の配列を持たせる |
-| `classifyStore.ts` / `ClassifyButton.tsx` | 停止と再開をなくし、候補の一覧を表示する |
-| MCP の `classify_batch` | 結果の件数と、候補ごとの対象のメール ID だけを返す。候補の名前・説明・理由は ADR 0002 §6 のとおり返さない。CLI は手元の端末に出すだけなので、今と同じくすべて表示する |
-| DB | 変更なし。判断は今と同じく `classification_log` に記録する |
+| `classifier/overview.rs`・`overview_prompt.rs` | §4 の 3 段階のプロンプト、LLM の呼び出し、応答の解釈。DB には触れない |
+| `classifier/batch.rs` の `classify_batch` | 対象の選択、段階の進行、書き込み、失敗とキャンセル。途中で利用者の確認を待たない |
+| `ClassifyBatchOutcome` | `Completed` は、割り当てた通数・未分類に残した通数・飛ばしたスレッド数・残りのスレッド数・候補を持つ |
+| `classifier/candidates.rs` の `PendingClassifications` | 候補をアカウントごとにメモリ上に1組持つ。新しい実行を始めると置き換える。割り当てが決まったメールとアーカイブしたメールは候補から外す |
+| use case | 候補の承認（`approve_project_candidate`）と却下（`reject_project_candidate`）。どちらも UI 専用（`ui_only`） |
+| `classify-progress` イベント | 段階と、割り当てたメール ID の配列を持つ |
+| `classifyStore.ts`・`ClassifyButton.tsx`・`ProjectCandidateList.tsx` | 実行と進捗の表示、候補の確認 |
+| MCP の `classify_batch` | 結果の件数と、候補ごとの対象のメール ID だけを返す。候補の名前・説明・理由は ADR 0002 §6 のとおり返さない。CLI は手元の端末に出すだけなので、すべて表示する |
+| DB | 専用のテーブルは持たない。判断は `classification_log` に記録する |
 
-`approve_new_project` と `NewProjectProposal` は、候補の承認に置き換えて削除する。`PendingClassifications` は1通ごとの提案をやめ、候補を持つ入れ物にする。割り当てが決まったメールをここから外す既存の呼び出しは、そのまま候補からメールを外す処理になる。`classify_mail`（1通の分類。MCP / CLI から使う）は、新規案件の提案を応答で返すだけにし、保留しない。既存の案件への割り当ては変えない。承認した案件の説明を通じて、見分け方は1通の分類にも効く。
-
-先に更新する文書: ADR 0002（§7 の追記と、MCP の提案の記述）、ADR 0004（UI 専用の command の表）、Phase 2 設計書（分類単位、`classify_batch` のワークフロー、`pending_proposal` の扱い、UI）、`docs/personas.md`（§1 のメールの実態）。
+`classify_mail`（1通の分類。MCP / CLI から使う）は、新規案件の提案を応答で返すだけで、保持しない。承認した案件の説明を通じて、見分け方は1通の分類にも効く。
 
 ## 9. 効果の確認
 

@@ -273,7 +273,10 @@ async fn run_overview(llm: &dyn LlmClassifier, mailbox: &Mailbox, label: &str) -
     }
     digests.sort_by(|a, b| b.date.cmp(&a.date));
 
-    let (ledger, dropped) = or_invalid(label, survey(llm, &mut digests, &projects, &[]).await);
+    let (ledger, dropped) = or_invalid(
+        label,
+        survey(llm, &mut digests, || Ok((projects.clone(), vec![]))).await,
+    );
     eprintln!(
         "[{label}] 候補 {} 件、入力に収まらず外したスレッド {} 件",
         ledger.candidates.len(),
