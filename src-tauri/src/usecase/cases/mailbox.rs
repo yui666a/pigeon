@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::Deserialize;
 
+use crate::classifier::candidates::PendingClassifications;
 use crate::context::Ctx;
 use crate::credentials::resolve_imap_credentials;
 use crate::db::{accounts, mails, settings};
@@ -96,7 +97,14 @@ impl UseCase for ArchiveMailUseCase {
         let archive_folder =
             ctx.with_conn(|conn| settings::get_or_default(conn, "archive_folder", "Archive"))?;
         let mut creds = CredentialCache::new(ctx.secure_store()?);
-        archive_mail_inner(ctx.db(), &archive_folder, &mut creds, &input.mail_id).await
+        archive_mail_inner(
+            ctx.db(),
+            ctx.pending(),
+            &archive_folder,
+            &mut creds,
+            &input.mail_id,
+        )
+        .await
     }
 }
 
@@ -206,7 +214,14 @@ impl UseCase for BulkArchiveMailsUseCase {
         let mut creds = CredentialCache::new(ctx.secure_store()?);
         let mut result = BulkResult::new();
         for mail_id in input.mail_ids {
-            let outcome = archive_mail_inner(ctx.db(), &archive_folder, &mut creds, &mail_id).await;
+            let outcome = archive_mail_inner(
+                ctx.db(),
+                ctx.pending(),
+                &archive_folder,
+                &mut creds,
+                &mail_id,
+            )
+            .await;
             result.push(mail_id, outcome);
         }
         creds.finish(result)
@@ -321,6 +336,7 @@ async fn delete_mail_inner(
 /// スレッド・検索は維持される。
 async fn archive_mail_inner(
     state: &DbState,
+    pending: &PendingClassifications,
     archive_folder: &str,
     creds: &mut CredentialCache<'_>,
     mail_id: &str,
@@ -342,7 +358,11 @@ async fn archive_mail_inner(
         imap_client::archive_message_remote(&account, &credentials, &location, copy_dest).await?;
     }
 
-    state.with_conn(|conn| mails::update_folder(conn, mail_id, "Archive"))
+    state.with_conn(|conn| {
+        mails::update_folder(conn, mail_id, "Archive")?;
+        // 残すと、アーカイブを解除したときに、画面の候補に無いメールが承認で案件へ入る
+        pending.remove(mail_id)
+    })
 }
 
 fn unarchive_mail_inner(conn: &rusqlite::Connection, mail_id: &str) -> Result<(), AppError> {
@@ -798,6 +818,45 @@ mod tests {
             .expect("run");
         assert!(out.threads.is_empty());
         assert!(!out.has_more);
+    }
+
+    #[tokio::test]
+    async fn test_archived_mail_leaves_the_candidate_and_does_not_come_back() {
+        for (name, input) in [
+            ("archive_mail", serde_json::json!({ "mail_id": "m1" })),
+            (
+                "bulk_archive_mails",
+                serde_json::json!({ "mail_ids": ["m1"] }),
+            ),
+        ] {
+            let (db, pending, batches, locks) = build_states();
+            insert_mail_in_folder(&db, "m1", "INBOX");
+            insert_mail_in_folder(&db, "m2", "INBOX");
+            // サーバーに触れずにアーカイブできるようにする
+            db.with_conn(|conn| Ok(conn.execute("UPDATE mails SET uid_confirmed = 0", [])?))
+                .unwrap();
+            let candidate = crate::test_helpers::project_candidate("c1", &["m1", "m2"]);
+            pending.replace("acc1", vec![candidate]).unwrap();
+            let store = test_secure_store();
+            let ctx = Ctx::new_for_test(&db, &pending, &batches, &locks).with_secure_store(&store);
+            let mut registry = Registry::new();
+            register_mailbox_cases(&mut registry);
+
+            for (name, input) in [
+                (name, input),
+                ("unarchive_mail", serde_json::json!({ "mail_id": "m1" })),
+            ] {
+                crate::usecase::dispatch(&registry, name, input, &ctx)
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                pending.mail_ids("acc1").unwrap(),
+                std::collections::HashSet::from(["m2".to_string()]),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
