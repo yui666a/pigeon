@@ -1,12 +1,13 @@
 //! 架空の受信箱で、受信箱全体を見渡す分類と 1 通ずつの分類を比べる評価。
 //!
-//! LLM を使うテストは手動で実行する。条件が揃わない環境では自動で skip する:
-//!   - Gemini: `secrets/pigeon-vertex-sa.json` と環境変数 `PIGEON_VERTEX_PROJECT`
-//!   - Ollama: 環境変数 `PIGEON_EVAL_OLLAMA_MODEL`（値を出すだけで、合否には使わない）
+//! LLM を使うテストは手動で実行する。環境変数が無ければ自動で skip する:
+//!   - Gemini: `PIGEON_VERTEX_PROJECT`（リポジトリ直下の `secrets/pigeon-vertex-sa.json` も要る）
+//!   - Ollama: `PIGEON_EVAL_OLLAMA_MODEL`（値を出すだけで、合否には使わない）
 //!
 //! 実行例:
 //!   PIGEON_VERTEX_PROJECT=your-project cargo test --test mailbox_overview_eval live_ -- --nocapture
 
+use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
 use pigeon_lib::classifier::gemini_vertex::GeminiVertexClassifier;
 use pigeon_lib::classifier::ollama::OllamaClassifier;
@@ -14,7 +15,7 @@ use pigeon_lib::classifier::overview::{
     chunk_digests, chunk_threads, place_chunk, read_chunk, survey, Target, ThreadInput,
 };
 use pigeon_lib::classifier::service::CONFIDENCE_UNCERTAIN;
-use pigeon_lib::classifier::LlmClassifier;
+use pigeon_lib::classifier::{LlmClassifier, TextGenerator};
 use pigeon_lib::error::AppError;
 use pigeon_lib::models::classifier::{
     ClassifyAction, ClassifyResult, MailSummary, ProjectSummary, BODY_PREVIEW_CHARS,
@@ -22,10 +23,14 @@ use pigeon_lib::models::classifier::{
 use serde::Deserialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+const SINGLE_MAIL: &str = "1 通ずつ";
 const OVERVIEW_RUNS: usize = 3;
 const CONCURRENT_REQUESTS: usize = 4;
+/// `LlmClassifier::classify` が、読めない応答を未分類に置き換えたときの理由の書き出し。
+const UNPARSED_REASON: &str = "LLMの応答を解析できませんでした";
 
 #[derive(Deserialize)]
 struct Mailbox {
@@ -225,60 +230,50 @@ fn target_of(placements: &Placements, number: usize) -> &Target {
 
 struct Outcome {
     placements: Placements,
-    /// 候補の番号 → 名前と見分け方（1 通ずつの分類では説明）
-    candidates: BTreeMap<String, (String, String)>,
-    /// LLM の失敗で判断を得られなかったスレッドの数
-    failed: usize,
+    candidates: BTreeMap<String, CandidateInfo>,
+    /// 応答を読めず、製品の規則で未分類になった呼び出しの数
+    unparsed: usize,
 }
 
-/// 製品が飛ばして続ける失敗だけを未分類として数える。
-// 接続や認証の失敗は数えない。環境の問題が分類の成績に化けるため
-fn count_as_unclassified(label: &str, error: AppError) {
-    match error {
-        AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_) => {
-            eprintln!("[{label}] 失敗したため未分類として数える: {error}");
-        }
-        other => panic!("[{label}] 評価を続けられない失敗: {other}"),
-    }
+struct CandidateInfo {
+    name: String,
+    /// 見分け方（1 通ずつの分類では説明）
+    how_to_tell: String,
+    parent: Option<String>,
+}
+
+/// LLM の呼び出しの失敗で評価を打ち切る。
+// 未分類として数えない。環境の問題が一方の成績だけを下げ、比較の結論を変えるため
+fn or_invalid<T>(label: &str, result: Result<T, AppError>) -> T {
+    result.unwrap_or_else(|e| {
+        panic!("[{label}] 評価は無効（合否の判定ではない）。LLM の呼び出しに失敗した: {e}")
+    })
+}
+
+fn name_of(projects: &[ProjectSummary], id: Option<&str>) -> Option<String> {
+    let project = projects.iter().find(|p| Some(p.id.as_str()) == id)?;
+    Some(project.name.clone())
 }
 
 async fn run_overview(llm: &dyn LlmClassifier, mailbox: &Mailbox, label: &str) -> Outcome {
     let projects = project_summaries(mailbox);
     let budget = llm.input_char_budget();
-    let mut failed = 0;
 
     let chunks = chunk_threads(
         mailbox.threads.iter().map(FixtureThread::input).collect(),
         budget,
     );
     let mut reads = stream::iter(&chunks)
-        .map(|chunk| async move { (chunk.len(), read_chunk(llm, chunk).await) })
+        .map(|chunk| read_chunk(llm, chunk))
         .buffered(CONCURRENT_REQUESTS);
     let mut digests = Vec::new();
-    while let Some((size, result)) = reads.next().await {
-        match result {
-            Ok(read) => digests.extend(read),
-            Err(e) => {
-                count_as_unclassified(label, e);
-                failed += size;
-            }
-        }
+    while let Some(result) = reads.next().await {
+        digests.extend(or_invalid(label, result));
         eprintln!("[{label}] 読んだスレッド: {}", digests.len());
     }
     digests.sort_by(|a, b| b.date.cmp(&a.date));
 
-    let digest_count = digests.len();
-    let (ledger, dropped) = match survey(llm, &mut digests, &projects, &[]).await {
-        Ok(result) => result,
-        Err(e) => {
-            count_as_unclassified(label, e);
-            return Outcome {
-                placements: Placements::new(),
-                candidates: BTreeMap::new(),
-                failed: failed + digest_count,
-            };
-        }
-    };
+    let (ledger, dropped) = or_invalid(label, survey(llm, &mut digests, &projects, &[]).await);
     eprintln!(
         "[{label}] 候補 {} 件、入力に収まらず外したスレッド {} 件",
         ledger.candidates.len(),
@@ -286,29 +281,17 @@ async fn run_overview(llm: &dyn LlmClassifier, mailbox: &Mailbox, label: &str) -
     );
 
     let chunks = chunk_digests(digests, &ledger, &projects, budget);
-    let (ledger_ref, projects_ref) = (&ledger, &projects);
     let mut places = stream::iter(&chunks)
-        .map(|chunk| async move {
-            (
-                chunk.len(),
-                place_chunk(llm, chunk, ledger_ref, projects_ref).await,
-            )
-        })
+        .map(|chunk| place_chunk(llm, chunk, &ledger, &projects))
         .buffered(CONCURRENT_REQUESTS);
     let mut placements = Placements::new();
-    while let Some((size, result)) = places.next().await {
-        match result {
-            Ok(placed) => placements.extend(
-                placed
-                    .into_iter()
-                    .filter(|p| p.confidence >= CONFIDENCE_UNCERTAIN)
-                    .map(|p| (p.number, p.target)),
-            ),
-            Err(e) => {
-                count_as_unclassified(label, e);
-                failed += size;
-            }
-        }
+    while let Some(result) = places.next().await {
+        placements.extend(
+            or_invalid(label, result)
+                .into_iter()
+                .filter(|p| p.confidence >= CONFIDENCE_UNCERTAIN)
+                .map(|p| (p.number, p.target)),
+        );
     }
     drop(places);
     eprintln!("[{label}] 振り分けが終わった");
@@ -318,9 +301,16 @@ async fn run_overview(llm: &dyn LlmClassifier, mailbox: &Mailbox, label: &str) -
         candidates: ledger
             .candidates
             .into_iter()
-            .map(|c| (c.key, (c.name, c.how_to_tell)))
+            .map(|c| {
+                let info = CandidateInfo {
+                    name: c.name,
+                    how_to_tell: c.how_to_tell,
+                    parent: name_of(&projects, c.parent_project_id.as_deref()),
+                };
+                (c.key, info)
+            })
             .collect(),
-        failed,
+        unparsed: 0,
     }
 }
 
@@ -331,8 +321,8 @@ async fn classify_with_retry(
 ) -> Result<ClassifyResult, AppError> {
     for delay in [2, 8] {
         match llm.classify(mail, projects, &[]).await {
-            Ok(result) => return Ok(result),
-            Err(_) => tokio::time::sleep(Duration::from_secs(delay)).await,
+            Err(AppError::LlmTransient(_)) => tokio::time::sleep(Duration::from_secs(delay)).await,
+            other => return other,
         }
     }
     llm.classify(mail, projects, &[]).await
@@ -380,27 +370,39 @@ fn refresh_hints(
     project.top_senders = senders;
 }
 
-/// 1 通ずつの分類を、新しい順に全スレッドへ行う。新規案件の提案はすべて承認したものとする。
+/// 1 通ずつの分類を、全スレッドの全メールへ新しい順に行う。
+///
+/// - 新規案件の提案はすべて承認したものとし、以後の分類の候補に加える（同名は 1 つにまとめる）
+/// - 行き先が決まったスレッドの残りのメールは分類しない（製品のスレッド追従の近似）。
+///   未分類になったスレッドは、より古いメールで改めて試す
 async fn run_single_mail(llm: &dyn LlmClassifier, mailbox: &Mailbox) -> Outcome {
     let mut projects = project_summaries(mailbox);
     let mut assigned: HashMap<String, Vec<&FixtureMail>> = HashMap::new();
     let mut candidates = BTreeMap::new();
     let mut placements = Placements::new();
-    let mut failed = 0;
+    let mut unparsed = 0;
 
-    for (index, thread) in mailbox.threads.iter().enumerate() {
+    let mut mails: Vec<_> = mailbox
+        .threads
+        .iter()
+        .flat_map(|t| t.mails.iter().map(move |mail| (t.n, mail)))
+        .collect();
+    mails.sort_by(|(_, a), (_, b)| b.date.cmp(&a.date));
+
+    for (index, &(number, mail)) in mails.iter().enumerate() {
         if index % 10 == 0 {
-            eprintln!("[1 通ずつ] {index} / {}", mailbox.threads.len());
+            eprintln!("[{SINGLE_MAIL}] {index} / {}", mails.len());
         }
-        let mail = thread.newest();
-        let result = match classify_with_retry(llm, &mail.summary(), &projects).await {
-            Ok(result) => result,
-            Err(e) => {
-                count_as_unclassified("1 通ずつ", e);
-                failed += 1;
-                continue;
-            }
-        };
+        if placements.contains_key(&number) {
+            continue;
+        }
+        let result = or_invalid(
+            SINGLE_MAIL,
+            classify_with_retry(llm, &mail.summary(), &projects).await,
+        );
+        if result.reason.starts_with(UNPARSED_REASON) {
+            unparsed += 1;
+        }
         let project_id = match result.action {
             ClassifyAction::Assign { project_id }
                 if result.confidence >= CONFIDENCE_UNCERTAIN
@@ -422,10 +424,18 @@ async fn run_single_mail(llm: &dyn LlmClassifier, mailbox: &Mailbox) -> Outcome 
                 } else {
                     let id = format!("created-{:02}", candidates.len() + 1);
                     let description = clean(&description, 300);
+                    let parent = name_of(&projects, parent_project_id.as_deref());
                     let path = parent_project_id
                         .and_then(|parent| projects.iter().find(|p| p.id == parent))
                         .map_or_else(|| name.clone(), |p| format!("{} > {name}", p.path));
-                    candidates.insert(id.clone(), (name.clone(), description.clone()));
+                    candidates.insert(
+                        id.clone(),
+                        CandidateInfo {
+                            name: name.clone(),
+                            how_to_tell: description.clone(),
+                            parent,
+                        },
+                    );
                     projects.push(ProjectSummary {
                         id: id.clone(),
                         name,
@@ -441,38 +451,43 @@ async fn run_single_mail(llm: &dyn LlmClassifier, mailbox: &Mailbox) -> Outcome 
             _ => continue,
         };
 
-        let mails = assigned.entry(project_id.clone()).or_default();
-        mails.push(mail);
+        let assigned_mails = assigned.entry(project_id.clone()).or_default();
+        assigned_mails.push(mail);
         if let Some(project) = projects.iter_mut().find(|p| p.id == project_id) {
             let original = mailbox.projects.iter().find(|p| p.id == project_id);
-            refresh_hints(project, original, mails);
+            refresh_hints(project, original, assigned_mails);
         }
         let target = if candidates.contains_key(&project_id) {
             Target::Candidate(project_id)
         } else {
             Target::Project(project_id)
         };
-        placements.insert(thread.n, target);
+        placements.insert(number, target);
     }
 
     Outcome {
         placements,
         candidates,
-        failed,
+        unparsed,
     }
 }
 
-fn report(label: &str, mailbox: &Mailbox, outcome: &Outcome) -> Score {
+fn report(label: &str, llm: &dyn LlmClassifier, mailbox: &Mailbox, outcome: &Outcome) -> Score {
     let result = score(&mailbox.threads, &outcome.placements);
     let matches = match_candidates(&mailbox.threads, &outcome.placements);
-    eprintln!("\n===== {label} =====");
-    eprintln!("{result:?} 失敗したスレッド: {}", outcome.failed);
-    for (key, (name, how_to_tell)) in &outcome.candidates {
+    eprintln!("\n===== {label}（{}） =====", llm.model_id());
+    eprintln!("{result:?} 読めなかった応答: {}", outcome.unparsed);
+    for (key, info) in &outcome.candidates {
         let matched = matches.get(key).map_or_else(
             || "スレッドなし".to_string(),
             |m| format!("{} スレッド、{:?}", m.size, m.truth),
         );
-        eprintln!("候補 {key}「{name}」({matched}): {how_to_tell}");
+        eprintln!(
+            "候補 {key}「{}」（{matched}、親: {}）: {}",
+            info.name,
+            info.parent.as_deref().unwrap_or("なし"),
+            info.how_to_tell
+        );
     }
     for thread in &mailbox.threads {
         let target = target_of(&outcome.placements, thread.n);
@@ -486,13 +501,15 @@ fn report(label: &str, mailbox: &Mailbox, outcome: &Outcome) -> Score {
     result
 }
 
-/// リポジトリ直下の secrets/ と環境変数から設定を集める。どれか欠ければ None（＝skip）。
+/// `PIGEON_VERTEX_PROJECT` が無ければ None（＝skip）。
+// 鍵ファイルが無いときは skip にしない。評価を走らせたつもりで、成功に見えるため
 fn live_gemini() -> Option<GeminiVertexClassifier> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()?
-        .join("secrets/pigeon-vertex-sa.json");
-    let sa = std::fs::read_to_string(path).ok()?;
     let project = std::env::var("PIGEON_VERTEX_PROJECT").ok()?;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../secrets/pigeon-vertex-sa.json"
+    );
+    let sa = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path} を読めない: {e}"));
     let location = std::env::var("PIGEON_VERTEX_LOCATION").unwrap_or_else(|_| "global".to_string());
     let model = std::env::var("PIGEON_VERTEX_GEMINI_MODEL")
         .unwrap_or_else(|_| "gemini-3.5-flash".to_string());
@@ -504,33 +521,27 @@ fn live_gemini() -> Option<GeminiVertexClassifier> {
 #[tokio::test]
 async fn live_overview_beats_single_mail_classification() {
     let Some(llm) = live_gemini() else {
-        eprintln!("skip: secrets/ か PIGEON_VERTEX_PROJECT が無いため評価をスキップ");
+        eprintln!("skip: PIGEON_VERTEX_PROJECT が無いため評価をスキップ");
         return;
     };
     llm.health_check().await.expect("LLM に接続できる");
     let mailbox = load_mailbox();
 
-    let overview_runs = async {
-        let mut outcomes = Vec::new();
-        for run in 1..=OVERVIEW_RUNS {
-            outcomes.push(run_overview(&llm, &mailbox, &format!("全体 {run} 回目")).await);
-        }
-        outcomes
+    let single_run = async {
+        let outcome = run_single_mail(&llm, &mailbox).await;
+        report(SINGLE_MAIL, &llm, &mailbox, &outcome)
     };
-    let (single, overviews) = tokio::join!(run_single_mail(&llm, &mailbox), overview_runs);
+    let overview_runs = async {
+        let mut scores = Vec::new();
+        for run in 1..=OVERVIEW_RUNS {
+            let label = format!("全体 {run} 回目");
+            let outcome = run_overview(&llm, &mailbox, &label).await;
+            scores.push(report(&label, &llm, &mailbox, &outcome));
+        }
+        scores
+    };
+    let (single, scores) = tokio::join!(single_run, overview_runs);
 
-    let single = report("1 通ずつの分類", &mailbox, &single);
-    let scores: Vec<Score> = overviews
-        .iter()
-        .enumerate()
-        .map(|(i, outcome)| {
-            report(
-                &format!("全体を見渡す分類 {} 回目", i + 1),
-                &mailbox,
-                outcome,
-            )
-        })
-        .collect();
     let average =
         |value: fn(&Score) -> f64| scores.iter().map(value).sum::<f64>() / scores.len() as f64;
     let correct_rate = average(|s| s.correct_rate);
@@ -559,11 +570,83 @@ async fn live_overview_with_ollama_reports_score() {
         .expect("Ollama のクライアントを作れる");
     llm.health_check().await.expect("Ollama に接続できる");
     let mailbox = load_mailbox();
-    let outcome = run_overview(&llm, &mailbox, &model).await;
-    report(&format!("全体を見渡す分類（{model}）"), &mailbox, &outcome);
+    let outcome = run_overview(&llm, &mailbox, "全体").await;
+    report("全体", &llm, &mailbox, &outcome);
 }
 
 // --- LLM を使わないテスト ---
+
+/// 常に同じ応答を返し、呼ばれた回数を数えるスタブ。None なら失敗を返す。
+struct FixedLlm {
+    response: Option<&'static str>,
+    calls: AtomicUsize,
+}
+
+impl FixedLlm {
+    fn new(response: Option<&'static str>) -> Self {
+        Self {
+            response,
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl TextGenerator for FixedLlm {
+    async fn generate_text(&self, _system: &str, _user: &str) -> Result<String, AppError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.response
+            .map(str::to_string)
+            .ok_or_else(|| AppError::InvalidLlmResponse("stub".into()))
+    }
+}
+
+#[async_trait]
+impl LlmClassifier for FixedLlm {
+    fn model_id(&self) -> String {
+        "stub:fixed".into()
+    }
+
+    async fn health_check(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn single_mail_run_skips_the_rest_of_a_placed_thread() {
+    let mailbox = load_mailbox();
+    let llm = FixedLlm::new(Some(
+        r#"{"action":"create","project_name":"案件","description":"","confidence":0.9,"reason":""}"#,
+    ));
+    let outcome = run_single_mail(&llm, &mailbox).await;
+    assert_eq!(llm.calls.into_inner(), mailbox.threads.len());
+    assert_eq!(outcome.placements.len(), mailbox.threads.len());
+    assert_eq!(outcome.candidates.len(), 1);
+    assert_eq!(outcome.unparsed, 0);
+}
+
+#[tokio::test]
+async fn single_mail_run_tries_every_mail_and_counts_unparsed_responses() {
+    let mailbox = load_mailbox();
+    let mails: usize = mailbox.threads.iter().map(|t| t.mails.len()).sum();
+    let llm = FixedLlm::new(Some("JSON ではない"));
+    let outcome = run_single_mail(&llm, &mailbox).await;
+    assert_eq!(llm.calls.into_inner(), mails);
+    assert!(outcome.placements.is_empty());
+    assert_eq!(outcome.unparsed, mails);
+}
+
+#[tokio::test]
+#[should_panic(expected = "[1 通ずつ] 評価は無効")]
+async fn single_mail_run_is_invalid_when_the_llm_fails() {
+    run_single_mail(&FixedLlm::new(None), &load_mailbox()).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "[全体] 評価は無効")]
+async fn overview_run_is_invalid_when_the_llm_fails() {
+    run_overview(&FixedLlm::new(None), &load_mailbox(), "全体").await;
+}
 
 fn thread(n: usize, truth: &str, group: &str) -> FixtureThread {
     FixtureThread {
