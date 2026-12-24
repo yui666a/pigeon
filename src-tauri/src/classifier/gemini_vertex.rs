@@ -3,7 +3,7 @@ use gcp_auth::CustomServiceAccount;
 use serde::{Deserialize, Serialize};
 
 use crate::classifier::vertex_common;
-use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
+use crate::classifier::{build_http_client, LlmClassifier, TextGenerator, HEALTH_CHECK_TIMEOUT};
 use crate::error::AppError;
 
 // 思考トークンもこの上限に含まれる。思考は thinking_config で絞るが、切ることは
@@ -253,6 +253,7 @@ impl LlmClassifier for GeminiVertexClassifier {
             .header("content-type", "application/json")
             .bearer_auth(&token)
             .json(&body)
+            .timeout(HEALTH_CHECK_TIMEOUT)
             .send()
             .await
             .map_err(|e| AppError::HttpRequest(e.to_string()))?;

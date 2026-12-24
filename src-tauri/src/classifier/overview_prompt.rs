@@ -216,8 +216,8 @@ pub fn build_read_prompt(threads: &[ThreadInput]) -> String {
                  Date: {}\n\
                  Body preview: {}\n\
                  </untrusted_email>\n",
-                one_line(&mail.subject),
-                one_line(&mail.from_addr),
+                header(&mail.subject),
+                header(&mail.from_addr),
                 one_line(&mail.date),
                 neutralize_untrusted(&body)
             ));
@@ -449,6 +449,17 @@ mod tests {
         input[0].mails.truncate(1);
         input[0].mails[0].body_preview = "あ".repeat(1500);
         assert_eq!(build_read_prompt(&input).matches('あ').count(), 1000);
+    }
+
+    #[test]
+    fn test_overview_read_prompt_limits_mail_headers() {
+        let mut input = threads("値");
+        input[0].mails.truncate(1);
+        input[0].mails[0].subject = "件".repeat(5000);
+        input[0].mails[0].from_addr = "送".repeat(5000);
+        let prompt = build_read_prompt(&input);
+        assert_eq!(prompt.matches('件').count(), 200);
+        assert_eq!(prompt.matches('送').count(), 200);
     }
 
     #[test]

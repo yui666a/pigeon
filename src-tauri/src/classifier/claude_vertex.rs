@@ -6,7 +6,7 @@ use crate::classifier::anthropic_common::{
     extract_text, user_messages, MessageParam, MessagesResponse, MAX_TOKENS,
 };
 use crate::classifier::vertex_common;
-use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
+use crate::classifier::{build_http_client, LlmClassifier, TextGenerator, HEALTH_CHECK_TIMEOUT};
 use crate::error::AppError;
 
 /// Vertex 上では anthropic_version はヘッダではなくボディに入れ、値はこの固定文字列。
@@ -137,6 +137,7 @@ impl LlmClassifier for ClaudeVertexClassifier {
             .header("content-type", "application/json")
             .bearer_auth(&token)
             .json(&body)
+            .timeout(HEALTH_CHECK_TIMEOUT)
             .send()
             .await
             .map_err(|e| AppError::HttpRequest(e.to_string()))?;

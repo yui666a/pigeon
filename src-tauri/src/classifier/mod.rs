@@ -24,6 +24,10 @@ use std::time::Duration;
 /// Ollama ではモデルのコールドロードも加わるため、30 秒では足りない。
 pub(crate) const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// クラウドの接続確認のタイムアウト。CHAT_TIMEOUT に揃えると、応答しない
+/// プロバイダを利用者に知らせるまで 2 分かかるため、別に短くする。
+pub(crate) const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// クラウドのプロバイダに共通の HTTP クライアントを生成する。
 pub(crate) fn build_http_client() -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()

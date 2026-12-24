@@ -15,7 +15,7 @@ use std::collections::HashSet;
 pub const READ_CHUNK: usize = 10;
 pub const PLACE_CHUNK: usize = 40;
 pub const MAX_CANDIDATES: usize = 20;
-const SURVEY_MIN_DIGESTS: usize = 10;
+const MIN_DIGESTS: usize = 10;
 const MEMO_MAX_CHARS: usize = 100;
 const MEMO_MAX_ITEMS: usize = 5;
 const MAX_SHARED_SENDERS: usize = 50;
@@ -82,7 +82,7 @@ pub struct Placement {
 }
 
 pub fn chunk_threads(threads: Vec<ThreadInput>, budget: Option<usize>) -> Vec<Vec<ThreadInput>> {
-    chunk_by_budget(threads, READ_CHUNK, budget, |chunk| {
+    chunk_by_budget(threads, 1, READ_CHUNK, budget, |chunk| {
         prompt_chars(READ_SYSTEM_PROMPT, &build_read_prompt(chunk))
     })
 }
@@ -93,7 +93,7 @@ pub fn chunk_digests(
     projects: &[ProjectSummary],
     budget: Option<usize>,
 ) -> Vec<Vec<ThreadDigest>> {
-    chunk_by_budget(digests, PLACE_CHUNK, budget, |chunk| {
+    chunk_by_budget(digests, MIN_DIGESTS, PLACE_CHUNK, budget, |chunk| {
         prompt_chars(
             PLACE_SYSTEM_PROMPT,
             &build_place_prompt(chunk, ledger, projects),
@@ -119,7 +119,7 @@ pub async fn survey(
     corrections: &[CorrectionEntry],
 ) -> Result<(Ledger, Vec<usize>), AppError> {
     let keep = fitting_count(
-        SURVEY_MIN_DIGESTS,
+        MIN_DIGESTS,
         digests.len(),
         llm.input_char_budget(),
         |count| {
@@ -159,13 +159,14 @@ fn prompt_chars(system: &str, user: &str) -> usize {
 
 fn chunk_by_budget<T>(
     mut items: Vec<T>,
+    min: usize,
     max: usize,
     budget: Option<usize>,
     chars: impl Fn(&[T]) -> usize,
 ) -> Vec<Vec<T>> {
     let mut chunks = Vec::new();
     while !items.is_empty() {
-        let count = fitting_count(1, max.min(items.len()), budget, |n| chars(&items[..n]));
+        let count = fitting_count(min, max.min(items.len()), budget, |n| chars(&items[..n]));
         let rest = items.split_off(count);
         chunks.push(std::mem::replace(&mut items, rest));
     }
@@ -860,6 +861,12 @@ mod tests {
         assert_eq!(chunks[0].len(), 15);
         assert!(chunks.iter().all(|chunk| size(chunk) <= budget));
         assert_eq!(chunks.iter().flatten().count(), 40);
+    }
+
+    #[test]
+    fn test_chunk_digests_keeps_at_least_ten_per_chunk() {
+        let chunks = chunk_digests(digests(25), &ledger(&["N1"]), &[], Some(1));
+        assert_eq!(sizes(&chunks), [10, 10, 5]);
     }
 
     // --- read_chunk / survey / place_chunk ---
