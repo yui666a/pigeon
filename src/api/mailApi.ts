@@ -17,8 +17,18 @@ export const mailApi = {
   fetchThreads: (accountId: string, folder: string, limit: number, offset: number) =>
     invokeCommand<ThreadPage>("get_threads", { accountId, folder, limit, offset }),
 
-  fetchThreadsByProject: (projectId: string, limit: number, offset: number) =>
-    invokeCommand<ThreadPage>("get_threads_by_project", { projectId, limit, offset }),
+  fetchThreadsByProject: (
+    projectId: string,
+    limit: number,
+    offset: number,
+    unreadOnly: boolean,
+  ) =>
+    invokeCommand<ThreadPage>("get_threads_by_project", {
+      projectId,
+      limit,
+      offset,
+      unreadOnly,
+    }),
 
   /**
    * 取り込んだ件数を返す（同期中だった場合は 0。取り込みは進行中の同期のもう 1 周が担う）。

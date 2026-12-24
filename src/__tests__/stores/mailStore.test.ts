@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { useMailStore, selectUnclassifiedCount } from "../../stores/mailStore";
 import { useAccountStore } from "../../stores/accountStore";
 import { useProjectStore } from "../../stores/projectStore";
@@ -75,6 +75,37 @@ describe("mailStore", () => {
     useErrorStore.setState({ toasts: [] });
   });
 
+  describe("未読のみ", () => {
+    beforeEach(() => {
+      useProjectStore.setState({ selectedProjectId: "p1" });
+      useUiStore.setState({ viewMode: "project" });
+      useMailStore.setState({ unreadOnly: true });
+      mockInvoke.mockResolvedValue({ threads: [], has_more: false });
+    });
+    afterEach(() => useMailStore.setState({ unreadOnly: false }));
+
+    const lastArgs = () =>
+      mockInvoke.mock.calls.filter((c) => c[0] === "get_threads_by_project").slice(-1)[0]?.[1];
+
+    it("案件の一覧を未読だけで取得する", async () => {
+      await useMailStore.getState().fetchThreadsByProject("p1");
+      expect(lastArgs()).toMatchObject({ offset: 0, unreadOnly: true });
+    });
+
+    it("続きは、表示中に既読になったスレッドを飛ばさない位置から取得する", async () => {
+      useMailStore.setState({
+        hasMoreThreads: true,
+        threads: [
+          makeThread([makeMail("m1", { is_read: true })]),
+          makeThread([makeMail("m2", { is_read: false })]),
+          makeThread([makeMail("m3", { is_read: false, folder: "Archive" })]),
+        ],
+      });
+      await useMailStore.getState().fetchMoreThreads();
+      expect(lastArgs()).toMatchObject({ offset: 1, unreadOnly: true });
+    });
+  });
+
   describe("fetchThreadsByProject", () => {
     it("sets threads on success", async () => {
       useProjectStore.setState({ selectedProjectId: "p1" });
@@ -87,6 +118,7 @@ describe("mailStore", () => {
         projectId: "p1",
         limit: 200,
         offset: 0,
+        unreadOnly: false,
       });
       expect(useMailStore.getState().threads).toEqual(threads);
       expect(useMailStore.getState().hasMoreThreads).toBe(false);

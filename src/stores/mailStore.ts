@@ -24,6 +24,9 @@ interface MailState {
   hasMoreThreads: boolean;
   /** 未分類一覧にまだ後続スレッドがあるか */
   hasMoreUnclassified: boolean;
+  /** 案件ビューの一覧を未読のあるスレッドに絞るか */
+  unreadOnly: boolean;
+  setUnreadOnly: (unreadOnly: boolean) => void;
   fetchThreads: (accountId: string, folder: string) => Promise<void>;
   fetchThreadsByProject: (projectId: string) => Promise<void>;
   /** 現在の一覧の続きを1ページ分追加取得する（案件ビュー / INBOX を自動判別） */
@@ -120,6 +123,9 @@ export const useMailStore = create<MailState>((set, get) => ({
   unreadCounts: { by_project: {}, unclassified: 0 },
   hasMoreThreads: false,
   hasMoreUnclassified: false,
+  unreadOnly: false,
+
+  setUnreadOnly: (unreadOnly) => set({ unreadOnly }),
 
   // 一覧の先頭ページを取得する（再取得のたびに先頭へ戻す）
   fetchThreads: async (accountId, folder) => {
@@ -138,7 +144,9 @@ export const useMailStore = create<MailState>((set, get) => ({
   fetchThreadsByProject: async (projectId) => {
     const seq = ++threadsSeq;
     try {
-      const page = toPage(await mailApi.fetchThreadsByProject(projectId, THREAD_PAGE_SIZE, 0));
+      const page = toPage(
+        await mailApi.fetchThreadsByProject(projectId, THREAD_PAGE_SIZE, 0, get().unreadOnly),
+      );
       if (seq !== threadsSeq) return;
       if (useProjectStore.getState().selectedProjectId !== projectId) return;
       set({ threads: page.threads, hasMoreThreads: page.has_more });
@@ -152,23 +160,26 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   // 続きのページを取得して現在の一覧に追記する。offset は「今表示している
-  // スレッド数」＝次に読むべき位置。案件ビューか INBOX かは選択状態で判別する
+  // スレッド数」＝次に読むべき位置。未読のみのときは、表示中に既読になった
+  // スレッドがサーバ側の並びから抜けているので、未読が残る分だけを数える。
+  // 案件ビューか INBOX かは選択状態で判別する
   fetchMoreThreads: async () => {
-    const { threads, hasMoreThreads } = get();
+    const { threads, hasMoreThreads, unreadOnly } = get();
     if (!hasMoreThreads) return;
-    const offset = threads.length;
     const seq = threadsSeq;
     const { accountId, viewingProjectId: projectId } = getViewContext();
+    const offset =
+      projectId && unreadOnly ? threads.filter(hasUnreadInInbox).length : threads.length;
     try {
       const raw = projectId
-        ? await mailApi.fetchThreadsByProject(projectId, THREAD_PAGE_SIZE, offset)
+        ? await mailApi.fetchThreadsByProject(projectId, THREAD_PAGE_SIZE, offset, unreadOnly)
         : accountId
           ? await mailApi.fetchThreads(accountId, INBOX_FOLDER, THREAD_PAGE_SIZE, offset)
           : null;
       if (!raw) return;
       const page = toPage(raw);
       // 取得中に一覧が取り直されていたら追記しない（別アカウント・別ビューのページを混ぜない）
-      if (seq !== threadsSeq || get().threads.length !== offset) return;
+      if (seq !== threadsSeq || get().threads.length !== threads.length) return;
       set((state) => ({
         threads: [...state.threads, ...page.threads],
         hasMoreThreads: page.has_more,
@@ -486,6 +497,11 @@ export const useMailStore = create<MailState>((set, get) => ({
 /** 利用者の操作で案件が決まったメールの、割り当ての注釈 */
 function assignedByUser(projectId: string): Partial<Mail> {
   return { assigned_by: "user", assigned_project_id: projectId };
+}
+
+/** 未読バッジと同じく INBOX の未読だけを数える */
+function hasUnreadInInbox(thread: Thread): boolean {
+  return thread.mails.some((m) => m.folder === INBOX_FOLDER && !m.is_read);
 }
 
 /** projectId が viewing 自身またはその配下か（集約表示の対象か） */

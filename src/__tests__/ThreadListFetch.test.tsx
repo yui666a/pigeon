@@ -54,8 +54,30 @@ describe("ThreadList fetch triggers", () => {
       projectId: "p1",
       limit: 200,
       offset: 0,
+      unreadOnly: false,
     });
     expect(callsOf("sync_account")).toHaveLength(0);
+  });
+
+  it("案件ビューの「未読のみ」で取り直し、0 件でも解除できる", async () => {
+    useProjectStore.setState({ selectedProjectId: "p1" });
+    render(<ThreadList viewMode="project" />);
+    await act(async () => {});
+
+    const toggle = () => screen.getByRole("button", { name: "未読のみ" });
+    await act(async () => toggle().click());
+    expect(callsOf("get_threads_by_project").slice(-1)[0]?.[1]).toMatchObject({ unreadOnly: true });
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("未読メールはありません")).toBeInTheDocument();
+
+    await act(async () => toggle().click());
+    expect(callsOf("get_threads_by_project").slice(-1)[0]?.[1]).toMatchObject({ unreadOnly: false });
+  });
+
+  it("INBOX の一覧には「未読のみ」を出さない", async () => {
+    render(<ThreadList viewMode="threads" />);
+    await act(async () => {});
+    expect(screen.queryByRole("button", { name: "未読のみ" })).not.toBeInTheDocument();
   });
 
   it("fetches inbox threads from cache and syncs in threads view", async () => {

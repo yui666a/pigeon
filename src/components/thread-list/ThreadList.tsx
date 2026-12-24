@@ -36,6 +36,8 @@ export function ThreadList({ viewMode }: ThreadListProps) {
   const clearSelection = useSelectionStore((s) => s.clear);
   const hasMoreThreads = useMailStore((s) => s.hasMoreThreads);
   const fetchMoreThreads = useMailStore((s) => s.fetchMoreThreads);
+  const unreadOnly = useMailStore((s) => s.unreadOnly);
+  const setUnreadOnly = useMailStore((s) => s.setUnreadOnly);
   const { hasMore, loading, loadMore } = useLoadMore(hasMoreThreads, fetchMoreThreads);
 
   useEffect(() => {
@@ -59,7 +61,7 @@ export function ThreadList({ viewMode }: ThreadListProps) {
     return () => {
       cancelled = true;
     };
-  }, [viewMode, selectedAccountId, selectedProjectId, fetchThreads, fetchThreadsByProject, syncAccount, clearSelection]);
+  }, [viewMode, selectedAccountId, selectedProjectId, unreadOnly, fetchThreads, fetchThreadsByProject, syncAccount, clearSelection]);
 
   const reloadThreads = () => {
     if (viewMode === "project" && selectedProjectId) {
@@ -103,23 +105,31 @@ export function ThreadList({ viewMode }: ThreadListProps) {
   if (syncing && threads.length === 0) {
     return <EmptyState message="メールを同期中..." />;
   }
-  if (threads.length === 0) {
+  const inProject = viewMode === "project" && selectedProjectId !== null;
+  if (threads.length === 0 && !inProject) {
     return <EmptyState message="メールがありません" />;
   }
-  const breadcrumb =
-    viewMode === "project" && selectedProjectId
-      ? projectPathString(projects, selectedProjectId)
-      : "";
 
   return (
     <div className="flex h-full flex-col">
-      {breadcrumb && (
-        <nav
-          aria-label="案件のパンくずリスト"
-          className="border-b bg-gray-50 px-4 py-1.5 text-xs text-gray-500"
-        >
-          {breadcrumb}
-        </nav>
+      {inProject && (
+        <div className="flex items-center gap-2 border-b bg-gray-50 px-4 py-1.5 text-xs text-gray-500">
+          <nav aria-label="案件のパンくずリスト" className="min-w-0 flex-1 truncate">
+            {projectPathString(projects, selectedProjectId)}
+          </nav>
+          <button
+            type="button"
+            aria-pressed={unreadOnly}
+            onClick={() => setUnreadOnly(!unreadOnly)}
+            className={`shrink-0 rounded border px-2 py-0.5 ${
+              unreadOnly
+                ? "border-blue-600 bg-blue-600 text-white"
+                : "border-gray-300 bg-white text-gray-600 hover:bg-gray-100"
+            }`}
+          >
+            未読のみ
+          </button>
+        </div>
       )}
       <BulkActionBar
         selectedCount={selectedCount}
@@ -141,6 +151,9 @@ export function ThreadList({ viewMode }: ThreadListProps) {
         />
       )}
       <div className="flex-1 overflow-y-auto">
+        {threads.length === 0 && (
+          <EmptyState message={unreadOnly ? "未読メールはありません" : "メールがありません"} />
+        )}
         {threads.map((thread) => (
           <ThreadItem
             key={thread.thread_id}
