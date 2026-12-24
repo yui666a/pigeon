@@ -6,6 +6,7 @@ import {
   worldToScreen,
   applyView,
   zoomAt,
+  wheelZoomFactor,
   panBy,
   hitTest,
   IDENTITY_VIEW,
@@ -17,7 +18,6 @@ const PADDING = 40;
 const UNASSIGNED_COLOR = "#cccccc";
 const DEFAULT_PROJECT_COLOR = "#6b7280";
 const HIT_RADIUS = 6;
-const WHEEL_FACTOR = 1.2;
 
 interface Props {
   points: MapPoint[];
@@ -93,8 +93,7 @@ export function EmbeddingMapCanvas({ points, onPointMouseDown }: Props) {
       const rect = canvas.getBoundingClientRect();
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? WHEEL_FACTOR : 1 / WHEEL_FACTOR;
-      setView((v) => zoomAt(v, cx, cy, factor));
+      setView((v) => zoomAt(v, cx, cy, wheelZoomFactor(e.deltaY)));
     };
     canvas.addEventListener("wheel", handleWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", handleWheel);

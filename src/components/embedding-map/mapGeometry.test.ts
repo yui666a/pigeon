@@ -6,6 +6,7 @@ import {
   hitTest,
   applyView,
   zoomAt,
+  wheelZoomFactor,
   panBy,
   IDENTITY_VIEW,
   MIN_ZOOM,
@@ -110,6 +111,28 @@ describe("zoomAt", () => {
     expect(zoomed.k).toBe(MIN_ZOOM);
     // クランプで k が変わらないときはオフセットも動かさない（画面が流れない）
     expect(zoomed).toEqual(IDENTITY_VIEW);
+  });
+});
+
+describe("wheelZoomFactor", () => {
+  it("上スクロールで拡大、下スクロールで縮小し、往復すると元に戻る", () => {
+    expect(wheelZoomFactor(-50)).toBeGreaterThan(1);
+    expect(wheelZoomFactor(50)).toBeLessThan(1);
+    expect(wheelZoomFactor(-50) * wheelZoomFactor(50)).toBeCloseTo(1);
+  });
+
+  it("縦の移動が無ければ拡大率を変えない", () => {
+    expect(wheelZoomFactor(0)).toBe(1);
+  });
+
+  it("同じスクロール量なら、イベントが細かく分かれても拡大率は同じ", () => {
+    expect(wheelZoomFactor(-4) ** 25).toBeCloseTo(wheelZoomFactor(-100));
+  });
+
+  it("1 回のイベントで約 1.1 倍までしか変わらない", () => {
+    expect(wheelZoomFactor(-100)).toBeCloseTo(1.105, 2);
+    expect(wheelZoomFactor(-5000)).toBe(wheelZoomFactor(-100));
+    expect(wheelZoomFactor(5000)).toBe(wheelZoomFactor(100));
   });
 });
 
