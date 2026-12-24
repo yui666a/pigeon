@@ -283,7 +283,7 @@ impl PendingClassifications {                 // service.rs から移す。型�
 
 **Files:**
 - Create: `src-tauri/src/classifier/batch.rs`
-- Modify: `classifier/service.rs`（一括分類の部分とテストを削除。`log_judgement` を `pub(crate)` に）, `models/classifier.rs`, `usecase/cases/classify.rs`, `mcp/egress.rs`, `mcp/server.rs`, `docs/design/2026-04-13-phase2-ai-classification-design.md`
+- Modify: `classifier/service.rs`（一括分類の部分とテストを削除。`log_judgement` を `pub(crate)` に）, `models/classifier.rs`, `usecase/cases/classify.rs`, `mcp/egress.rs`, `mcp/server.rs`, `docs/design/2026-04-13-phase2-ai-classification-design.md`, `docs/adr/0002-cloud-llm-data-boundary.md`
 
 **Interfaces:**
 - Consumes: Task 3 と Task 6 の全部、`assignments::get_unclassified_thread_metas`、`mails::group_mail_ids_into_threads`、`assignments::get_unclassified_mails_by_ids`、`service::apply_result`
@@ -343,7 +343,7 @@ impl ClassifyBatches {
   - `egress.rs` は `candidate_id` を持つオブジェクトを `mail_ids` だけに絞る。許可リストには `candidates`・`assigned`・`skipped_threads`・`remaining_threads` を足す。使われなくなる `done`・`total`・`proposal` は、ほかの use case が返していなければ削除する
   - `server.rs` の `instructions()` は、`paused` の説明を候補の説明に替える
 - [ ] **Step 4: 通ることを確かめる** — `cargo test`
-- [ ] **Step 5: Phase 2 設計書を更新する** — 分類単位、`classify_batch` のワークフロー、`pending_proposal`、スレッド追従の節、UI
+- [ ] **Step 5: Phase 2 設計書を更新する** — 分類単位、`classify_batch` のワークフロー、`pending_proposal`、スレッド追従の節、UI。ADR 0002 §6 の未承認の提案の段落も更新する: `classify_batch` は件数と、候補ごとに対象のメール ID だけを返す（名前・説明・理由は返さない）。`classify_mail` は提案があることと対象のメール ID を返し、提案は保持しない。利用者に案件名を尋ねるか、未分類のまま残す案内は維持する
 - [ ] **Step 6: Commit** — `feat(classifier): 一括分類を未分類メール全体を見渡す方式に置き換える`
 
 ### Task 8: 分類ストア
