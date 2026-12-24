@@ -8,7 +8,7 @@ import { ClassifyButton } from "./ClassifyButton";
 import { ThreadItem } from "./ThreadItem";
 import { BulkActionBar } from "./BulkActionBar";
 import { NewProjectFromSelectionForm } from "./NewProjectFromSelectionForm";
-import { NewProjectProposal } from "../common/NewProjectProposal";
+import { ProjectCandidateList } from "./ProjectCandidateList";
 import { useLoadMore } from "../../hooks/useLoadMore";
 import { useBulkActions } from "../../hooks/useBulkActions";
 import { useCreateProjectFromSelection } from "../../hooks/useCreateProjectFromSelection";
@@ -16,13 +16,7 @@ import { openEmbeddingMapWindow } from "../embedding-map/openMapWindow";
 
 export function UnclassifiedList() {
   const selectedAccountId = useAccountStore((s) => s.selectedAccountId);
-  const pendingProposal = useClassifyStore((s) => s.pendingProposal);
   const classifying = useClassifyStore((s) => s.classifying);
-  const approveNewProjectStore = useClassifyStore((s) => s.approveNewProject);
-  const rejectClassification = useClassifyStore(
-    (s) => s.rejectClassification,
-  );
-  const removeUnclassifiedMail = useMailStore((s) => s.removeUnclassifiedMail);
   const unclassifiedCount = useMailStore(selectUnclassifiedCount);
   const unclassifiedThreads = useMailStore((s) => s.unclassifiedThreads);
   const fetchUnclassified = useMailStore((s) => s.fetchUnclassified);
@@ -73,19 +67,9 @@ export function UnclassifiedList() {
 
   if (!selectedAccountId) return null;
 
-  const handleApproveNewProject = async (
-    mailId: string,
-    projectName: string,
-    description?: string,
-    parentProjectId?: string,
-  ) => {
-    await approveNewProjectStore(mailId, projectName, description, parentProjectId);
-    removeUnclassifiedMail(mailId);
-  };
-
   return (
     <div className="flex h-full flex-col">
-      {/* 上部の固定領域: 見出し・分類ボタン・新規案件提案・一括操作バー */}
+      {/* 上部の固定領域: 見出し・分類ボタン・新規案件の候補・一括操作バー */}
       <div className="shrink-0 border-b">
         <div className="flex items-center justify-between px-4 py-2">
           <h3 className="text-sm font-medium text-gray-700">
@@ -101,21 +85,7 @@ export function UnclassifiedList() {
 
         <ClassifyButton accountId={selectedAccountId} />
 
-        {pendingProposal && pendingProposal.action === "create" && (
-          <div className="space-y-2 px-4 pb-2">
-            <NewProjectProposal
-              key={pendingProposal.mail_id}
-              mailId={pendingProposal.mail_id}
-              suggestedName={pendingProposal.project_name ?? ""}
-              suggestedDescription={pendingProposal.description}
-              reason={pendingProposal.reason}
-              parentProjectId={pendingProposal.parent_project_id}
-              projects={projects}
-              onApprove={handleApproveNewProject}
-              onReject={rejectClassification}
-            />
-          </div>
-        )}
+        <ProjectCandidateList accountId={selectedAccountId} projects={projects} />
 
         {unclassifiedThreads.length > 0 && (
           <BulkActionBar

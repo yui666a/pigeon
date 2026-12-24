@@ -35,7 +35,7 @@ describe("UnclassifiedList fetch triggers", () => {
       syncProgress: null,
     });
     useClassifyStore.setState({
-      pendingProposal: null,
+      results: {},
       classifying: false,
     });
     useProjectStore.setState({ projects: [] });

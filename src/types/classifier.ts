@@ -1,38 +1,68 @@
-export interface ClassifyResponse {
+/** 新規案件の候補に載ったメール。uncertain は確信度が低いことを示す */
+export interface CandidateMail {
   mail_id: string;
-  action: "assign" | "create" | "unclassified";
-  project_id?: string;
-  project_name?: string;
-  description?: string;
-  /** action="create" のとき、既存案件配下に子案件として作成する提案なら設定される */
-  parent_project_id?: string;
-  confidence: number;
-  reason: string;
+  subject: string;
+  from_addr: string;
+  date: string;
+  uncertain: boolean;
+}
+
+/** 利用者の確認を待つ、新規案件の候補（Rust の ProjectCandidate） */
+export interface ProjectCandidate {
+  candidate_id: string;
+  name: string;
+  /** 説明と見分け方 */
+  description: string;
+  parent_project_id: string | null;
+  mails: CandidateMail[];
 }
 
 /**
  * classify_batch の戻り値（Rust の ClassifyBatchOutcome）。
- * 1 invoke で「次の停止点（create 提案）or 完了/中断」まで進んだ結果。
- * done は処理済み件数、total はバッチ開始時のキュー長（再開しても不変）。
- * skipped は LLM の失敗で分類できずに飛ばした件数。
+ * assigned と unclassified はメールの通数で、候補に載ったメールはどちらにも入らない。
  */
 export type ClassifyBatchOutcome =
-  | { status: "completed"; done: number; total: number; skipped: number }
-  | { status: "paused"; proposal: ClassifyResponse; done: number; total: number }
-  | { status: "cancelled"; done: number; total: number }
+  | {
+      status: "completed";
+      assigned: number;
+      unclassified: number;
+      skipped_threads: number;
+      remaining_threads: number;
+      candidates: ProjectCandidate[];
+    }
+  | { status: "cancelled" }
   | { status: "already_running" };
 
-/** classify-progress イベントの payload */
-export interface ClassifyProgressEvent {
-  account_id: string;
+/** 完了した一括分類の結果。candidates は確認が済んだものから消えていく */
+export interface ClassifyResult {
+  assigned: number;
+  unclassified: number;
+  skippedThreads: number;
+  remainingThreads: number;
+  candidates: ProjectCandidate[];
+}
+
+/** 一括分類の進捗。current と total はスレッド数 */
+export interface ClassifyProgress {
+  phase: "reading" | "surveying" | "placing";
   current: number;
   total: number;
-  /**
-   * このステップで案件へ確定割り当てされたメールの ID（あれば）。
-   * バッチ分類中に、確定したメールを未分類一覧から即座に消すために使う。
-   * 確信度不足で未分類に留まった場合や Create 提案の場合は null。
-   */
-  assigned_mail_id: string | null;
+}
+
+/** classify-progress イベントの payload */
+export interface ClassifyProgressEvent extends ClassifyProgress {
+  account_id: string;
+  /** 直前の 1 回分で既存の案件に割り当てたメール */
+  assigned_mail_ids: string[];
+}
+
+/** 候補を承認するときの、利用者が直した内容 */
+export interface CandidateApproval {
+  name: string;
+  description?: string;
+  parentProjectId?: string;
+  /** 案件に入れず、未分類に残すメール */
+  excludedMailIds: string[];
 }
 
 /** suggest_project_from_mails の戻り値（Rust の ProjectSuggestion）。 */

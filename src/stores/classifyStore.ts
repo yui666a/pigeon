@@ -6,158 +6,179 @@ import { useErrorStore } from "./errorStore";
 import { useAccountStore } from "./accountStore";
 import { useMailStore } from "./mailStore";
 import { useProjectStore } from "./projectStore";
-import type {
-  ClassifyResponse,
-} from "../types/classifier";
+import type { CandidateApproval, ClassifyProgress, ClassifyResult } from "../types/classifier";
 
 /**
- * バッチ分類の制御ストア。
+ * 一括分類の実行と、新規案件の候補の確認を担うストア。
  *
- * ループの本体はバックエンド（classify_batch）にあり、ここは
- * 「1 invoke → create 提案で停止したら承認/却下 → 再 invoke で再開」の
- * 薄い制御と進捗イベントの反映だけを持つ
- * （設計: docs/archive/specs/2026-07-13-classify-batch-backend-design.md）。
+ * 分類の本体はバックエンド（classify_batch）にあり、1 回の呼び出しで最後まで進む
+ * （設計: docs/design/2026-12-25-mailbox-wide-classification-design.md）。
  */
 interface ClassifyState {
+  /** 一括分類の実行中か。同時に実行するのは、全アカウントを通して 1 つだけ */
   classifying: boolean;
-  progress: { current: number; total: number } | null;
-  pendingProposal: ClassifyResponse | null;
-  // 内部: 実行中バッチのアカウント（再開・キャンセルの宛先）
+  progress: ClassifyProgress | null;
+  /** 直近の一括分類の結果（アカウント ID ごと） */
+  results: Record<string, ClassifyResult>;
+  /** 候補の承認か却下の応答待ち */
+  reviewing: boolean;
+  // 内部: 実行中の一括分類のアカウント
   _accountId: string | null;
 
-  classifyMail: (mailId: string) => Promise<void>;
   classifyAll: (accountId: string) => Promise<void>;
   cancelClassification: () => Promise<void>;
-  approveNewProject: (
-    mailId: string,
-    projectName: string,
-    description?: string,
-    parentProjectId?: string,
+  approveCandidate: (
+    accountId: string,
+    candidateId: string,
+    input: CandidateApproval,
   ) => Promise<void>;
+  rejectCandidate: (accountId: string, candidateId: string) => Promise<void>;
+  rejectAllCandidates: (accountId: string) => Promise<void>;
   /** AI分類を確定する。projectId が現在と違えば「修正」として訂正が記録される */
   approveClassification: (mailId: string, projectId: string) => Promise<void>;
-  rejectClassification: (mailId: string) => Promise<void>;
   /** classify-progress イベントの購読を張る */
   initProgressListener: () => Promise<() => void>;
 }
 
-export const useClassifyStore = create<ClassifyState>((set, get) => {
-  // キャンセルのたびに進める世代。応答待ちの間にキャンセルされた invoke の
-  // paused を捨てるために使う
-  let generation = 0;
+const IDLE = { classifying: false, progress: null, _accountId: null };
 
-  // classify_batch を1回 invoke し、戻り値（次の停止点 or 完了）を状態に反映する
-  const runBatch = async (accountId: string): Promise<void> => {
-    const gen = generation;
-    set({ classifying: true, pendingProposal: null, _accountId: accountId });
+const isSelected = (accountId: string) =>
+  useAccountStore.getState().selectedAccountId === accountId;
+
+function withoutResult(
+  results: Record<string, ClassifyResult>,
+  accountId: string,
+): Record<string, ClassifyResult> {
+  const { [accountId]: _removed, ...rest } = results;
+  return rest;
+}
+
+export const useClassifyStore = create<ClassifyState>((set, get) => {
+  // 実行とキャンセルのたびに進める世代。キャンセルした実行の応答を見分ける
+  let generation = 0;
+  // 応答待ちの classify_batch（アカウント ID ごと）。キャンセルした実行も、応答が届くまで残る
+  const invocations = new Map<string, Promise<void>>();
+
+  const runBatch = async (accountId: string, run: number): Promise<void> => {
     try {
       const outcome = await classifyApi.classifyBatch(accountId);
-      switch (outcome.status) {
-        case "paused":
-          // 古い世代の completed / cancelled / エラーは捨てない。キャンセル直後の
-          // 再実行が already_running で待っている場合、古いバッチの終了を
-          // 知らせるのはこの応答だけなので、捨てると表示が実行中のまま残る
-          if (gen !== generation) return;
-          // create 提案で停止。承認/却下を待つ（approve/reject が再開する）
-          set({
-            pendingProposal: outcome.proposal,
-            progress: { current: outcome.done, total: outcome.total },
-          });
-          return;
-        case "already_running":
-          // 進行中のバッチに任せる（進捗はイベントで届く）
-          return;
-        default:
-          // completed / cancelled
-          if (outcome.status === "completed" && outcome.skipped > 0) {
-            useErrorStore
-              .getState()
-              .addError(`${outcome.skipped}通は分類できませんでした（未分類のまま残っています）`);
-          }
-          set({
-            classifying: false,
-            progress: null,
-            pendingProposal: null,
-            _accountId: null,
-          });
+      // already_running では表示を畳まない。進行中の分類の進捗がイベントで届く
+      if (run !== generation || outcome.status === "already_running") return;
+      if (outcome.status === "completed") {
+        const result: ClassifyResult = {
+          assigned: outcome.assigned,
+          unclassified: outcome.unclassified,
+          skippedThreads: outcome.skipped_threads,
+          remainingThreads: outcome.remaining_threads,
+          candidates: outcome.candidates,
+        };
+        set({ results: { ...get().results, [accountId]: result } });
       }
+      set(IDLE);
     } catch (e) {
       useErrorStore.getState().addError(errorMessage(e));
-      set({
-        classifying: false,
-        progress: null,
-        pendingProposal: null,
-        _accountId: null,
-      });
+      if (run === generation) set(IDLE);
     } finally {
+      invocations.delete(accountId);
       // キャンセルでは表示を先に畳むので、classifying の立ち下がりでの取り直しが
-      // バッチの終了より前に済んでいて、終了後のスレッド追従が一覧に映らない。
+      // 分類の終了より前に済んでいて、終了後のスレッド追従が一覧に映らない。
       // 応答の種類で絞らないのは、キャンセルと競合して completed やエラーも返るため
-      if (gen !== generation && useAccountStore.getState().selectedAccountId === accountId) {
+      if (run !== generation && isSelected(accountId)) {
         void useMailStore.getState().fetchUnclassified(accountId);
       }
     }
   };
 
-  return {
-    classifying: false,
-    progress: null,
-    pendingProposal: null,
-    _accountId: null,
+  // 候補の確認を 1 つずつ実行し、終わったら一覧と未読数を取り直す。
+  // 画面から該当のメールを消すだけにしないのは、待つ間に移されたメールと、
+  // 承認や却下の後のスレッド追従で動いたメールを画面側では判断できないため
+  const review = async (accountId: string, action: () => Promise<void>): Promise<void> => {
+    if (get().reviewing) return;
+    set({ reviewing: true });
+    try {
+      await action();
+    } catch (e) {
+      useErrorStore.getState().addError(errorMessage(e));
+    } finally {
+      set({ reviewing: false });
+    }
+    if (isSelected(accountId)) {
+      void useMailStore.getState().fetchUnclassified(accountId);
+      void useMailStore.getState().fetchUnreadCounts(accountId);
+    }
+  };
 
-    classifyMail: async (mailId) => {
-      try {
-        await classifyApi.classifyMail(mailId);
-      } catch (e) {
-        useErrorStore.getState().addError(errorMessage(e));
-      }
-    },
+  const removeCandidate = (accountId: string, candidateId: string) => {
+    const result = get().results[accountId];
+    if (!result) return;
+    const candidates = result.candidates.filter((c) => c.candidate_id !== candidateId);
+    set({ results: { ...get().results, [accountId]: { ...result, candidates } } });
+  };
+
+  const reject = async (accountId: string, candidateId: string) => {
+    await classifyApi.rejectProjectCandidate(candidateId);
+    removeCandidate(accountId, candidateId);
+  };
+
+  return {
+    ...IDLE,
+    results: {},
+    reviewing: false,
 
     classifyAll: async (accountId) => {
-      await runBatch(accountId);
+      if (get().classifying) return;
+      const run = ++generation;
+      set({
+        classifying: true,
+        progress: null,
+        _accountId: accountId,
+        results: withoutResult(get().results, accountId),
+      });
+      // キャンセルした分類が終わる前に呼ぶと already_running が返り、新しい分類が始まらない
+      const cancelled = invocations.get(accountId);
+      if (cancelled) {
+        await cancelled;
+        if (run !== generation) return;
+      }
+      const invocation = runBatch(accountId, run);
+      invocations.set(accountId, invocation);
+      await invocation;
     },
 
     cancelClassification: async () => {
-      generation++;
       const accountId = get()._accountId;
-      if (accountId) {
-        try {
-          await classifyApi.cancelClassification(accountId);
-        } catch (e) {
-          useErrorStore.getState().addError(errorMessage(e));
-        }
+      generation++;
+      // 中止の応答を待たない。バックエンドも LLM の応答待ちを打ち切る
+      set(IDLE);
+      if (!accountId) return;
+      try {
+        await classifyApi.cancelClassification(accountId);
+      } catch (e) {
+        useErrorStore.getState().addError(errorMessage(e));
       }
-      // 実行中の invoke が返るのを待たず即座に表示を畳む
-      //（バックエンドも応答待ちを打ち切ってバッチを破棄する）
-      set({
-        classifying: false,
-        progress: null,
-        pendingProposal: null,
-        _accountId: null,
-      });
     },
 
-    approveNewProject: async (mailId, projectName, description, parentProjectId) => {
-      try {
-        const project = await classifyApi.approveNewProject(
-          mailId,
-          projectName,
-          description,
-          parentProjectId,
-        );
-        useProjectStore.getState().addProject(project);
-      } catch (e) {
-        // 承認に失敗しただけなので提案は残す（再試行できる）
-        useErrorStore.getState().addError(errorMessage(e));
-        return;
-      }
-      set({ pendingProposal: null });
-      // 承認でメールが新案件へ移るため、未読バッジを取り直す
-      const selectedAccountId = useAccountStore.getState().selectedAccountId;
-      if (selectedAccountId) void useMailStore.getState().fetchUnreadCounts(selectedAccountId);
-      const accountId = get()._accountId;
-      if (accountId) await runBatch(accountId); // 新案件込みで続きから再開
-    },
+    approveCandidate: (accountId, candidateId, input) =>
+      review(accountId, async () => {
+        const project = await classifyApi.approveProjectCandidate(candidateId, input);
+        // 案件の一覧は表示中のアカウントのものなので、待つ間に切り替わっていたら加えない
+        if (isSelected(accountId)) useProjectStore.getState().addProject(project);
+        removeCandidate(accountId, candidateId);
+      }),
+
+    rejectCandidate: (accountId, candidateId) =>
+      review(accountId, () => reject(accountId, candidateId)),
+
+    rejectAllCandidates: (accountId) =>
+      review(accountId, async () => {
+        for (const { candidate_id } of get().results[accountId]?.candidates ?? []) {
+          try {
+            await reject(accountId, candidate_id);
+          } catch (e) {
+            useErrorStore.getState().addError(errorMessage(e));
+          }
+        }
+      }),
 
     approveClassification: async (mailId, projectId) => {
       try {
@@ -170,41 +191,27 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
       useMailStore.getState().applyAssignmentApproved(mailId, projectId);
     },
 
-    rejectClassification: async (mailId) => {
-      try {
-        await classifyApi.rejectClassification(mailId);
-      } catch (e) {
-        useErrorStore.getState().addError(errorMessage(e));
-      }
-      set({ pendingProposal: null });
-      const accountId = get()._accountId;
-      if (accountId) await runBatch(accountId); // 却下メールはスキップして再開
-    },
-
-    initProgressListener: async () => {
-      const unlisten = await listenTo(
-        "classify-progress",
-        (event) => {
-          // 実行中バッチのアカウントの進捗のみ反映する
-          const { _accountId, classifying } = get();
-          if (classifying && _accountId === event.payload.account_id) {
-            set({
-              progress: {
-                current: event.payload.current,
-                total: event.payload.total,
-              },
-            });
-            // 案件へ確定割り当てされたメールは未分類一覧から即座に消す
-            // （バッチ完了を待たずに「移動した」ことが分かるように）
-            if (event.payload.assigned_mail_id) {
-              useMailStore
-                .getState()
-                .removeUnclassifiedMail(event.payload.assigned_mail_id);
-            }
-          }
-        },
-      );
-      return unlisten;
-    },
+    initProgressListener: () =>
+      listenTo("classify-progress", ({ payload }) => {
+        const { _accountId, classifying } = get();
+        if (!classifying || _accountId !== payload.account_id) return;
+        const { phase, current, total } = payload;
+        set({ progress: { phase, current, total } });
+        // 完了を待たずに、割り当てたメールを未分類一覧から消す
+        for (const mailId of payload.assigned_mail_ids) {
+          useMailStore.getState().removeUnclassifiedMail(mailId);
+        }
+      }),
   };
+});
+
+// 確認する候補の無い結果は、そのアカウントを離れたら消す。候補が残る結果を消さないのは、
+// 候補を確認する手段がこの画面にしか無いため
+useAccountStore.subscribe((state, prev) => {
+  const left = prev.selectedAccountId;
+  if (!left || left === state.selectedAccountId) return;
+  const { results } = useClassifyStore.getState();
+  if (results[left]?.candidates.length === 0) {
+    useClassifyStore.setState({ results: withoutResult(results, left) });
+  }
 });

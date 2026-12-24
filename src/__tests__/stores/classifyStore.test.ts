@@ -1,4 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type {
+  ClassifyBatchOutcome,
+  ClassifyProgressEvent,
+  ProjectCandidate,
+} from "../../types/classifier";
 
 const invokeMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -6,14 +11,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 // classify-progress イベントの購読ハンドラを捕まえて、テストから発火できるようにする
-type ProgressHandler = (event: {
-  payload: {
-    account_id: string;
-    current: number;
-    total: number;
-    assigned_mail_id?: string | null;
-  };
-}) => void;
+type ProgressHandler = (event: { payload: ClassifyProgressEvent }) => void;
 let progressHandler: ProgressHandler | null = null;
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn((_event: string, handler: ProgressHandler) => {
@@ -29,353 +27,414 @@ import { useUiStore } from "../../stores/uiStore";
 import { useErrorStore } from "../../stores/errorStore";
 import { useAccountStore } from "../../stores/accountStore";
 
-const resetStore = () =>
+beforeEach(() => {
+  // resetAllMocks は listen のモックの実装まで消すので使わない
+  invokeMock.mockReset();
+  progressHandler = null;
+  useAccountStore.setState({ selectedAccountId: "acc1" });
   useClassifyStore.setState({
     classifying: false,
     progress: null,
-    pendingProposal: null,
+    results: {},
+    reviewing: false,
     _accountId: null,
   });
-
-beforeEach(() => {
-  invokeMock.mockReset();
-  progressHandler = null;
-  resetStore();
   useProjectStore.setState({ projects: [] });
-  // spyOn（removeUnclassifiedMail 等）の履歴・実装をテスト間で持ち越さない
-  vi.restoreAllMocks();
+  useErrorStore.setState({ toasts: [] });
 });
 
-// classify_batch の戻り値（Rust の ClassifyBatchOutcome。status で判別する）
-const completed = (done: number, total: number, skipped = 0) => ({
+const candidate = (id: string, mailIds: string[] = [`${id}-m1`]): ProjectCandidate => ({
+  candidate_id: id,
+  name: `案件 ${id}`,
+  description: "説明",
+  parent_project_id: null,
+  mails: mailIds.map((mail_id) => ({
+    mail_id,
+    subject: `件名 ${mail_id}`,
+    from_addr: "a@example.com",
+    date: "2026-12-20T10:00:00",
+    uncertain: false,
+  })),
+});
+
+const completed = (candidates: ProjectCandidate[] = []): ClassifyBatchOutcome => ({
   status: "completed",
-  done,
-  total,
-  skipped,
-});
-const paused = (mailId: string, done: number, total: number) => ({
-  status: "paused",
-  proposal: {
-    mail_id: mailId,
-    action: "create",
-    project_name: "New",
-    description: "d",
-    confidence: 0.8,
-    reason: "r",
-  },
-  done,
-  total,
+  assigned: 5,
+  unclassified: 2,
+  skipped_threads: 1,
+  remaining_threads: 3,
+  candidates,
 });
 
-const batchCalls = () =>
-  invokeMock.mock.calls.filter((c) => c[0] === "classify_batch");
-const fetchCalls = () =>
-  invokeMock.mock.calls.filter((c) => c[0] === "get_unclassified_threads");
+const resultWith = (candidates: ProjectCandidate[]) => ({
+  assigned: 5,
+  unclassified: 2,
+  skippedThreads: 1,
+  remainingThreads: 3,
+  candidates,
+});
 
-describe("classifyStore batch flow", () => {
-  it("classifyAll は classify_batch を1回だけ invoke し、completed で状態をリセットする", async () => {
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") return Promise.resolve(completed(2, 2));
-      return Promise.resolve();
-    });
+const newProject = {
+  id: "np",
+  account_id: "acc1",
+  name: "New",
+  description: null,
+  color: null,
+  is_archived: false,
+  parent_id: null,
+  created_at: "",
+  updated_at: "",
+};
 
-    await useClassifyStore.getState().classifyAll("acc1");
+/** コマンド名ごとの応答を決める。決めていないコマンドは空の一覧を返す */
+const respond = (handlers: Record<string, (args: Record<string, unknown>) => unknown>) =>
+  invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) =>
+    cmd in handlers ? handlers[cmd](args) : { threads: [], has_more: false },
+  );
 
-    expect(batchCalls()).toHaveLength(1);
-    expect(batchCalls()[0][1]).toEqual({ accountId: "acc1" });
-    expect(useClassifyStore.getState().classifying).toBe(false);
-    expect(useClassifyStore.getState().pendingProposal).toBeNull();
-    expect(useClassifyStore.getState().progress).toBeNull();
+/** 応答をテストから返す classify_batch。呼び出し順に settle が並ぶ */
+const holdBatches = () => {
+  const settle: ((outcome: ClassifyBatchOutcome) => void)[] = [];
+  respond({
+    classify_batch: () =>
+      new Promise((resolve) => {
+        settle.push(resolve);
+      }),
+  });
+  return settle;
+};
+
+const callsOf = (cmd: string) => invokeMock.mock.calls.filter((c) => c[0] === cmd);
+const store = () => useClassifyStore.getState();
+const candidateIds = (accountId: string) =>
+  store().results[accountId]?.candidates.map((c) => c.candidate_id);
+const errors = () => useErrorStore.getState().toasts.map((t) => t.message);
+
+describe("一括分類の実行", () => {
+  it("完了した結果を、そのアカウントの結果として持つ", async () => {
+    respond({ classify_batch: () => completed([candidate("c1")]) });
+
+    await store().classifyAll("acc1");
+
+    expect(callsOf("classify_batch")).toEqual([["classify_batch", { accountId: "acc1" }]]);
+    expect(store().results).toEqual({ acc1: resultWith([candidate("c1")]) });
+    expect(store().classifying).toBe(false);
+    expect(store().progress).toBeNull();
   });
 
-  it("分類できずに飛ばしたメールがあれば完了時に件数を知らせる", async () => {
-    const addError = vi.spyOn(useErrorStore.getState(), "addError");
-    invokeMock.mockResolvedValueOnce(completed(3, 3, 2));
+  it("実行中に別のアカウントへ移っても、結果は実行したアカウントに入る", async () => {
+    const settle = holdBatches();
 
-    await useClassifyStore.getState().classifyAll("acc1");
-
-    expect(addError).toHaveBeenCalledTimes(1);
-    expect(addError.mock.calls[0][0]).toContain("2通は分類できませんでした");
-    expect(useClassifyStore.getState().classifying).toBe(false);
-  });
-
-  it("paused で pendingProposal に提案をセットし、実行中のまま停止する", async () => {
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") return Promise.resolve(paused("m1", 1, 3));
-      return Promise.resolve();
-    });
-
-    await useClassifyStore.getState().classifyAll("acc1");
-
-    expect(useClassifyStore.getState().pendingProposal?.mail_id).toBe("m1");
-    expect(useClassifyStore.getState().classifying).toBe(true);
-    expect(useClassifyStore.getState().progress).toEqual({
-      current: 1,
-      total: 3,
-    });
-  });
-
-  it("approveNewProject でプロジェクトを一覧追加し、classify_batch を再invokeして再開する", async () => {
-    let batchStep = 0;
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") {
-        batchStep++;
-        return Promise.resolve(
-          batchStep === 1 ? paused("m1", 1, 2) : completed(2, 2),
-        );
-      }
-      if (cmd === "approve_new_project")
-        return Promise.resolve({
-          id: "np",
-          name: "New",
-          account_id: "acc1",
-          description: null,
-          color: null,
-        });
-      return Promise.resolve();
-    });
-
-    await useClassifyStore.getState().classifyAll("acc1");
-    expect(useClassifyStore.getState().pendingProposal?.mail_id).toBe("m1");
-
-    await useClassifyStore.getState().approveNewProject("m1", "New");
-
-    expect(useProjectStore.getState().projects.map((p) => p.id)).toContain(
-      "np",
-    );
-    expect(batchCalls()).toHaveLength(2);
-    expect(useClassifyStore.getState().pendingProposal).toBeNull();
-    expect(useClassifyStore.getState().classifying).toBe(false);
-  });
-
-  it("rejectClassification で reject 後に classify_batch を再invokeして再開する", async () => {
-    let batchStep = 0;
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") {
-        batchStep++;
-        return Promise.resolve(
-          batchStep === 1 ? paused("m1", 1, 2) : completed(2, 2),
-        );
-      }
-      return Promise.resolve();
-    });
-
-    await useClassifyStore.getState().classifyAll("acc1");
-    await useClassifyStore.getState().rejectClassification("m1");
-
-    expect(
-      invokeMock.mock.calls.some((c) => c[0] === "reject_classification"),
-    ).toBe(true);
-    expect(batchCalls()).toHaveLength(2);
-    expect(useClassifyStore.getState().pendingProposal).toBeNull();
-    expect(useClassifyStore.getState().classifying).toBe(false);
-  });
-
-  it("cancelClassification は cancel_classification を invoke し、以降は再開しない", async () => {
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") return Promise.resolve(paused("m1", 1, 3));
-      return Promise.resolve();
-    });
-
-    await useClassifyStore.getState().classifyAll("acc1");
-    await useClassifyStore.getState().cancelClassification();
-
-    expect(
-      invokeMock.mock.calls.filter((c) => c[0] === "cancel_classification"),
-    ).toHaveLength(1);
-    expect(useClassifyStore.getState().classifying).toBe(false);
-    expect(useClassifyStore.getState().pendingProposal).toBeNull();
-
-    // キャンセル済みなので reject しても classify_batch を再invokeしない
-    const before = batchCalls().length;
-    await useClassifyStore.getState().rejectClassification("m1");
-    expect(batchCalls()).toHaveLength(before);
-  });
-
-  it("classify_batch の応答待ちにキャンセルしたら、遅れて届いた paused の提案を出さない", async () => {
-    let resolveBatch: (v: unknown) => void = () => {};
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch")
-        return new Promise((resolve) => {
-          resolveBatch = resolve;
-        });
-      return Promise.resolve();
-    });
-
-    const running = useClassifyStore.getState().classifyAll("acc1");
-    await useClassifyStore.getState().cancelClassification();
-    resolveBatch(paused("m1", 1, 3));
+    const running = store().classifyAll("acc1");
+    useAccountStore.setState({ selectedAccountId: "acc2" });
+    settle[0](completed([candidate("c1")]));
     await running;
 
-    expect(useClassifyStore.getState().pendingProposal).toBeNull();
-    expect(useClassifyStore.getState().classifying).toBe(false);
-    expect(useClassifyStore.getState().progress).toBeNull();
+    expect(candidateIds("acc1")).toEqual(["c1"]);
+    expect(store().results.acc2).toBeUndefined();
   });
 
-  it("実行中のバッチをキャンセルしたら、バッチの終了後に未分類一覧を取り直す", async () => {
-    // 表示を先に畳むので、classifying の立ち下がりでの取り直しはバッチの終了より前に済んでいる。
-    // バッチの後のスレッド追従を一覧へ映す
-    let resolveBatch: (v: unknown) => void = () => {};
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch")
-        return new Promise((resolve) => {
-          resolveBatch = resolve;
-        });
-      return Promise.resolve({ threads: [], has_more: false });
-    });
-    useAccountStore.setState({ selectedAccountId: "acc1" });
+  it("分類を始めると、そのアカウントの前の結果だけが消える", async () => {
+    useClassifyStore.setState({ results: { acc1: resultWith([]), acc2: resultWith([]) } });
+    const settle = holdBatches();
 
-    for (const outcome of [
-      { status: "cancelled", done: 1, total: 3 },
-      // キャンセルと競合して、バッチが最後まで進んでいることもある
-      { status: "completed", done: 3, total: 3, skipped: 0 },
-    ]) {
+    const running = store().classifyAll("acc1");
+
+    expect(store().classifying).toBe(true);
+    expect(Object.keys(store().results)).toEqual(["acc2"]);
+    settle[0](completed());
+    await running;
+  });
+
+  it("実行中は、別のアカウントの分類を始めない", async () => {
+    const settle = holdBatches();
+
+    const running = store().classifyAll("acc1");
+    await store().classifyAll("acc2");
+
+    expect(callsOf("classify_batch")).toHaveLength(1);
+    expect(store()._accountId).toBe("acc1");
+    settle[0](completed());
+    await running;
+    expect(Object.keys(store().results)).toEqual(["acc1"]);
+  });
+
+  it("失敗したら実行中の表示を畳み、エラーを出す", async () => {
+    respond({ classify_batch: () => Promise.reject(new Error("Ollama down")) });
+
+    await store().classifyAll("acc1");
+
+    expect(store().classifying).toBe(false);
+    expect(store().results.acc1).toBeUndefined();
+    expect(errors()).toEqual([expect.stringContaining("Ollama down")]);
+  });
+
+  it("already_running なら、進行中の分類に任せて実行中のままにする", async () => {
+    respond({ classify_batch: () => ({ status: "already_running" }) });
+
+    await store().classifyAll("acc1");
+
+    expect(store().classifying).toBe(true);
+  });
+});
+
+describe("一括分類のキャンセル", () => {
+  it("応答を待たずに表示を畳み、遅れて届いた結果を出さない", async () => {
+    const settle = holdBatches();
+
+    const running = store().classifyAll("acc1");
+    const cancelling = store().cancelClassification();
+    expect(store().classifying).toBe(false);
+    await cancelling;
+    expect(callsOf("cancel_classification")).toEqual([
+      ["cancel_classification", { accountId: "acc1" }],
+    ]);
+
+    settle[0](completed([candidate("c1")]));
+    await running;
+
+    expect(store().results.acc1).toBeUndefined();
+    expect(store().classifying).toBe(false);
+  });
+
+  it("分類の終了後に未分類一覧を取り直す", async () => {
+    // 表示を先に畳むので、classifying の立ち下がりでの取り直しは分類の終了より前に済んでいる
+    for (const outcome of [{ status: "cancelled" } as const, completed()]) {
+      const settle = holdBatches();
       invokeMock.mockClear();
-      const running = useClassifyStore.getState().classifyAll("acc1");
-      await useClassifyStore.getState().cancelClassification();
-      expect(fetchCalls()).toHaveLength(0);
-      resolveBatch(outcome);
+      const running = store().classifyAll("acc1");
+      await store().cancelClassification();
+      expect(callsOf("get_unclassified_threads")).toHaveLength(0);
+
+      settle[0](outcome);
       await running;
 
-      expect(fetchCalls(), outcome.status).toEqual([
+      expect(callsOf("get_unclassified_threads"), outcome.status).toEqual([
         ["get_unclassified_threads", { accountId: "acc1", limit: 200, offset: 0 }],
       ]);
     }
   });
 
-  it("キャンセルしたバッチが別アカウントのものなら、表示中の一覧を上書きしない", async () => {
-    let resolveBatch: (v: unknown) => void = () => {};
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch")
-        return new Promise((resolve) => {
-          resolveBatch = resolve;
-        });
-      return Promise.resolve({ threads: [], has_more: false });
-    });
+  it("別のアカウントを表示していれば、その一覧を取り直さない", async () => {
+    const settle = holdBatches();
     useAccountStore.setState({ selectedAccountId: "acc2" });
 
-    const running = useClassifyStore.getState().classifyAll("acc1");
-    await useClassifyStore.getState().cancelClassification();
-    resolveBatch({ status: "cancelled", done: 1, total: 3 });
+    const running = store().classifyAll("acc1");
+    await store().cancelClassification();
+    settle[0]({ status: "cancelled" });
     await running;
 
-    expect(fetchCalls()).toHaveLength(0);
+    expect(callsOf("get_unclassified_threads")).toHaveLength(0);
   });
 
-  it("already_running は何もしない（進行中のバッチに任せる）", async () => {
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch")
-        return Promise.resolve({ status: "already_running" });
-      return Promise.resolve();
-    });
+  it("直後に始め直すと、前の分類の終了を待ってから始める", async () => {
+    const settle = holdBatches();
 
-    await useClassifyStore.getState().classifyAll("acc1");
+    const first = store().classifyAll("acc1");
+    await store().cancelClassification();
+    const second = store().classifyAll("acc1");
+    expect(callsOf("classify_batch")).toHaveLength(1);
+    expect(store().classifying).toBe(true);
 
-    // 実行中のバッチが進行しているので classifying は立てたままにする
-    expect(useClassifyStore.getState().classifying).toBe(true);
+    settle[0]({ status: "cancelled" });
+    await first;
+    await vi.waitFor(() => expect(settle).toHaveLength(2));
+    expect(store().classifying).toBe(true);
+
+    settle[1](completed([candidate("c2")]));
+    await second;
+    expect(candidateIds("acc1")).toEqual(["c2"]);
+    expect(store().classifying).toBe(false);
   });
 
-  it("classify_batch のエラーで状態をリセットする", async () => {
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch")
-        return Promise.reject(new Error("Ollama down"));
-      return Promise.resolve();
-    });
+  it("前の分類の終了を待つ間にキャンセルしたら、始めない", async () => {
+    const settle = holdBatches();
 
-    await useClassifyStore.getState().classifyAll("acc1");
+    const first = store().classifyAll("acc1");
+    await store().cancelClassification();
+    const second = store().classifyAll("acc1");
+    await store().cancelClassification();
+    settle[0]({ status: "cancelled" });
+    await Promise.all([first, second]);
 
-    expect(useClassifyStore.getState().classifying).toBe(false);
-    expect(useClassifyStore.getState().progress).toBeNull();
+    expect(callsOf("classify_batch")).toHaveLength(1);
+    expect(store().classifying).toBe(false);
   });
+});
 
-  it("classify-progress イベントで対象アカウントの進捗のみ反映する", async () => {
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") return Promise.resolve(paused("m1", 1, 5));
-      return Promise.resolve();
-    });
-    await useClassifyStore.getState().initProgressListener();
-    await useClassifyStore.getState().classifyAll("acc1");
-
+describe("進捗", () => {
+  const emit = (payload: Partial<ClassifyProgressEvent>) =>
     progressHandler?.({
-      payload: { account_id: "acc1", current: 2, total: 5 },
+      payload: {
+        account_id: "acc1",
+        phase: "placing",
+        current: 40,
+        total: 200,
+        assigned_mail_ids: [],
+        ...payload,
+      },
     });
-    expect(useClassifyStore.getState().progress).toEqual({
-      current: 2,
-      total: 5,
-    });
-
-    // 別アカウントのイベントは無視する
-    progressHandler?.({
-      payload: { account_id: "other", current: 9, total: 9 },
-    });
-    expect(useClassifyStore.getState().progress).toEqual({
-      current: 2,
-      total: 5,
-    });
-  });
-
-  // 未分類一覧に2件セットして分類バッチを開始する共通セットアップ。
-  // 進捗イベント発火後に未分類一覧に残る ID を返す。
-  const setupWithUnclassified = async () => {
-    useMailStore.setState({
-      unclassifiedThreads: [
-        { thread_id: "t", mails: [{ id: "mail-42" }, { id: "mail-99" }] } as never,
-      ],
-    });
-    invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "classify_batch") return Promise.resolve(paused("m1", 1, 5));
-      return Promise.resolve();
-    });
-    await useClassifyStore.getState().initProgressListener();
-    await useClassifyStore.getState().classifyAll("acc1");
-  };
 
   const remainingUnclassifiedIds = () =>
-    useMailStore.getState().unclassifiedThreads.flatMap((t) => t.mails).map((m) => m.id);
+    useMailStore
+      .getState()
+      .unclassifiedThreads.flatMap((t) => t.mails)
+      .map((m) => m.id);
 
-  it("assigned_mail_id を含む進捗で該当メールを未分類一覧から消す", async () => {
-    await setupWithUnclassified();
-
-    progressHandler?.({
-      payload: {
-        account_id: "acc1",
-        current: 2,
-        total: 5,
-        assigned_mail_id: "mail-42",
-      },
+  beforeEach(async () => {
+    useMailStore.setState({
+      unclassifiedThreads: [
+        { thread_id: "t", mails: [{ id: "m1" }, { id: "m2" }, { id: "m3" }] } as never,
+      ],
     });
-
-    expect(remainingUnclassifiedIds()).toEqual(["mail-99"]);
+    useClassifyStore.setState({ classifying: true, _accountId: "acc1" });
+    await store().initProgressListener();
   });
 
-  it("assigned_mail_id が null の進捗ではメールを消さない", async () => {
-    await setupWithUnclassified();
+  it("段階と件数を反映し、割り当てたメールを未分類一覧から消す", () => {
+    emit({ assigned_mail_ids: ["m1", "m3"] });
 
-    progressHandler?.({
-      payload: {
-        account_id: "acc1",
-        current: 2,
-        total: 5,
-        assigned_mail_id: null,
-      },
-    });
-
-    expect(remainingUnclassifiedIds()).toEqual(["mail-42", "mail-99"]);
+    expect(store().progress).toEqual({ phase: "placing", current: 40, total: 200 });
+    expect(remainingUnclassifiedIds()).toEqual(["m2"]);
   });
 
-  it("別アカウントの assigned_mail_id では消さない", async () => {
-    await setupWithUnclassified();
+  it("実行中でないアカウントの進捗は無視する", () => {
+    emit({ account_id: "other", assigned_mail_ids: ["m1"] });
 
-    progressHandler?.({
-      payload: {
-        account_id: "other",
-        current: 2,
-        total: 5,
-        assigned_mail_id: "mail-42",
-      },
+    expect(store().progress).toBeNull();
+    expect(remainingUnclassifiedIds()).toEqual(["m1", "m2", "m3"]);
+  });
+});
+
+describe("候補の承認", () => {
+  const input = {
+    name: "直した名前",
+    description: "直した説明",
+    parentProjectId: "p1",
+    excludedMailIds: ["c1-m1"],
+  };
+
+  beforeEach(() => {
+    useClassifyStore.setState({
+      results: { acc1: resultWith([candidate("c1"), candidate("c2")]) },
+    });
+  });
+
+  it("案件を加え、候補を消し、未分類一覧と未読数を取り直す", async () => {
+    respond({ approve_project_candidate: () => newProject });
+
+    await store().approveCandidate("acc1", "c1", input);
+
+    expect(callsOf("approve_project_candidate")).toEqual([
+      ["approve_project_candidate", { candidateId: "c1", ...input }],
+    ]);
+    expect(useProjectStore.getState().projects).toEqual([newProject]);
+    expect(store().results.acc1).toEqual(resultWith([candidate("c2")]));
+    expect(callsOf("get_unclassified_threads")).toHaveLength(1);
+    expect(callsOf("get_unread_counts")).toHaveLength(1);
+  });
+
+  it("失敗したら候補を残し、エラーを出す", async () => {
+    respond({
+      approve_project_candidate: () => Promise.reject("案件に入れるメールがありません"),
     });
 
-    expect(remainingUnclassifiedIds()).toEqual(["mail-42", "mail-99"]);
+    await store().approveCandidate("acc1", "c1", input);
+
+    expect(candidateIds("acc1")).toEqual(["c1", "c2"]);
+    expect(useProjectStore.getState().projects).toEqual([]);
+    expect(errors()).toEqual(["案件に入れるメールがありません"]);
+    expect(store().reviewing).toBe(false);
+  });
+
+  it("応答を待つ間の承認と却下は受け付けない", async () => {
+    let approve: (project: typeof newProject) => void = () => {};
+    respond({
+      approve_project_candidate: () =>
+        new Promise((resolve) => {
+          approve = resolve;
+        }),
+    });
+
+    const approving = store().approveCandidate("acc1", "c1", input);
+    await store().approveCandidate("acc1", "c1", input);
+    await store().rejectCandidate("acc1", "c1");
+    await store().rejectAllCandidates("acc1");
+    approve(newProject);
+    await approving;
+
+    expect(callsOf("approve_project_candidate")).toHaveLength(1);
+    expect(callsOf("reject_project_candidate")).toHaveLength(0);
+    expect(candidateIds("acc1")).toEqual(["c2"]);
+  });
+
+  it("待つ間に別のアカウントへ移ったら、表示中の案件と一覧には触れない", async () => {
+    let approve: (project: typeof newProject) => void = () => {};
+    respond({
+      approve_project_candidate: () =>
+        new Promise((resolve) => {
+          approve = resolve;
+        }),
+    });
+
+    const approving = store().approveCandidate("acc1", "c1", input);
+    useAccountStore.setState({ selectedAccountId: "acc2" });
+    approve(newProject);
+    await approving;
+
+    expect(candidateIds("acc1")).toEqual(["c2"]);
+    expect(useProjectStore.getState().projects).toEqual([]);
+    expect(callsOf("get_unclassified_threads")).toHaveLength(0);
+  });
+});
+
+describe("候補の却下", () => {
+  beforeEach(() => {
+    useClassifyStore.setState({
+      results: { acc1: resultWith([candidate("c1"), candidate("c2"), candidate("c3")]) },
+    });
+  });
+
+  it("却下した候補だけが消える", async () => {
+    respond({ reject_project_candidate: () => null });
+
+    await store().rejectCandidate("acc1", "c2");
+
+    expect(callsOf("reject_project_candidate")).toEqual([
+      ["reject_project_candidate", { candidateId: "c2" }],
+    ]);
+    expect(candidateIds("acc1")).toEqual(["c1", "c3"]);
+  });
+
+  it("すべて却下は 1 件ずつ却下し、失敗した候補だけ残す", async () => {
+    respond({
+      reject_project_candidate: ({ candidateId }) =>
+        candidateId === "c2" ? Promise.reject("boom") : null,
+    });
+
+    await store().rejectAllCandidates("acc1");
+
+    expect(callsOf("reject_project_candidate").map((c) => c[1].candidateId)).toEqual([
+      "c1",
+      "c2",
+      "c3",
+    ]);
+    expect(candidateIds("acc1")).toEqual(["c2"]);
+    expect(errors()).toEqual(["boom"]);
+    expect(store().reviewing).toBe(false);
+  });
+});
+
+describe("アカウントの切り替え", () => {
+  it("確認する候補が無い結果は消し、候補が残る結果は残す", () => {
+    useClassifyStore.setState({
+      results: { acc1: resultWith([]), acc2: resultWith([candidate("c1")]) },
+    });
+
+    useAccountStore.setState({ selectedAccountId: "acc2" });
+    useAccountStore.setState({ selectedAccountId: "acc1" });
+
+    expect(Object.keys(store().results)).toEqual(["acc2"]);
   });
 });
 
