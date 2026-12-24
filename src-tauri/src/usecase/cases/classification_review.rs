@@ -87,7 +87,7 @@ impl UseCase for RejectClassificationUseCase {
                 super::follow_threads(ctx, &account.id);
                 Ok(())
             }
-            // AI の割り当てがもう無い。却下のボタンは表示が古いまま押せるので、失敗にしない
+            // AI の割り当てがもう無い。望んだ状態になっているので失敗にしない
             Err(AppError::MailNotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
@@ -484,7 +484,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rejection_without_an_ai_assignment_changes_nothing() {
-        // 却下のボタンは、表示が古いまま押せる
+        // 割り当てが変わったことを知らずに却下しても、手動の割り当ては消さない
         let f = Fixture::new();
         f.assign("p1", "user");
 

@@ -355,7 +355,8 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         for chunk in chunk_digests(digests, ledger, projects, budget) {
             let mut assigned = Vec::new();
             // 見渡す段階で読んだものを使い回さない。実行中に送信の許可を取り消した
-            // コンテキストや、アーカイブした案件を送り続けることになるため
+            // コンテキストそのものや、アーカイブした案件を送り続けることになるため。
+            // 台帳は作り直さない（ADR 0002 §7）
             let projects = self.project_summaries()?;
             match place_chunk(self.classifier, &chunk, ledger, &projects).await {
                 Ok(placements) => {

@@ -79,7 +79,7 @@
 | `approve_classification` | mail_id, project_id | — | AI分類承認 |
 | `approve_project_candidate` | candidate_id, name, description?, parent_project_id?, excluded_mail_ids | Project | 新規プロジェクトの候補を承認し、外さなかったメールを割り当てる |
 | `reject_project_candidate` | candidate_id | — | 新規プロジェクトの候補を却下（メールは未分類に残る） |
-| `reject_classification` | mail_id | — | AI分類却下 |
+| `reject_classification` | mail_id | — | AI分類却下（画面に呼び出す操作は無い） |
 | `get_unclassified_threads` | account_id | Thread[] | 未分類メール一覧取得（スレッド単位） |
 | `get_threads_by_project` | project_id | Thread[] | プロジェクト別メール取得（スレッド単位・子案件を含む） |
 | `bulk_move_mails` | mail_ids, project_id | BulkResult | メールを案件へ移動（単件も1要素で呼ぶ。ADR 0004 D12） |
