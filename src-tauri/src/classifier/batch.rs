@@ -41,7 +41,15 @@ pub struct ClassifyBatches {
     /// 実行中のアカウントと、キャンセルの合図
     running: Mutex<HashMap<String, Arc<Notify>>>,
     /// 次の実行で後ろへ回すメール。対象の順序にしか使わないので永続化しない
-    deferred: Mutex<HashMap<String, HashSet<String>>>,
+    deferred: Mutex<HashMap<String, DeferredMails>>,
+}
+
+#[derive(Default)]
+struct DeferredMails {
+    /// 対象を選んだ回数
+    run: u64,
+    /// メール ID と、後ろへ回したときの `run`
+    mails: HashMap<String, u64>,
 }
 
 impl ClassifyBatches {
@@ -79,26 +87,32 @@ impl ClassifyBatches {
         account_id: &str,
         mail_ids: impl IntoIterator<Item = String>,
     ) -> Result<(), AppError> {
-        self.deferred
-            .lock()
-            .map_err(AppError::lock_err)?
-            .entry(account_id.to_string())
-            .or_default()
-            .extend(mail_ids);
+        let mut deferred = self.deferred.lock().map_err(AppError::lock_err)?;
+        let deferred = deferred.entry(account_id.to_string()).or_default();
+        let run = deferred.run;
+        deferred
+            .mails
+            .extend(mail_ids.into_iter().map(|id| (id, run)));
         Ok(())
     }
 
-    /// 後ろへ回すスレッドを、互いの順序は変えずに末尾へ移す。
+    /// 新しい順の `threads`（未分類のスレッドすべて）を、対象にする順へ並べ替える。
+    /// 後ろへ回していないスレッドを先に、残りは後ろへ回したのが古い順に置く。
+    /// 後ろへ回したかどうかだけで分けないのは、すべてのスレッドを回し終えた後に、
+    /// 新しいスレッドばかりを選び続けるのを防ぐため。
     /// 最新のメールだけで決めるのは、返信が届いたスレッドを前に戻すため。
-    fn move_deferred_to_back(
+    fn order_for_new_run(
         &self,
         account_id: &str,
         threads: &mut [Vec<String>],
     ) -> Result<(), AppError> {
-        let deferred = self.deferred.lock().map_err(AppError::lock_err)?;
-        if let Some(deferred) = deferred.get(account_id) {
-            threads.sort_by_key(|ids| ids.last().is_some_and(|id| deferred.contains(id)));
-        }
+        let mut deferred = self.deferred.lock().map_err(AppError::lock_err)?;
+        let deferred = deferred.entry(account_id.to_string()).or_default();
+        deferred.run += 1;
+        let unclassified: HashSet<&String> = threads.iter().flatten().collect();
+        deferred.mails.retain(|id, _| unclassified.contains(id));
+        // None は Some より前に並ぶ
+        threads.sort_by_key(|ids| ids.last().and_then(|id| deferred.mails.get(id)).copied());
         Ok(())
     }
 }
@@ -229,7 +243,7 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
             let metas = assignments::get_unclassified_thread_metas(conn, self.account_id)?;
             let mut groups = mails::group_mail_ids_into_threads(&metas);
             self.batches
-                .move_deferred_to_back(self.account_id, &mut groups)?;
+                .order_for_new_run(self.account_id, &mut groups)?;
             let remaining = groups.len().saturating_sub(MAX_THREADS);
             groups.truncate(MAX_THREADS);
 
@@ -301,18 +315,18 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         digests: &mut Vec<ThreadDigest>,
     ) -> Result<(Ledger, Vec<ProjectSummary>, Vec<usize>), AppError> {
         self.report(ClassifyPhase::Surveying, 0, digests.len(), Vec::new());
-        let (projects, corrections) = self.db.with_conn(|conn| {
-            Ok((
-                build_project_summaries(conn, self.account_id, self.classifier.is_cloud())?,
-                assignments::get_recent_corrections(
-                    conn,
-                    self.account_id,
-                    CORRECTION_HISTORY_LIMIT,
-                )?,
-            ))
+        let projects = self.project_summaries()?;
+        let corrections = self.db.with_conn(|conn| {
+            assignments::get_recent_corrections(conn, self.account_id, CORRECTION_HISTORY_LIMIT)
         })?;
         let (ledger, dropped) = survey(self.classifier, digests, &projects, &corrections).await?;
         Ok((ledger, projects, dropped))
+    }
+
+    fn project_summaries(&self) -> Result<Vec<ProjectSummary>, AppError> {
+        self.db.with_conn(|conn| {
+            build_project_summaries(conn, self.account_id, self.classifier.is_cloud())
+        })
     }
 
     async fn place(
@@ -983,6 +997,41 @@ mod tests {
         let llm = StageLlm::undecided();
         f.complete(&llm).await;
         assert_eq!(llm.shown_subjects()[..2], ["t200", "t0"]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_reaches_every_thread_when_all_stay_unclassified() {
+        let count = MAX_THREADS + 50;
+        let f = Fixture::with_threads(count);
+        let mut runs = Vec::new();
+        for _ in 0..6 {
+            let llm = StageLlm::undecided();
+            assert_eq!(f.complete(&llm).await.remaining, 50);
+            runs.push(llm.shown_subjects());
+        }
+
+        for (index, pair) in runs.windows(2).enumerate() {
+            let read: HashSet<&String> = pair.iter().flatten().collect();
+            assert_eq!(read.len(), count, "{} 回目と次の実行", index + 1);
+        }
+        assert_eq!(runs[1][0], "t200", "まだ読んでいない分が先");
+        assert_eq!(runs[1][50], "t0");
+        assert_eq!(runs[2][0], "t150", "後ろへ回したのが古い分が先");
+        assert_eq!(runs[2][50], "t0", "同じ実行の中では新しい順");
+    }
+
+    #[tokio::test]
+    async fn test_batch_forgets_deferred_mails_that_are_no_longer_unclassified() {
+        let f = Fixture::new(&["a", "b"]);
+        f.complete(&StageLlm::undecided()).await;
+        f.db.with_conn(|conn| assignments::assign_mail(conn, "a", "p1", "user", Some(1.0)))
+            .unwrap();
+
+        f.complete(&StageLlm::undecided()).await;
+
+        let deferred = f.batches.deferred.lock().unwrap();
+        assert!(!deferred["acc1"].mails.contains_key("a"));
+        assert!(deferred["acc1"].mails.contains_key("b"));
     }
 
     #[tokio::test]
