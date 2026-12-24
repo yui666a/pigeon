@@ -166,10 +166,12 @@ impl UseCase for ApproveProjectCandidateUseCase {
                 assignments::assign_mail(&tx, mail_id, &project.id, "user", Some(1.0))?;
                 assignment_review::remove_follow_exclusion(&tx, mail_id)?;
             }
-            for mail_id in excluded {
+            for mail_id in &excluded {
                 assignment_review::add_follow_exclusion(&tx, mail_id)?;
             }
             tx.commit()?;
+            ctx.batches()
+                .defer(&account_id, excluded.into_iter().map(str::to_string))?;
             ctx.pending().remove_candidate(&input.candidate_id)?;
             Ok(project)
         })?;

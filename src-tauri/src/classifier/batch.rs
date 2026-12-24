@@ -472,9 +472,17 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
                 unclassified.remove(&mail_id);
             }
             let mail_ids = || threads.values().flatten().map(|mail| &mail.id);
+            // 割り当てたスレッドに残ったメール（部外者のメールなど）も、次の実行の先頭に
+            // 居座らせない
+            let left: Vec<String> = mail_ids()
+                .filter(|id| unclassified.contains(*id))
+                .cloned()
+                .collect();
+            let unclassified = left.len();
+            self.batches.defer(self.account_id, left)?;
             Ok(ClassifyBatchOutcome::Completed {
                 assigned: mail_ids().filter(|id| assigned.contains_key(*id)).count(),
-                unclassified: mail_ids().filter(|id| unclassified.contains(*id)).count(),
+                unclassified,
                 skipped_threads,
                 remaining_threads,
                 candidates,
@@ -1090,6 +1098,39 @@ mod tests {
             ["unsure", "reply"],
             "返信が届いたスレッドは前に戻る"
         );
+    }
+
+    #[tokio::test]
+    async fn test_batch_defers_mails_left_in_assigned_threads() {
+        let f = Fixture::with_four_mail_thread();
+        f.complete(&StageLlm::placing(|_| ("p1", 0.9))).await;
+        f.add_mail("older", 0, None);
+
+        let llm = StageLlm::undecided();
+        f.complete(&llm).await;
+
+        assert_eq!(llm.shown_subjects(), ["older", "m2"]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_defers_mails_excluded_on_approval() {
+        let f = Fixture::new(&["excluded", "included"]);
+        let done = f.complete(&StageLlm::placing(|_| ("N1", 0.9))).await;
+        f.dispatch(
+            "approve_project_candidate",
+            serde_json::json!({
+                "candidate_id": done.candidates[0].candidate_id,
+                "name": "夏祭り",
+                "excluded_mail_ids": ["excluded"],
+            }),
+        )
+        .await;
+        f.add_mail("older", 0, None);
+
+        let llm = StageLlm::undecided();
+        f.complete(&llm).await;
+
+        assert_eq!(llm.shown_subjects(), ["older", "excluded"]);
     }
 
     #[tokio::test]
