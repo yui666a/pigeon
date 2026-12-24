@@ -1,7 +1,7 @@
 //! 分類ユースケース（サービス層）。
 //!
 //! 「メール取得 → サマリ構築 → 修正履歴取得 → LLM実行 → 確信度ゲート →
-//! assign / pending / unclassified の振り分け」というユースケース全体を
+//! assign / create / unclassified の振り分け」というユースケース全体を
 //! Tauri 非依存（State/AppHandle を受けない）で提供する。
 //! commands 層は分類器の構築とこの関数の呼び出しに徹する。
 //!
@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 use rusqlite::Connection;
 
+pub use crate::classifier::candidates::PendingClassifications;
 use crate::classifier::LlmClassifier;
 use crate::db::{assignments, mails, projects};
 use crate::error::AppError;
@@ -32,51 +33,6 @@ pub const CONFIDENCE_UNCERTAIN: f64 = 0.4;
 
 /// 分類履歴（訂正ログ）をプロンプトに載せる最大件数。
 const CORRECTION_HISTORY_LIMIT: u32 = 20;
-
-/// 「新規案件を作成する」提案の保留キュー（mail_id → 提案内容）。
-///
-/// エントリはメールの割り当てが確定した時点で必ず除去する（除去漏れは
-/// メモリリークと古い提案の残留につながる）。確定経路は以下のすべて:
-/// - `approve_new_project` / `reject_classification`（提案自体への応答）
-/// - `approve_classification` / `move_mail` / `bulk_move_mails`（手動割り当て）
-/// - `classify_one` の高確信度 Assign（再分類で提案が上書きされるケース）
-/// - スレッド追従（`thread_follow::follow_threads`）
-///
-/// なおプロセス内メモリのため、アプリ再起動で提案は消える（揮発性）。
-/// 永続化の是非は将来課題。
-pub struct PendingClassifications(Mutex<HashMap<String, ClassifyResult>>);
-
-impl Default for PendingClassifications {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PendingClassifications {
-    pub fn new() -> Self {
-        Self(Mutex::new(HashMap::new()))
-    }
-
-    /// 提案を記録する（同一メールの既存提案は上書き）。
-    pub fn insert(&self, mail_id: String, result: ClassifyResult) -> Result<(), AppError> {
-        let mut map = self.0.lock().map_err(AppError::lock_err)?;
-        map.insert(mail_id, result);
-        Ok(())
-    }
-
-    /// 提案を除去する（存在しなければ何もしない・冪等）。
-    pub fn remove(&self, mail_id: &str) -> Result<(), AppError> {
-        let mut map = self.0.lock().map_err(AppError::lock_err)?;
-        map.remove(mail_id);
-        Ok(())
-    }
-
-    /// 提案が保留中かどうか。
-    pub fn contains(&self, mail_id: &str) -> Result<bool, AppError> {
-        let map = self.0.lock().map_err(AppError::lock_err)?;
-        Ok(map.contains_key(mail_id))
-    }
-}
 
 /// バッチ分類の進行状態（アカウント単位）。Tauri State として管理する。
 ///
@@ -252,7 +208,7 @@ impl ClassifyBatches {
 ///
 /// 1 回の呼び出しで「次の停止点（create 提案）または完了/キャンセル」まで進む。
 /// - 高確信度の assign は自動割り当てして次のメールへ
-/// - create 提案が出たらそこで停止し、pending 登録済みの提案を返す
+/// - create 提案が出たらそこで停止し、提案を返す
 ///   （承認/却下後に再度呼ぶと、次のメールから続行する）
 /// - `ClassifyBatches::cancel` が呼ばれたら、LLM の応答待ち・再試行待ちの途中でも中断する
 ///
@@ -601,18 +557,18 @@ fn log_judgement(
     Ok(())
 }
 
-/// 分類結果を確定・保留・未分類に振り分ける（確信度ポリシーの本体）。
+/// 分類結果を確定・提案・未分類に振り分ける（確信度ポリシーの本体）。
 /// 呼び出し元へ返す（＝フロントに見せる）結果を返す。
 ///
 /// - Assign（確信度 >= `CONFIDENCE_UNCERTAIN`）: project_id の帰属を検証の上で
-///   割り当てを確定し、過去の分類で残った Create 提案があれば除去する。
+///   割り当てを確定し、メールを新規案件の候補から外す。
 ///   存在しない/他アカウントの project_id は Unclassified に正規化する
 /// - Assign（確信度 < `CONFIDENCE_UNCERTAIN`）: 永続化しない（設計書 §確信度による
 ///   初期状態: INSERT しない）。DB に存在しない割り当てを「assign」として
 ///   フロントに見せると承認時に割り当て不在で不整合になるため、応答も
 ///   Unclassified に正規化する（却下した候補は理由に残す）
-/// - Create: 案件名/説明をサニタイズし、確信度によらず提案として保留キューに
-///   積む（ユーザー承認待ち）。サニタイズ後に名前が空なら不成立として
+/// - Create: 案件名/説明をサニタイズし、確信度によらず提案として返す。
+///   保持はしない。サニタイズ後に名前が空なら不成立として
 ///   Unclassified に正規化する
 /// - Unclassified: 何も永続化しない
 pub fn apply_result(
@@ -688,7 +644,7 @@ pub fn apply_result(
                 &mail.account_id,
                 parent_project_id.as_deref(),
             );
-            let sanitized = ClassifyResult {
+            Ok(ClassifyResult {
                 action: ClassifyAction::Create {
                     project_name: name,
                     description: sanitize_proposed_text(
@@ -698,9 +654,7 @@ pub fn apply_result(
                     parent_project_id,
                 },
                 ..result
-            };
-            pending.insert(mail_id.to_string(), sanitized.clone())?;
-            Ok(sanitized)
+            })
         }
         ClassifyAction::Unclassified => Ok(result),
     }
@@ -909,7 +863,7 @@ mod tests {
         let rows = log_rows(&conn);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "create");
-        assert_eq!(rows[0].2, 0, "提案は保留キュー止まりで永続化ではない");
+        assert_eq!(rows[0].2, 0, "提案は応答で返すだけで永続化ではない");
         assert_eq!(rows[1].0, "unclassified");
         assert_eq!(rows[1].2, 0);
 
@@ -984,7 +938,6 @@ mod tests {
             ClassifyAction::Assign { ref project_id } if project_id == &proj.id
         ));
         assert_eq!(assigned_mail_ids(&db, &proj.id), vec!["m1".to_string()]);
-        assert!(!pending.contains("m1").unwrap());
     }
 
     #[tokio::test]
@@ -1034,14 +987,10 @@ mod tests {
             assigned_mail_ids(&db, &proj.id).is_empty(),
             "低確信度の assign は永続化しない"
         );
-        assert!(
-            !pending.contains("m1").unwrap(),
-            "pending は新規案件提案（Create）専用。assign は積まない"
-        );
     }
 
     #[tokio::test]
-    async fn test_classify_one_create_queues_pending() {
+    async fn test_classify_one_create_is_returned_without_being_kept() {
         let db = DbState::new(setup_db());
         let pending = PendingClassifications::new();
         {
@@ -1053,7 +1002,7 @@ mod tests {
         let res = classify_one(&db, &llm, &pending, "m1").await.unwrap();
 
         assert!(matches!(res.result.action, ClassifyAction::Create { .. }));
-        assert!(pending.contains("m1").unwrap(), "Create は承認待ちに積む");
+        assert!(pending.mail_ids("acc1").unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1071,7 +1020,6 @@ mod tests {
 
         assert!(matches!(res.result.action, ClassifyAction::Unclassified));
         assert!(assigned_mail_ids(&db, &proj.id).is_empty());
-        assert!(!pending.contains("m1").unwrap());
     }
 
     // --- classify_one: クラウド送信境界（allow_cloud_context の適用） ---
@@ -1357,7 +1305,6 @@ mod tests {
         let res = apply_result(&conn, &pending, "m1", result, None).unwrap();
 
         assert!(matches!(res.action, ClassifyAction::Unclassified));
-        assert!(!pending.contains("m1").unwrap(), "不成立の提案は積まない");
     }
 
     // --- validate_parent_project / apply_result: create の parent_project_id 検証 ---
@@ -1447,13 +1394,13 @@ mod tests {
     // --- apply_result: 確信度ゲートの単体挙動 ---
 
     #[test]
-    fn test_apply_result_assign_removes_stale_pending() {
+    fn test_apply_result_assign_removes_mail_from_candidate() {
         let conn = setup_db();
         let pending = PendingClassifications::new();
         insert_test_mail(&conn, "m1", "Subject");
         let proj = insert_project(&conn, "Proj");
-        // 以前の分類で Create 提案が残っている状態
-        pending.insert("m1".into(), create_result()).unwrap();
+        let candidate = crate::test_helpers::project_candidate("c1", &["m1", "m2"]);
+        pending.replace("acc1", vec![candidate]).unwrap();
 
         apply_result(
             &conn,
@@ -1464,40 +1411,12 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            !pending.contains("m1").unwrap(),
-            "高確信度の割り当てで古い提案は除去される"
+        assert_eq!(
+            pending.mail_ids("acc1").unwrap(),
+            HashSet::from(["m2".to_string()])
         );
         let assigned = assignments::get_mails_by_project(&conn, &proj.id).unwrap();
         assert_eq!(assigned.len(), 1);
-    }
-
-    #[test]
-    fn test_apply_result_create_queues_pending() {
-        let conn = setup_db();
-        let pending = PendingClassifications::new();
-        insert_test_mail(&conn, "m1", "Subject");
-
-        apply_result(&conn, &pending, "m1", create_result(), None).unwrap();
-
-        assert!(pending.contains("m1").unwrap());
-    }
-
-    // --- PendingClassifications ---
-
-    #[test]
-    fn test_pending_classifications_insert_and_remove() {
-        let pending = PendingClassifications::new();
-
-        pending.insert("mail-1".into(), create_result()).unwrap();
-        pending.insert("mail-2".into(), create_result()).unwrap();
-
-        assert!(pending.contains("mail-1").unwrap());
-        assert!(pending.contains("mail-2").unwrap());
-
-        pending.remove("mail-1").unwrap();
-        assert!(!pending.contains("mail-1").unwrap());
-        assert!(pending.contains("mail-2").unwrap());
     }
 
     // --- classify_batch: バッチ分類のワークフロー ---
@@ -1686,7 +1605,6 @@ mod tests {
             }
             other => panic!("expected Paused, got {other:?}"),
         }
-        assert!(pending.contains("m1").unwrap(), "提案は承認待ちに積まれる");
         assert_eq!(llm.remaining(), 2, "create で停止し後続はまだ分類しない");
 
         // 2回目（承認/却下後の再開に相当）: m1 は再分類せず m2 から続行して完了
@@ -2164,7 +2082,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_result_create_for_assigned_mail_is_not_queued() {
+    fn test_apply_result_create_for_assigned_mail_is_not_proposed() {
         let conn = setup_db();
         let pending = PendingClassifications::new();
         insert_test_mail(&conn, "m1", "Subject");
@@ -2174,7 +2092,6 @@ mod tests {
         let res = apply_result(&conn, &pending, "m1", create_result(), None).unwrap();
 
         assert!(matches!(res.action, ClassifyAction::Unclassified));
-        assert!(!pending.contains("m1").unwrap());
     }
 
     #[tokio::test]

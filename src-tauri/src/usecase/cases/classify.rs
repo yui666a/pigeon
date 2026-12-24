@@ -77,25 +77,18 @@ impl UseCase for ClassifyBatchUseCase {
             },
         )
         .await;
-        if let Some(except) = mails_kept_out_of_follow(&outcome) {
-            super::follow_threads_except(ctx, &account_id, &except);
+        if should_follow_threads(&outcome) {
+            super::follow_threads(ctx, &account_id);
         }
         outcome
     }
 }
 
-/// 一括分類の後のスレッド追従で、追従させないメール。None なら追従しない。
+/// 一括分類の後にスレッド追従を行うか。
 ///
-/// 成功に限らないのは、中断や失敗の前に済んだ割り当ては確定しているため。新規案件の
-/// 提案で止まったときも追従するのは、止まったまま再開されずに終わる（キャンセル・
-/// 提案だけの却下）ことがあるため。ただし提案中のメールは外す。追従で割り当てると
-/// 提案が消え、承認も却下もできなくなる（却下と新規案件の承認の後に追従する）。
-fn mails_kept_out_of_follow(outcome: &Result<ClassifyBatchOutcome, AppError>) -> Option<Vec<&str>> {
-    match outcome {
-        Ok(ClassifyBatchOutcome::AlreadyRunning) => None,
-        Ok(ClassifyBatchOutcome::Paused { proposal, .. }) => Some(vec![proposal.mail_id.as_str()]),
-        _ => Some(Vec::new()),
-    }
+/// 成功に限らないのは、中断や失敗の前に済んだ割り当ては確定しているため。
+fn should_follow_threads(outcome: &Result<ClassifyBatchOutcome, AppError>) -> bool {
+    !matches!(outcome, Ok(ClassifyBatchOutcome::AlreadyRunning))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -381,22 +374,21 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_batch_follows_threads_except_the_proposal_it_paused_on() {
+    fn test_classify_batch_follows_threads_unless_another_batch_is_running() {
         let completed = Ok(ClassifyBatchOutcome::Completed {
             done: 1,
             total: 1,
             skipped: 0,
         });
-        assert_eq!(mails_kept_out_of_follow(&completed), Some(vec![]));
+        assert!(should_follow_threads(&completed));
         let aborted = Err(AppError::LlmTransient("混雑".into()));
-        assert_eq!(mails_kept_out_of_follow(&aborted), Some(vec![]));
+        assert!(should_follow_threads(&aborted));
         let cancelled = Ok(ClassifyBatchOutcome::Cancelled { done: 1, total: 2 });
-        assert_eq!(mails_kept_out_of_follow(&cancelled), Some(vec![]));
+        assert!(should_follow_threads(&cancelled));
         // 別のバッチが進行中で、この呼び出しは何も割り当てていない
         let already_running = Ok(ClassifyBatchOutcome::AlreadyRunning);
-        assert_eq!(mails_kept_out_of_follow(&already_running), None);
-        // 止まったまま再開されずに終わることもあるので、止まった時点で追従する。
-        // 提案中のメールを追従で割り当てると、提案の承認も却下も壊れるので外す
+        assert!(!should_follow_threads(&already_running));
+        // 止まったまま再開されずに終わることもあるので、止まった時点で追従する
         let paused = Ok(ClassifyBatchOutcome::Paused {
             proposal: ClassifyResponse {
                 mail_id: "m1".into(),
@@ -409,7 +401,7 @@ mod tests {
             done: 1,
             total: 2,
         });
-        assert_eq!(mails_kept_out_of_follow(&paused), Some(vec!["m1"]));
+        assert!(should_follow_threads(&paused));
     }
 
     #[tokio::test]

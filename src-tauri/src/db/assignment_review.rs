@@ -115,7 +115,7 @@ pub fn reject_classification(conn: &Connection, mail_id: &str) -> Result<(), App
 }
 
 /// スレッド追従の除外トゥームストーンにメールを記録する（冪等）。
-fn add_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
+pub(crate) fn add_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     conn.execute(
         "INSERT OR IGNORE INTO follow_exclusions (mail_id) VALUES (?1)",
         params![mail_id],

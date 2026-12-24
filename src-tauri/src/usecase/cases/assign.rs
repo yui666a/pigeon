@@ -61,7 +61,7 @@ fn move_mail_inner(
     project_id: &str,
 ) -> Result<(), AppError> {
     assignment_review::move_mail_to_project(conn, mail_id, project_id)?;
-    // 割り当てが確定したので、残っている提案があれば除去する
+    // 割り当てが確定したので、新規案件の候補から外す
     pending.remove(mail_id)
 }
 
@@ -71,11 +71,11 @@ pub fn register_assign_cases(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
 
     use super::*;
     use crate::classifier::service::ClassifyBatches;
     use crate::db::{assignments, mails, projects};
-    use crate::models::classifier::{ClassifyAction, ClassifyResult};
     use crate::models::project::CreateProjectRequest;
     use crate::models::project::Project;
     use crate::state::{DbState, SyncLocks};
@@ -232,16 +232,16 @@ mod tests {
         assert_eq!(result.failed.len(), 1);
     }
 
-    fn pending_create_result() -> ClassifyResult {
-        ClassifyResult {
-            action: ClassifyAction::Create {
-                project_name: "Suggested".into(),
-                description: "desc".into(),
-                parent_project_id: None,
-            },
-            confidence: 0.8,
-            reason: "test".into(),
-        }
+    /// 指定したメールを載せた候補を 1 件持つ。
+    fn pending_candidate(mail_ids: &[&str]) -> PendingClassifications {
+        let pending = PendingClassifications::new();
+        let candidate = crate::test_helpers::project_candidate("c1", mail_ids);
+        pending.replace("acc1", vec![candidate]).unwrap();
+        pending
+    }
+
+    fn candidate_mail_ids(pending: &PendingClassifications) -> HashSet<String> {
+        pending.mail_ids("acc1").unwrap()
     }
 
     fn insert_project_for(conn: &rusqlite::Connection, name: &str) -> Project {
@@ -288,38 +288,29 @@ mod tests {
     }
 
     #[test]
-    fn test_move_mail_removes_pending_entry() {
+    fn test_move_mail_removes_mail_from_candidate() {
         let conn = setup_db();
-        let pending = PendingClassifications::new();
+        let pending = pending_candidate(&["m1"]);
         insert_test_mail(&conn, "m1", "Subject");
         let proj = insert_project_for(&conn, "Proj");
-        pending
-            .insert("m1".into(), pending_create_result())
-            .unwrap();
 
         move_mail_inner(&conn, &pending, "m1", &proj.id).unwrap();
 
-        assert!(
-            !pending.contains("m1").unwrap(),
-            "手動割り当てで確定したら提案は残らない"
-        );
+        assert!(candidate_mail_ids(&pending).is_empty());
     }
 
     #[test]
-    fn test_move_mail_failure_keeps_pending_entry() {
+    fn test_move_mail_failure_keeps_mail_in_candidate() {
         let conn = setup_db();
-        let pending = PendingClassifications::new();
         // メールがDBに無いので move は失敗する
-        pending
-            .insert("ghost".into(), pending_create_result())
-            .unwrap();
+        let pending = pending_candidate(&["ghost"]);
 
         let result = move_mail_inner(&conn, &pending, "ghost", "proj-x");
 
         assert!(result.is_err());
-        assert!(
-            pending.contains("ghost").unwrap(),
-            "割り当てが確定していないときは提案を保持する"
+        assert_eq!(
+            candidate_mail_ids(&pending),
+            HashSet::from(["ghost".to_string()])
         );
     }
 
@@ -355,13 +346,9 @@ mod tests {
     }
 
     #[test]
-    fn test_bulk_move_mails_removes_pending_for_succeeded_only() {
-        // 割り当てが確定した m1 の Create 提案は除去され、失敗した m2 の提案は残る
-        use crate::classifier::service::PendingClassifications;
-        use crate::models::classifier::{ClassifyAction, ClassifyResult};
-
+    fn test_bulk_move_mails_removes_only_moved_mails_from_candidate() {
         let conn = setup_db();
-        let pending = PendingClassifications::new();
+        let pending = pending_candidate(&["m1", "m2"]);
         let m1 = make_mail("m1", "<msg1@ex.com>", "Hello", "2026-07-13T10:00:00");
         mails::insert_mail(&conn, &m1).unwrap();
         // m2 はDBに存在しない → move は失敗する
@@ -375,18 +362,6 @@ mod tests {
         };
         let proj = projects::insert_project(&conn, &req).unwrap();
 
-        let suggestion = ClassifyResult {
-            action: ClassifyAction::Create {
-                project_name: "Suggested".into(),
-                description: "desc".into(),
-                parent_project_id: None,
-            },
-            confidence: 0.8,
-            reason: "test".into(),
-        };
-        pending.insert("m1".into(), suggestion.clone()).unwrap();
-        pending.insert("m2".into(), suggestion).unwrap();
-
         // bulk_move_mails コマンド本体と同じループ
         let mut result = BulkResult::new();
         for mail_id in ["m1", "m2"] {
@@ -395,8 +370,10 @@ mod tests {
         }
 
         assert_eq!(result.succeeded, vec!["m1".to_string()]);
-        assert!(!pending.contains("m1").unwrap(), "確定した提案は除去");
-        assert!(pending.contains("m2").unwrap(), "失敗した提案は保持");
+        assert_eq!(
+            candidate_mail_ids(&pending),
+            HashSet::from(["m2".to_string()])
+        );
     }
 
     #[test]

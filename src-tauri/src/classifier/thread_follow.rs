@@ -32,21 +32,20 @@ use crate::threading::{Correspondents, ThreadMailMeta};
 /// 推論のため、確信度スコアを持たないことで区別する）。ユーザーの訂正判断を経由しない
 /// 機械的な追従のため `correction_log` には記録しない（誤った学習信号になるのを避ける）。
 ///
-/// 戻り値は追従割り当てしたメールIDの一覧。呼び出し側が保留中の分類提案
-/// （`PendingClassifications`）の掃除などの後処理に使う。
+/// 戻り値は追従割り当てしたメールIDの一覧。
 ///
 /// 結果が変わるのはメールの取り込みと、割り当てか案件の構成の変更の後だけなので、その契機で
 /// `follow_threads` から呼ぶ。一覧の取得では呼ばない（取得のたびに全メールを走査し、
 /// 書き込みロックを取ることになる）。
 pub fn auto_follow_threads(conn: &Connection, account_id: &str) -> Result<Vec<String>, AppError> {
-    auto_follow_threads_except(conn, account_id, &[])
+    auto_follow_threads_except(conn, account_id, HashSet::new())
 }
 
 /// `auto_follow_threads` と同じ。ただし `except` のメールは追従させない。
 fn auto_follow_threads_except(
     conn: &Connection,
     account_id: &str,
-    except: &[&str],
+    except: HashSet<String>,
 ) -> Result<Vec<String>, AppError> {
     // 読み出しは4クエリに固定する: 軽量メタ（本文カラムを読まない）・割り当てマップ・除外集合・
     // 自分のアドレス。
@@ -56,7 +55,7 @@ fn auto_follow_threads_except(
     let assigned = get_assignment_map_by_account(conn, account_id)?;
     // ユーザーが却下したメールは追従の対象外（トゥームストーン）
     let mut excluded = get_follow_exclusions(conn, account_id)?;
-    excluded.extend(except.iter().map(|id| id.to_string()));
+    excluded.extend(except);
     let own_address = accounts::get_account(conn, account_id)?
         .email
         .to_ascii_lowercase();
@@ -108,17 +107,15 @@ fn auto_follow_threads_except(
     Ok(followed)
 }
 
-/// スレッド追従を行い、追従で割り当てが確定したメールの提案を除く。
-/// `except` のメールは追従させない。
+/// スレッド追従を行う。新規案件の候補に載っているメールは追従させない。
+/// 追従で割り当てると、承認の対象から黙って消えるため。
 pub fn follow_threads(
     conn: &Connection,
     pending: &PendingClassifications,
     account_id: &str,
-    except: &[&str],
 ) -> Result<(), AppError> {
-    auto_follow_threads_except(conn, account_id, except)?
-        .iter()
-        .try_for_each(|mail_id| pending.remove(mail_id))
+    auto_follow_threads_except(conn, account_id, pending.mail_ids(account_id)?)?;
+    Ok(())
 }
 
 /// スレッドのうち、既存の参加者が送ったメールの ID を返す。
@@ -665,38 +662,9 @@ mod tests {
         );
     }
 
-    /// 追従で割り当てが確定したメールの、新規案件の提案は不要になる
+    /// 追従で割り当てると、承認の対象から黙って消える
     #[test]
-    fn test_follow_threads_drops_proposals_of_followed_mails() {
-        use crate::models::classifier::{ClassifyAction, ClassifyResult};
-
-        let conn = setup_db();
-        create_project(&conn, "proj1", "acc1", "Project Alpha");
-        insert_reply_pair(&conn);
-        assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
-        let pending = PendingClassifications::new();
-        let proposal = ClassifyResult {
-            action: ClassifyAction::Create {
-                project_name: "Suggested".into(),
-                description: "desc".into(),
-                parent_project_id: None,
-            },
-            confidence: 0.8,
-            reason: "test".into(),
-        };
-        pending.insert("m2".into(), proposal).unwrap();
-
-        follow_threads(&conn, &pending, "acc1", &[]).unwrap();
-
-        assert_eq!(
-            get_assignment_info(&conn, "m2").unwrap().unwrap().0,
-            "proj1"
-        );
-        assert!(!pending.contains("m2").unwrap());
-    }
-
-    #[test]
-    fn test_follow_threads_leaves_the_excepted_mail_unclassified() {
+    fn test_follow_threads_skips_candidate_mails() {
         let conn = setup_db();
         create_project(&conn, "proj1", "acc1", "Project Alpha");
         insert_reply_pair(&conn);
@@ -704,11 +672,14 @@ mod tests {
         m3.in_reply_to = Some("<m1@example.com>".into());
         insert_mail(&conn, &m3);
         assign_mail(&conn, "m1", "proj1", "user", Some(1.0)).unwrap();
-        let pending = crate::classifier::service::PendingClassifications::new();
+        let pending = PendingClassifications::new();
+        let candidate = crate::test_helpers::project_candidate("c1", &["m2"]);
+        pending.replace("acc1", vec![candidate]).unwrap();
 
-        follow_threads(&conn, &pending, "acc1", &["m2"]).unwrap();
+        follow_threads(&conn, &pending, "acc1").unwrap();
 
         assert!(get_assignment_info(&conn, "m2").unwrap().is_none());
+        assert!(pending.get("c1").unwrap().is_some());
         assert_eq!(
             get_assignment_info(&conn, "m3").unwrap().unwrap().0,
             "proj1"
