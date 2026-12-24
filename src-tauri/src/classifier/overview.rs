@@ -10,6 +10,7 @@ use std::collections::HashSet;
 pub const MAX_CANDIDATES: usize = 20;
 const MEMO_MAX_CHARS: usize = 100;
 const MEMO_MAX_ITEMS: usize = 5;
+const MAX_SHARED_SENDERS: usize = 50;
 
 /// 読む対象のスレッド。`mails` は代表メールで、古い順に 1〜2 通。
 #[derive(Debug, Clone)]
@@ -50,12 +51,10 @@ pub struct KnownProject {
     pub how_to_tell: String,
 }
 
-/// 全スレッドのメモから作る、いま動いている案件の台帳。
 #[derive(Debug, Clone)]
 pub struct Ledger {
     pub candidates: Vec<LedgerCandidate>,
     pub known: Vec<KnownProject>,
-    /// 複数の案件に出てくる送信者
     pub shared_senders: Vec<String>,
 }
 
@@ -79,7 +78,7 @@ pub fn parse_digests(
     threads: &[ThreadInput],
 ) -> Result<Vec<ThreadDigest>, AppError> {
     let response = parse_object(content, &["threads"])?;
-    let memos = required_items(&response, "threads")?;
+    let memos = numbered_items(&response, "threads", threads.iter().map(|t| t.number))?;
     Ok(threads
         .iter()
         .map(|thread| {
@@ -140,22 +139,31 @@ pub fn parse_ledger(content: &str, project_ids: &HashSet<&str>) -> Result<Ledger
         });
     }
 
+    let mut seen_projects = HashSet::new();
+    let known = items(&response["known"])
+        .iter()
+        .filter_map(|item| {
+            Some(KnownProject {
+                project_id: known_id(&item["project_id"], project_ids)?,
+                how_to_tell: text(&item["how_to_tell"], PROPOSED_DESCRIPTION_MAX_CHARS),
+            })
+        })
+        .filter(|known| seen_projects.insert(known.project_id.clone()))
+        .collect();
+
+    let mut seen_senders = HashSet::new();
+    let shared_senders = texts(&response["shared_senders"])
+        .filter(|sender| seen_senders.insert(sender.clone()))
+        .take(MAX_SHARED_SENDERS)
+        .collect();
+
     Ok(Ledger {
         candidates,
-        known: items(&response["known"])
-            .iter()
-            .filter_map(|item| {
-                Some(KnownProject {
-                    project_id: known_id(&item["project_id"], project_ids)?,
-                    how_to_tell: text(&item["how_to_tell"], PROPOSED_DESCRIPTION_MAX_CHARS),
-                })
-            })
-            .collect(),
-        shared_senders: texts(&response["shared_senders"]).collect(),
+        known,
+        shared_senders,
     })
 }
 
-/// `numbers` と同じ順・同じ件数で返す。
 pub fn parse_placements(
     content: &str,
     numbers: &[usize],
@@ -163,7 +171,7 @@ pub fn parse_placements(
     project_ids: &HashSet<&str>,
 ) -> Result<Vec<Placement>, AppError> {
     let response = parse_object(content, &["placements"])?;
-    let placements = required_items(&response, "placements")?;
+    let placements = numbered_items(&response, "placements", numbers.iter().copied())?;
     Ok(numbers
         .iter()
         .map(|&number| {
@@ -178,14 +186,13 @@ pub fn parse_placements(
             Placement {
                 number,
                 target,
-                confidence: item["confidence"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0),
+                confidence: numeric(&item["confidence"]).unwrap_or(0.0).clamp(0.0, 1.0),
                 reason: text(&item["reason"], PROPOSED_DESCRIPTION_MAX_CHARS),
             }
         })
         .collect())
 }
 
-/// 応答の JSON を取り出す。`fields` のどれも持たなければ、使えない応答とみなす。
 // 型付きの Deserialize は使わない。1 項目の null や型違いで、応答全体が失敗するため
 fn parse_object(content: &str, fields: &[&str]) -> Result<Value, AppError> {
     // メッセージに応答の本文を含めない。メールの内容が含まれるため
@@ -204,23 +211,40 @@ fn parse_object(content: &str, fields: &[&str]) -> Result<Value, AppError> {
     }
 }
 
-fn required_items<'a>(response: &'a Value, field: &str) -> Result<&'a [Value], AppError> {
-    response[field]
+fn numbered_items<'a>(
+    response: &'a Value,
+    field: &str,
+    mut numbers: impl Iterator<Item = usize>,
+) -> Result<&'a [Value], AppError> {
+    let items = response[field]
         .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| AppError::InvalidLlmResponse(format!("\"{field}\" is not an array")))
+        .ok_or_else(|| AppError::InvalidLlmResponse(format!("\"{field}\" is not an array")))?;
+    // 番号が 1 つも合わない応答を「判断できない」の集まりとして扱わない。
+    // 失敗に数えないと、番号を付け直すモデルでは何も分類されないまま完了に見えるため
+    if !items.is_empty() && !numbers.any(|n| !find_by_number(items, n).is_null()) {
+        return Err(AppError::InvalidLlmResponse(format!(
+            "\"{field}\" has no entry for the requested threads"
+        )));
+    }
+    Ok(items)
 }
 
 fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// 同じ番号が複数あれば最初のものを使う。無ければ null を返す。
 fn find_by_number(items: &[Value], number: usize) -> &Value {
     items
         .iter()
-        .find(|item| item["n"].as_u64() == Some(number as u64))
+        .find(|item| numeric(&item["n"]) == Some(number as f64))
         .unwrap_or(&Value::Null)
+}
+
+fn numeric(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|n: &f64| n.is_finite())
 }
 
 fn text(value: &Value, max_chars: usize) -> String {
@@ -359,6 +383,22 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_digests_accepts_number_as_string() {
+        let content = r#"{"threads":[{"n":"1","topic":"用件"}]}"#;
+        let digests = parse_digests(content, &[thread(1)]).unwrap();
+        assert_eq!(digests[0].topic, "用件");
+    }
+
+    #[test]
+    fn test_parse_digests_rejects_response_about_other_threads() {
+        let content = r#"{"threads":[{"n":8,"topic":"用件"},{"topic":"番号なし"}]}"#;
+        assert!(matches!(
+            parse_digests(content, &[thread(1), thread(2)]),
+            Err(AppError::InvalidLlmResponse(_))
+        ));
+    }
+
+    #[test]
     fn test_parse_digests_rejects_broken_json() {
         for content in [
             "JSON ではない",
@@ -427,6 +467,33 @@ mod tests {
         assert_eq!(ledger.known.len(), 1);
         assert_eq!(ledger.known[0].how_to_tell, "送信者で決まる");
         assert_eq!(ledger.shared_senders, ["s@example.com"]);
+    }
+
+    #[test]
+    fn test_parse_ledger_keeps_first_known_entry_per_project() {
+        let content = r#"{"known":[
+            {"project_id":"p1","how_to_tell":"最初"},
+            {"project_id":"p2","how_to_tell":"別の案件"},
+            {"project_id":"p1","how_to_tell":"重複"}
+        ]}"#;
+        let ledger = parse_ledger(content, &HashSet::from(["p1", "p2"])).unwrap();
+        let known: Vec<_> = ledger
+            .known
+            .iter()
+            .map(|k| (k.project_id.as_str(), k.how_to_tell.as_str()))
+            .collect();
+        assert_eq!(known, [("p1", "最初"), ("p2", "別の案件")]);
+    }
+
+    #[test]
+    fn test_parse_ledger_limits_shared_senders_after_dropping_duplicates() {
+        let senders: Vec<_> = (0..120)
+            .map(|i| format!("s{}@example.com", i / 2))
+            .collect();
+        let content = serde_json::json!({ "shared_senders": senders }).to_string();
+        let ledger = parse_ledger(&content, &HashSet::new()).unwrap();
+        assert_eq!(ledger.shared_senders.len(), 50);
+        assert_eq!(ledger.shared_senders[49], "s49@example.com");
     }
 
     #[test]
@@ -527,6 +594,28 @@ mod tests {
             parse_placements(content, &[1, 2], &ledger(&["N1"]), &HashSet::new()).unwrap();
         assert_eq!(placements[0].confidence, 1.0);
         assert_eq!(placements[1].confidence, 0.0);
+    }
+
+    #[test]
+    fn test_parse_placements_accepts_numbers_as_strings() {
+        let content = r#"{"placements":[
+            {"n":"1","to":"N1","confidence":"0.8"},
+            {"n":2,"to":"N1","confidence":"NaN"}
+        ]}"#;
+        let placements =
+            parse_placements(content, &[1, 2], &ledger(&["N1"]), &HashSet::new()).unwrap();
+        assert_eq!(placements[0].target, Target::Candidate("N1".into()));
+        assert_eq!(placements[0].confidence, 0.8);
+        assert_eq!(placements[1].confidence, 0.0);
+    }
+
+    #[test]
+    fn test_parse_placements_rejects_response_about_other_threads() {
+        let content = r#"{"placements":[{"n":7,"to":"N1","confidence":0.8}]}"#;
+        assert!(matches!(
+            parse_placements(content, &[1, 2], &ledger(&["N1"]), &HashSet::new()),
+            Err(AppError::InvalidLlmResponse(_))
+        ));
     }
 
     #[test]
