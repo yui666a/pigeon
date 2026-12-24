@@ -41,7 +41,11 @@ export function ProjectCandidateCard({
   const parentOptions = projects
     .map((p) => ({ id: p.id, path: projectPathString(projects, p.id) }))
     .sort((a, b) => a.path.localeCompare(b.path));
-  const includedCount = candidate.mails.length - excludedMailIds.length;
+  // 外した後に候補から消えたメールを数えない
+  const excluded = candidate.mails
+    .map((m) => m.mail_id)
+    .filter((id) => excludedMailIds.includes(id));
+  const includedCount = candidate.mails.length - excluded.length;
   const uncertainCount = candidate.mails.filter((m) => m.uncertain).length;
 
   const toggleMail = (mailId: string) =>
@@ -112,8 +116,13 @@ export function ProjectCandidateCard({
                   className="shrink-0"
                 />
                 {mail.uncertain && uncertainMark}
-                <span className="min-w-0 flex-1 truncate">{mail.subject || "(件名なし)"}</span>
-                <span className="min-w-0 max-w-[40%] truncate text-gray-500">
+                <span title={mail.subject} className="min-w-0 flex-1 truncate">
+                  {mail.subject || "(件名なし)"}
+                </span>
+                <span
+                  title={mail.from_addr}
+                  className="min-w-0 max-w-[40%] truncate text-gray-500"
+                >
                   {mail.from_addr}
                 </span>
                 <span className="shrink-0 text-gray-500">{formatShortDate(mail.date)}</span>
@@ -121,14 +130,14 @@ export function ProjectCandidateCard({
             </li>
           ))}
         </ul>
-        <div className="flex gap-2">
+        <div className="sticky bottom-0 flex gap-2 bg-yellow-50 py-2">
           <button
             onClick={() =>
               onApprove({
                 name: name.trim(),
                 description: description.trim() || undefined,
                 parentProjectId: parentId || undefined,
-                excludedMailIds,
+                excludedMailIds: excluded,
               })
             }
             disabled={!name.trim() || includedCount === 0}

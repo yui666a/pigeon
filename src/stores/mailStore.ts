@@ -17,6 +17,11 @@ interface MailState {
   threads: Thread[];
   selectedThread: Thread | null;
   selectedMail: Mail | null;
+  /**
+   * 直前の操作で移動・削除・アーカイブできたメール。classifyStore が購読し、候補から外す。
+   * classifyStore を直接呼ばないのは、mailStore を import しており循環するため
+   */
+  handledMailIds: string[];
   /** 未分類メール（スレッド単位）。メール単位の件数は selectUnclassifiedCount で導出する */
   unclassifiedThreads: Thread[];
   unreadCounts: UnreadCounts;
@@ -119,6 +124,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   threads: [],
   selectedThread: null,
   selectedMail: null,
+  handledMailIds: [],
   unclassifiedThreads: [],
   unreadCounts: { by_project: {}, unclassified: 0 },
   hasMoreThreads: false,
@@ -281,7 +287,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.deleteMail(mail.id);
-      set((state) => removeMail(state, mail.id));
+      set((state) => ({ ...removeMail(state, mail.id), handledMailIds: [mail.id] }));
       void get().fetchUnreadCounts(mail.account_id);
       useErrorStore.getState().addSuccess("削除しました");
     } catch (e) {
@@ -295,7 +301,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (acquireMailIds([mail.id]).length === 0) return;
     try {
       await mailApi.archiveMail(mail.id);
-      set((state) => removeMail(state, mail.id));
+      set((state) => ({ ...removeMail(state, mail.id), handledMailIds: [mail.id] }));
       void get().fetchUnreadCounts(mail.account_id);
       useErrorStore.getState().addSuccess("アーカイブしました");
     } catch (e) {
@@ -383,6 +389,7 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   onMailsMoved: (mailIds, projectId) => {
     if (mailIds.length === 0) return;
+    set({ handledMailIds: mailIds });
     const { accountId, viewMode, viewingProjectId: viewing } = getViewContext();
     if (viewing !== null && !isInProjectSubtree(viewing, projectId)) {
       set((state) => {
@@ -435,6 +442,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkDeleteMails(mailIds);
+      set({ handledMailIds: result.succeeded });
       reportBulkResult(result, "削除");
       void get().fetchUnreadCounts(accountId);
       return result;
@@ -452,6 +460,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     if (mailIds.length === 0) return null;
     try {
       const result = await mailApi.bulkArchiveMails(mailIds);
+      set({ handledMailIds: result.succeeded });
       reportBulkResult(result, "アーカイブ");
       void get().fetchUnreadCounts(accountId);
       return result;

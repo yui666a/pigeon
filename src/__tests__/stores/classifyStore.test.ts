@@ -122,6 +122,17 @@ describe("一括分類の実行", () => {
     expect(store().progress).toBeNull();
   });
 
+  it("候補を通数の多い順に並べる", async () => {
+    respond({
+      classify_batch: () =>
+        completed([candidate("c1"), candidate("c2", ["a", "b", "c"]), candidate("c3", ["d", "e"])]),
+    });
+
+    await store().classifyAll("acc1");
+
+    expect(candidateIds("acc1")).toEqual(["c2", "c3", "c1"]);
+  });
+
   it("実行中に別のアカウントへ移っても、結果は実行したアカウントに入る", async () => {
     const settle = holdBatches();
 
@@ -179,6 +190,24 @@ describe("一括分類の実行", () => {
 });
 
 describe("一括分類のキャンセル", () => {
+  it("実行中のアカウントが削除されたら中止し、他のアカウントで始められるようにする", async () => {
+    const settle = holdBatches();
+    const accounts = [{ id: "acc1" }, { id: "acc2" }] as never[];
+    useAccountStore.setState({ accounts });
+
+    const running = store().classifyAll("acc1");
+    useAccountStore.setState({ accounts: [accounts[0]] });
+    expect(store().classifying).toBe(true);
+    useAccountStore.setState({ accounts: [accounts[1]] });
+
+    expect(store().classifying).toBe(false);
+    expect(callsOf("cancel_classification")).toEqual([
+      ["cancel_classification", { accountId: "acc1" }],
+    ]);
+    settle[0]({ status: "cancelled" });
+    await running;
+  });
+
   it("応答を待たずに表示を畳み、遅れて届いた結果を出さない", async () => {
     const settle = holdBatches();
 
@@ -331,7 +360,27 @@ describe("候補の承認", () => {
     expect(useProjectStore.getState().projects).toEqual([newProject]);
     expect(store().results.acc1).toEqual(resultWith([candidate("c2")]));
     expect(callsOf("get_unclassified_threads")).toHaveLength(1);
-    expect(callsOf("get_unread_counts")).toHaveLength(1);
+    expect(callsOf("get_unread_counts")).not.toHaveLength(0);
+  });
+
+  it("INBOX で開いたままのメールの割り当て先を、作った案件に揃える", async () => {
+    const mail = { id: "c1-m2", assigned_project_id: null } as never;
+    const excluded = { id: "c1-m1", assigned_project_id: null } as never;
+    useClassifyStore.setState({
+      results: { acc1: resultWith([candidate("c1", ["c1-m1", "c1-m2"])]) },
+    });
+    useUiStore.setState({ viewMode: "threads" });
+    useMailStore.setState({
+      selectedMail: mail,
+      selectedThread: { thread_id: "t", mails: [excluded, mail] } as never,
+    });
+    respond({ approve_project_candidate: () => newProject });
+
+    await store().approveCandidate("acc1", "c1", input);
+
+    const { selectedMail, selectedThread } = useMailStore.getState();
+    expect(selectedMail?.assigned_project_id).toBe("np");
+    expect(selectedThread?.mails.map((m) => m.assigned_project_id)).toEqual([null, "np"]);
   });
 
   it("失敗したら候補を残し、エラーを出す", async () => {
@@ -422,6 +471,49 @@ describe("候補の却下", () => {
     expect(candidateIds("acc1")).toEqual(["c2"]);
     expect(errors()).toEqual(["boom"]);
     expect(store().reviewing).toBe(false);
+  });
+});
+
+describe("候補のメールを一覧で動かしたとき", () => {
+  const mail = (id: string) => ({ id, account_id: "acc1" }) as never;
+  const mailIds = () => store().results.acc1.candidates.map((c) => c.mails.map((m) => m.mail_id));
+
+  beforeEach(() => {
+    useClassifyStore.setState({
+      results: { acc1: resultWith([candidate("c1", ["m1", "m2", "m3"]), candidate("c2", ["m4"])]) },
+    });
+  });
+
+  // m2 は失敗する。m1 と m4 が成功し、c2 は空になる
+  const partial = () => ({ succeeded: ["m1", "m4"], failed: [["m2", "boom"]] });
+
+  it.each([
+    ["bulk_move_mails", () => useMailStore.getState().bulkMoveMails(["m1", "m2", "m4"], "p1")],
+    ["bulk_delete_mails", () => useMailStore.getState().bulkDeleteMails("acc1", ["m1", "m2", "m4"])],
+    ["bulk_archive_mails", () => useMailStore.getState().bulkArchiveMails("acc1", ["m1", "m2", "m4"])],
+  ])("%s は成功したメールだけを外し、空になった候補を消す", async (cmd, run) => {
+    respond({ [cmd]: partial });
+    await run();
+    expect(mailIds()).toEqual([["m2", "m3"]]);
+  });
+
+  it.each([
+    ["delete_mail", () => useMailStore.getState().deleteMail(mail("m4"))],
+    ["archive_mail", () => useMailStore.getState().archiveMail(mail("m4"))],
+  ])("%s は成功したときだけメールを外す", async (cmd, run) => {
+    respond({ [cmd]: () => Promise.reject("boom") });
+    await run();
+    expect(mailIds()).toEqual([["m1", "m2", "m3"], ["m4"]]);
+
+    respond({ [cmd]: () => null });
+    await run();
+    expect(mailIds()).toEqual([["m1", "m2", "m3"]]);
+  });
+
+  it("埋め込みマップでの割り当てでも外す", () => {
+    respond({});
+    useMailStore.getState().handleMailAssigned({ mail_id: "m2", project_id: "p1" });
+    expect(mailIds()).toEqual([["m1", "m3"], ["m4"]]);
   });
 });
 

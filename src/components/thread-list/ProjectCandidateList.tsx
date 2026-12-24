@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { useClassifyStore } from "../../stores/classifyStore";
 import type { Project } from "../../types/project";
 import { ProjectCandidateCard } from "./ProjectCandidateCard";
@@ -16,15 +17,36 @@ export function ProjectCandidateList({ accountId, projects }: ProjectCandidateLi
   const rejectCandidate = useClassifyStore((s) => s.rejectCandidate);
   const rejectAllCandidates = useClassifyStore((s) => s.rejectAllCandidates);
 
+  const resultRef = useRef<HTMLParagraphElement>(null);
+  const cardsRef = useRef<HTMLDivElement>(null);
+  /** 承認か却下をした候補の位置。応答の後にフォーカスを戻すまで持つ */
+  const reviewedIndex = useRef<number | null>(null);
+
+  useEffect(() => {
+    const index = reviewedIndex.current;
+    if (reviewing || index === null) return;
+    reviewedIndex.current = null;
+    // 待つ間に利用者が移したフォーカスは奪わない
+    if (document.activeElement !== document.body) return;
+    const summaries = cardsRef.current?.querySelectorAll("summary") ?? [];
+    const next = summaries[Math.min(index, summaries.length - 1)] ?? resultRef.current;
+    next?.focus();
+  }, [reviewing, result]);
+
   if (!result) return null;
 
-  const candidates = [...result.candidates].sort((a, b) => b.mails.length - a.mails.length);
+  // 通数の順に並べ直さない。一覧でメールを動かすたびに、編集中の候補の位置と開閉が変わる
+  const { candidates } = result;
+  const review = (index: number, action: Promise<void>) => {
+    reviewedIndex.current = index;
+    void action;
+  };
   const mailCount = candidates.reduce((n, c) => n + c.mails.length, 0);
 
   return (
     <div className="space-y-2 px-4 pb-2">
       <div className="text-xs text-gray-600">
-        <p>
+        <p ref={resultRef} tabIndex={-1}>
           {`既存の案件に入れた ${result.assigned}通 ・ 未分類に残した ${result.unclassified}通`}
         </p>
         {result.skippedThreads > 0 && (
@@ -42,13 +64,13 @@ export function ProjectCandidateList({ accountId, projects }: ProjectCandidateLi
               {`新しい案件の候補 ${candidates.length}件（${mailCount}通）`}
             </h4>
             <button
-              onClick={() => void rejectAllCandidates(accountId)}
+              onClick={() => review(0, rejectAllCandidates(accountId))}
               className="shrink-0 rounded bg-gray-200 px-2 py-1 text-xs text-gray-600 hover:bg-gray-300 disabled:opacity-50"
             >
               すべて却下
             </button>
           </div>
-          <div className="relative max-h-[50vh] space-y-2 overflow-y-auto">
+          <div ref={cardsRef} className="relative max-h-[50vh] space-y-2 overflow-y-auto">
             {candidates.map((candidate, i) => (
               <ProjectCandidateCard
                 key={candidate.candidate_id}
@@ -56,9 +78,9 @@ export function ProjectCandidateList({ accountId, projects }: ProjectCandidateLi
                 projects={projects}
                 defaultOpen={i === 0}
                 onApprove={(input) =>
-                  void approveCandidate(accountId, candidate.candidate_id, input)
+                  review(i, approveCandidate(accountId, candidate.candidate_id, input))
                 }
-                onReject={() => void rejectCandidate(accountId, candidate.candidate_id)}
+                onReject={() => review(i, rejectCandidate(accountId, candidate.candidate_id))}
               />
             ))}
           </div>

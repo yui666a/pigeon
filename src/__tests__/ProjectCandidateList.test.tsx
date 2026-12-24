@@ -100,8 +100,8 @@ describe("ProjectCandidateList", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("通数の多い順に並べ、先頭だけ開く", () => {
-    showResult([candidate("a", 1), candidate("b", 3), candidate("c", 2)]);
+  it("先頭の候補だけ開く", () => {
+    showResult([candidate("b", 3), candidate("c", 2), candidate("a", 1)]);
     renderList();
     expect(screen.getByText("新しい案件の候補 3件（6通）")).toBeInTheDocument();
     const cards = screen.getAllByRole("group", { name: /^候補/ });
@@ -139,6 +139,37 @@ describe("ProjectCandidateList", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: /件名 a-1/ }));
     fireEvent.click(screen.getByText("案件を作成して2通を入れる"));
     expect(approveCandidate.mock.calls[0][2].excludedMailIds).toEqual(["a-m1"]);
+  });
+
+  it("候補から消えたメールは、外したメールに数えない", () => {
+    const base = candidate("a", 3);
+    showResult([base]);
+    renderList();
+    fireEvent.click(screen.getByRole("checkbox", { name: /件名 a-0/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /件名 a-1/ }));
+
+    act(() => showResult([{ ...base, mails: base.mails.slice(1) }]));
+
+    fireEvent.click(screen.getByText("案件を作成して1通を入れる"));
+    expect(approveCandidate.mock.calls[0][2].excludedMailIds).toEqual(["a-m1"]);
+  });
+
+  it("通数が減って他の候補より少なくなっても、並びと開閉を変えない", () => {
+    const a = candidate("a", 3);
+    showResult([a, candidate("b", 2)]);
+    renderList();
+
+    act(() => showResult([{ ...a, mails: a.mails.slice(2) }, candidate("b", 2)]));
+
+    expect(card("a").compareDocumentPosition(card("b"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(card("a")).toHaveAttribute("open");
+  });
+
+  it("切り詰めた件名と送信者の全文を title で出す", () => {
+    showResult([candidate("a", 1)]);
+    renderList();
+    expect(screen.getByTitle("件名 a-0")).toBeInTheDocument();
+    expect(screen.getByTitle("送信者0 <s0@example.com>")).toBeInTheDocument();
   });
 
   it("すべてのメールを外すか、名前が空なら承認できない", () => {
@@ -202,5 +233,58 @@ describe("ProjectCandidateList", () => {
       expect(screen.getByRole("button", { name })).toBeDisabled();
     }
     expect(screen.getByLabelText("名前")).toBeDisabled();
+  });
+
+  describe("候補が消えた後のフォーカス", () => {
+    const [a, b, c] = [candidate("a", 3), candidate("b", 2), candidate("c", 1)];
+    const summary = (id: string) => card(id).querySelector("summary");
+    const resultLine = () => screen.getByText(/既存の案件に入れた/);
+
+    /** ボタンを押し、応答を待つ状態を経て、remaining の候補だけを残す */
+    const press = (button: HTMLElement, remaining: ProjectCandidate[]) => {
+      button.focus();
+      fireEvent.click(button);
+      act(() => useClassifyStore.setState({ reviewing: true }));
+      act(() => {
+        showResult(remaining);
+        useClassifyStore.setState({ reviewing: false });
+      });
+    };
+
+    it("次の候補の見出しへ移す", () => {
+      showResult([a, b, c]);
+      renderList();
+      press(within(card("b")).getByText("却下"), [a, c]);
+      expect(summary("c")).toHaveFocus();
+    });
+
+    it("末尾の候補が消えたら、残った末尾の候補へ移す", () => {
+      showResult([a, b]);
+      renderList();
+      press(within(card("b")).getByText(/案件を作成して/), [a]);
+      expect(summary("a")).toHaveFocus();
+    });
+
+    it("候補が無くなったら、結果の行へ移す", () => {
+      showResult([a]);
+      renderList();
+      press(screen.getByText("すべて却下"), []);
+      expect(resultLine()).toHaveFocus();
+    });
+
+    it("待つ間に別の場所へ移したフォーカスは奪わない", () => {
+      render(<input aria-label="他の入力" />);
+      showResult([a, b]);
+      renderList();
+      const button = within(card("a")).getByText("却下");
+      fireEvent.click(button);
+      act(() => useClassifyStore.setState({ reviewing: true }));
+      screen.getByLabelText("他の入力").focus();
+      act(() => {
+        showResult([b]);
+        useClassifyStore.setState({ reviewing: false });
+      });
+      expect(screen.getByLabelText("他の入力")).toHaveFocus();
+    });
   });
 });

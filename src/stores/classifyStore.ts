@@ -70,7 +70,7 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
           unclassified: outcome.unclassified,
           skippedThreads: outcome.skipped_threads,
           remainingThreads: outcome.remaining_threads,
-          candidates: outcome.candidates,
+          candidates: [...outcome.candidates].sort((a, b) => b.mails.length - a.mails.length),
         };
         set({ results: { ...get().results, [accountId]: result } });
       }
@@ -90,8 +90,8 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
   };
 
   // 候補の確認を 1 つずつ実行し、終わったら一覧と未読数を取り直す。
-  // 画面から該当のメールを消すだけにしないのは、待つ間に移されたメールと、
-  // 承認や却下の後のスレッド追従で動いたメールを画面側では判断できないため
+  // 画面から該当のメールを消すだけにしないのは、承認や却下の後のスレッド追従で
+  // 動いたメールを画面側では判断できないため
   const review = async (accountId: string, action: () => Promise<void>): Promise<void> => {
     if (get().reviewing) return;
     set({ reviewing: true });
@@ -163,7 +163,14 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
         const project = await classifyApi.approveProjectCandidate(candidateId, input);
         // 案件の一覧は表示中のアカウントのものなので、待つ間に切り替わっていたら加えない
         if (isSelected(accountId)) useProjectStore.getState().addProject(project);
+        const approved = get().results[accountId]?.candidates.find(
+          (c) => c.candidate_id === candidateId,
+        );
         removeCandidate(accountId, candidateId);
+        const mailIds = (approved?.mails ?? [])
+          .map((m) => m.mail_id)
+          .filter((id) => !input.excludedMailIds.includes(id));
+        useMailStore.getState().onMailsMoved(mailIds, project.id);
       }),
 
     rejectCandidate: (accountId, candidateId) =>
@@ -203,6 +210,29 @@ export const useClassifyStore = create<ClassifyState>((set, get) => {
         }
       }),
   };
+});
+
+// 一覧で動かしたメールを候補から外し、空になった候補を消す。残すと承認の通数が
+// 実際と食い違い、空の候補は承認できないまま次の分類を妨げる
+useMailStore.subscribe((state, prev) => {
+  if (state.handledMailIds === prev.handledMailIds) return;
+  const handled = new Set(state.handledMailIds);
+  const { results } = useClassifyStore.getState();
+  const next = Object.entries(results).map(([accountId, result]) => {
+    const candidates = result.candidates
+      .map((c) => ({ ...c, mails: c.mails.filter((m) => !handled.has(m.mail_id)) }))
+      .filter((c) => c.mails.length > 0);
+    return [accountId, { ...result, candidates }] as const;
+  });
+  useClassifyStore.setState({ results: Object.fromEntries(next) });
+});
+
+// 削除したアカウントは選べず、キャンセルのボタンを出せない。残すと、他のアカウントの分類も
+// 始められなくなる
+useAccountStore.subscribe((state, prev) => {
+  const { _accountId, cancelClassification } = useClassifyStore.getState();
+  const has = (accounts: typeof state.accounts) => accounts.some((a) => a.id === _accountId);
+  if (has(prev.accounts) && !has(state.accounts)) void cancelClassification();
 });
 
 // 確認する候補の無い結果は、そのアカウントを離れたら消す。候補が残る結果を消さないのは、
