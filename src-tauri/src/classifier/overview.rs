@@ -110,8 +110,9 @@ pub async fn read_chunk(
     parse_digests(&content, threads)
 }
 
-/// `digests` は新しい順に並べて渡す。入力に収まらない分は末尾から取り除く。
-/// 2 つ目の値は、取り除いたスレッドの番号。
+/// `digests` は優先する順（後ろへ回したスレッドは最後）に並べて渡す。入力か応答に
+/// 収まらない分は末尾から取り除く。2 つ目の値は、取り除いたスレッドの番号。
+/// 失敗したとき、`digests` には最後に渡した分が残る。
 pub async fn survey(
     llm: &dyn LlmClassifier,
     digests: &mut Vec<ThreadDigest>,
@@ -129,11 +130,25 @@ pub async fn survey(
             )
         },
     );
-    let dropped = digests.split_off(keep).iter().map(|d| d.number).collect();
+    let mut dropped: Vec<usize> = digests.split_off(keep).iter().map(|d| d.number).collect();
 
-    let prompt = build_survey_prompt(digests, projects, corrections);
-    let content = with_retry(|| llm.generate_text(SURVEY_SYSTEM_PROMPT, &prompt)).await?;
-    Ok((parse_ledger(&content, &project_ids(projects))?, dropped))
+    loop {
+        let prompt = build_survey_prompt(digests, projects, corrections);
+        let ledger = with_retry(|| llm.generate_text(SURVEY_SYSTEM_PROMPT, &prompt))
+            .await
+            .and_then(|content| parse_ledger(&content, &project_ids(projects)));
+        match ledger {
+            // 同じ入力では聞き直さない。案件が多くて出力の上限で切れた応答は、また同じ所で切れる
+            Err(AppError::InvalidLlmResponse(e)) if digests.len() > MIN_DIGESTS => {
+                let keep = (digests.len() / 2).max(MIN_DIGESTS);
+                eprintln!(
+                    "[warn] 応答が壊れているため、見渡すスレッドを {keep} 件に減らします: {e}"
+                );
+                dropped.extend(digests.split_off(keep).iter().map(|d| d.number));
+            }
+            other => return Ok((other?, dropped)),
+        }
+    }
 }
 
 /// `digests` は `chunk_digests` で分けた 1 つ分を渡す。
@@ -943,6 +958,68 @@ mod tests {
         let (_, dropped) = survey(&llm, &mut digests, &[], &[]).await.unwrap();
         assert!(dropped.is_empty());
         assert_eq!(digests.len(), 200);
+    }
+
+    fn cut_off() -> Result<String, AppError> {
+        Err(AppError::InvalidLlmResponse("途中切れ".into()))
+    }
+
+    #[tokio::test]
+    async fn test_survey_halves_digests_when_response_is_broken() {
+        let budget = prompt_chars(
+            SURVEY_SYSTEM_PROMPT,
+            &build_survey_prompt(&digests(50), &[], &[]),
+        );
+        let llm = ScriptedLlm::new(
+            Some(budget),
+            vec![
+                cut_off(),
+                Ok(r#"{"candidates":[{"key":"N1""#.into()),
+                Ok(r#"{"candidates":[]}"#.into()),
+            ],
+        );
+        let mut digests = digests(52);
+
+        let (_, mut dropped) = survey(&llm, &mut digests, &[], &[]).await.unwrap();
+
+        dropped.sort_unstable();
+        assert_eq!(dropped, (13..=52).collect::<Vec<_>>());
+        assert_eq!(digests.len(), 12);
+        let prompts = llm.prompts.lock().unwrap();
+        for (prompt, last) in prompts.iter().zip([50, 25, 12]) {
+            assert!(prompt.1.contains(&format!("- n: {last}\n")));
+            assert!(!prompt.1.contains(&format!("- n: {}\n", last + 1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_survey_gives_up_at_the_minimum() {
+        for (count, calls) in [(12, 2), (10, 1), (4, 1)] {
+            let llm = ScriptedLlm::new(None, vec![cut_off(), cut_off()]);
+            let mut digests = digests(count);
+
+            let error = survey(&llm, &mut digests, &[], &[]).await.unwrap_err();
+
+            assert!(matches!(error, AppError::InvalidLlmResponse(_)), "{error}");
+            assert_eq!(llm.prompts.lock().unwrap().len(), calls);
+            assert_eq!(
+                digests.len(),
+                count.min(MIN_DIGESTS),
+                "最後に渡した分が残る"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_survey_does_not_halve_on_transient_failure() {
+        let busy = || Err(AppError::LlmTransient("429".into()));
+        let llm = ScriptedLlm::new(None, vec![busy(), busy(), busy()]);
+        let mut digests = digests(40);
+
+        let error = survey(&llm, &mut digests, &[], &[]).await.unwrap_err();
+
+        assert!(matches!(error, AppError::LlmTransient(_)), "{error}");
+        assert_eq!(digests.len(), 40);
     }
 
     #[tokio::test]

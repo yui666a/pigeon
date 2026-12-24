@@ -212,7 +212,7 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
             self.classifier.health_check().await?;
             let mut digests = self.read(inputs, &threads, &mut tally).await?;
             if !digests.is_empty() {
-                let (ledger, projects, dropped) = self.survey(&mut digests).await?;
+                let (ledger, projects, dropped) = self.survey(&mut digests, &threads).await?;
                 for number in &dropped {
                     threads.remove(number);
                 }
@@ -313,14 +313,24 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
     async fn survey(
         &self,
         digests: &mut Vec<ThreadDigest>,
+        threads: &Threads,
     ) -> Result<(Ledger, Vec<ProjectSummary>, Vec<usize>), AppError> {
         self.report(ClassifyPhase::Surveying, 0, digests.len(), Vec::new());
         let projects = self.project_summaries()?;
         let corrections = self.db.with_conn(|conn| {
             assignments::get_recent_corrections(conn, self.account_id, CORRECTION_HISTORY_LIMIT)
         })?;
-        let (ledger, dropped) = survey(self.classifier, digests, &projects, &corrections).await?;
-        Ok((ledger, projects, dropped))
+        match survey(self.classifier, digests, &projects, &corrections).await {
+            Ok((ledger, dropped)) => Ok((ledger, projects, dropped)),
+            Err(e) => {
+                // 後ろへ回さないと、次の実行も同じスレッドを読み直して同じ所で失敗する
+                if matches!(e, AppError::InvalidLlmResponse(_)) {
+                    let numbers: Vec<usize> = digests.iter().map(|d| d.number).collect();
+                    self.defer_threads(&numbers, threads)?;
+                }
+                Err(e)
+            }
+        }
     }
 
     fn project_summaries(&self) -> Result<Vec<ProjectSummary>, AppError> {
@@ -816,6 +826,17 @@ mod tests {
             completed(self.run(llm).await.unwrap())
         }
 
+        async fn dispatch(&self, name: &str, input: serde_json::Value) {
+            let locks = SyncLocks::new();
+            let ctx =
+                crate::context::Ctx::new_for_test(&self.db, &self.pending, &self.batches, &locks);
+            let mut registry = crate::usecase::Registry::new();
+            crate::usecase::cases::register_all(&mut registry);
+            crate::usecase::dispatch(&registry, name, input, &ctx)
+                .await
+                .unwrap();
+        }
+
         fn project_of(&self, mail_id: &str) -> Option<String> {
             self.db
                 .with_conn(|conn| Ok(assigned_project(conn, mail_id)))
@@ -1047,18 +1068,11 @@ mod tests {
                 _ => ("", 0.0),
             }))
             .await;
-        let locks = SyncLocks::new();
-        let ctx = crate::context::Ctx::new_for_test(&f.db, &f.pending, &f.batches, &locks);
-        let mut registry = crate::usecase::Registry::new();
-        crate::usecase::cases::register_all(&mut registry);
-        crate::usecase::dispatch(
-            &registry,
+        f.dispatch(
             "reject_project_candidate",
             serde_json::json!({ "candidate_id": done.candidates[0].candidate_id }),
-            &ctx,
         )
-        .await
-        .unwrap();
+        .await;
         f.add_mail("older", 0, None);
 
         let llm = StageLlm::undecided();
@@ -1222,6 +1236,34 @@ mod tests {
         assert_eq!(f.assigned_count(), 0);
         assert!(!f.has_candidates());
         assert_eq!(llm.count(Call::Place), 0);
+    }
+
+    #[tokio::test]
+    async fn test_batch_continues_with_fewer_threads_when_survey_response_is_broken() {
+        let f = Fixture::with_threads(25);
+        let llm = StageLlm::undecided().before(|call, nth| match (call, nth) {
+            (Call::Survey, 1) => broken(),
+            _ => Reply::Answer,
+        });
+
+        let done = f.complete(&llm).await;
+
+        assert_eq!((done.remaining, done.unclassified), (13, 12));
+    }
+
+    #[tokio::test]
+    async fn test_batch_gets_past_threads_whose_survey_keeps_failing() {
+        let f = Fixture::with_threads(12);
+        let llm = StageLlm::undecided().before(|call, _| match call {
+            Call::Survey => broken(),
+            _ => Reply::Answer,
+        });
+        f.run(&llm).await.unwrap_err();
+
+        let llm = StageLlm::undecided();
+        f.complete(&llm).await;
+
+        assert_eq!(llm.shown_subjects()[..3], ["t10", "t11", "t0"]);
     }
 
     #[tokio::test]
