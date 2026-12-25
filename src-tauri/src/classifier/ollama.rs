@@ -90,9 +90,9 @@ impl OllamaClassifier {
             .send()
             .await
             .map_err(|e| {
-                // 生成中のタイムアウトは一時的な失敗。接続できないのはサーバーが止まっている
+                // 生成中のタイムアウトは再試行できる。接続できないのはサーバーが止まっている
                 if e.is_timeout() {
-                    AppError::LlmTransient(e.to_string())
+                    AppError::LlmTimeout(e.to_string())
                 } else {
                     AppError::OllamaConnection(e.to_string())
                 }

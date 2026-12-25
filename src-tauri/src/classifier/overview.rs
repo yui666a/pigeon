@@ -4,7 +4,8 @@ use crate::classifier::overview_prompt::{
 };
 use crate::classifier::parse::extract_json;
 use crate::classifier::service::{
-    sanitize_proposed_text, with_retry, PROPOSED_DESCRIPTION_MAX_CHARS, PROPOSED_NAME_MAX_CHARS,
+    sanitize_proposed_text, with_retry, with_retry_if, PROPOSED_DESCRIPTION_MAX_CHARS,
+    PROPOSED_NAME_MAX_CHARS,
 };
 use crate::classifier::LlmClassifier;
 use crate::error::AppError;
@@ -141,15 +142,21 @@ pub async fn survey(
         dropped.extend(digests.split_off(keep).iter().map(|d| d.number));
 
         let prompt = build_survey_prompt(digests, &projects, &corrections);
-        let ledger = with_retry(|| llm.generate_text_deliberately(SURVEY_SYSTEM_PROMPT, &prompt))
-            .await
-            .and_then(|content| parse_ledger(&content, &project_ids(&projects)));
+        // 時間切れは再試行しない。同じ量の入力では、また時間切れになりやすい
+        let ledger = with_retry_if(
+            || llm.generate_text_deliberately(SURVEY_SYSTEM_PROMPT, &prompt),
+            |e| matches!(e, AppError::LlmTransient(_)),
+        )
+        .await
+        .and_then(|content| parse_ledger(&content, &project_ids(&projects)));
         match ledger {
             // 同じ入力では聞き直さない。案件が多くて出力の上限で切れた応答は、また同じ所で切れる
-            Err(AppError::InvalidLlmResponse(e)) if digests.len() > MIN_DIGESTS => {
+            Err(e @ (AppError::InvalidLlmResponse(_) | AppError::LlmTimeout(_)))
+                if digests.len() > MIN_DIGESTS =>
+            {
                 let keep = (digests.len() / 2).max(MIN_DIGESTS);
                 eprintln!(
-                    "[warn] 応答が壊れているため、見渡すスレッドを {keep} 件に減らします: {e}"
+                    "[warn] 使える応答が無いため、見渡すスレッドを {keep} 件に減らします: {e}"
                 );
                 dropped.extend(digests.split_off(keep).iter().map(|d| d.number));
             }
@@ -911,14 +918,15 @@ mod tests {
             None,
             vec![
                 Err(AppError::LlmTransient("429".into())),
+                Err(AppError::LlmTimeout("時間切れ".into())),
                 Ok(r#"{"threads":[{"n":1,"topic":"用件"}]}"#.into()),
             ],
         );
         let digests = read_chunk(&llm, &[thread(1)]).await.unwrap();
         assert_eq!(digests[0].topic, "用件");
         let prompts = llm.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 2);
-        assert_eq!(prompts[0], prompts[1]);
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts.iter().all(|prompt| *prompt == prompts[0]));
         assert_eq!(prompts[0].0, READ_SYSTEM_PROMPT);
     }
 
@@ -1038,6 +1046,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_survey_halves_digests_on_timeout_without_resending() {
+        let timeout = || Err(AppError::LlmTimeout("時間切れ".into()));
+        let llm = ScriptedLlm::new(None, vec![timeout(), Ok(r#"{"candidates":[]}"#.into())]);
+        let mut remaining = digests(40);
+        let (_, dropped) = survey(&llm, &mut remaining, context(&[])).await.unwrap();
+        assert_eq!(dropped, (21..=40).collect::<Vec<_>>());
+        assert_eq!(remaining.len(), 20);
+        assert_eq!(llm.prompts.lock().unwrap().len(), 2);
+
+        let llm = ScriptedLlm::new(None, vec![timeout()]);
+        let mut remaining = digests(MIN_DIGESTS);
+        let error = survey(&llm, &mut remaining, context(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::LlmTimeout(_)), "{error}");
+        assert_eq!(remaining.len(), MIN_DIGESTS);
+    }
+
+    #[tokio::test]
     async fn test_survey_does_not_halve_on_transient_failure() {
         let busy = || Err(AppError::LlmTransient("429".into()));
         let llm = ScriptedLlm::new(None, vec![busy(), busy(), busy()]);
@@ -1047,6 +1074,7 @@ mod tests {
 
         assert!(matches!(error, AppError::LlmTransient(_)), "{error}");
         assert_eq!(digests.len(), 40);
+        assert_eq!(llm.prompts.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

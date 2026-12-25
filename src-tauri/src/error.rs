@@ -78,9 +78,13 @@ pub enum AppError {
     #[error("Invalid LLM response: {0}")]
     InvalidLlmResponse(String),
 
-    /// 混雑・レート制限・タイムアウトなど、時間をおけば通りうる LLM の失敗。
+    /// 混雑・レート制限など、時間をおけば通りうる LLM の失敗。
     #[error("LLM temporarily unavailable: {0}")]
     LlmTransient(String),
+
+    /// 生成の時間切れ。混雑のほか、入力が多すぎて何度送っても間に合わない場合がある。
+    #[error("LLM timed out: {0}")]
+    LlmTimeout(String),
 
     /// 一括分類が続けて失敗したための中断。件数はスレッド数。画面にはこの文がそのまま出る。
     #[error("{processed}スレッドを振り分け、{skipped}スレッドは分類できませんでした。連続して失敗したため中断しました: {reason}")]

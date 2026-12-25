@@ -10,8 +10,8 @@ use crate::error::AppError;
 // できないモデルがあるため、数十スレッド分の JSON が途中で切れないだけの余裕を取る
 // （Claude の MAX_TOKENS と同じ値）。
 const MAX_OUTPUT_TOKENS: u32 = 8192;
-/// 長く考えさせるときの出力の上限。モデルの上限（65,536）まで上げないのは、
-/// CHAT_TIMEOUT までに生成しきれない長さを許しても、時間切れで応答ごと失うため。
+/// 長く考えさせるときの出力の上限。思考で台帳が切れないだけの余裕を取る。
+/// CHAT_TIMEOUT に収まることは保証しない。時間切れは `overview::survey` が対象を減らして補う。
 const DELIBERATE_MAX_OUTPUT_TOKENS: u32 = 32768;
 /// Gemini 2.5 系の思考予算。0 は 2.5 Pro が、512 未満は 2.5 Flash-Lite が受け付けない。
 const THINKING_BUDGET_2_5: u32 = 512;

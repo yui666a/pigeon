@@ -230,6 +230,7 @@ pub fn error_message(error: &AppError) -> String {
         AppError::OllamaConnection(_) => "Ollama connection failed",
         AppError::InvalidLlmResponse(_) => "Invalid LLM response",
         AppError::LlmTransient(_) => "LLM temporarily unavailable",
+        AppError::LlmTimeout(_) => "LLM timed out",
         AppError::MissingApiKey(_) => "API key not configured",
         AppError::UnsupportedProvider(_) => "Unsupported LLM provider",
         AppError::Smtp(_) => "SMTP error",
@@ -550,6 +551,7 @@ mod tests {
                 AppError::InvalidLlmResponse(raw.into()),
                 "Invalid LLM response",
             ),
+            (AppError::LlmTimeout(raw.into()), "LLM timed out"),
             (
                 AppError::ClassificationAborted {
                     processed: 1,

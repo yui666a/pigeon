@@ -47,15 +47,29 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, AppError>>,
 {
+    with_retry_if(call, |e| {
+        matches!(e, AppError::LlmTransient(_) | AppError::LlmTimeout(_))
+    })
+    .await
+}
+
+pub(crate) async fn with_retry_if<T, F, Fut>(
+    call: F,
+    retryable: impl Fn(&AppError) -> bool,
+) -> Result<T, AppError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
     let mut delays = RETRY_DELAYS.iter();
     loop {
         match call().await {
-            Err(AppError::LlmTransient(e)) => match delays.next() {
+            Err(e) if retryable(&e) => match delays.next() {
                 Some(delay) => {
                     eprintln!("[warn] LLM の一時的な失敗のため再試行します: {e}");
                     tokio::time::sleep(*delay).await;
                 }
-                None => return Err(AppError::LlmTransient(e)),
+                None => return Err(e),
             },
             other => return other,
         }

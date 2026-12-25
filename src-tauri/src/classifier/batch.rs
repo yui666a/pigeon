@@ -331,7 +331,10 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         })
         .await;
         // 後ろへ回さないと、次の実行も同じスレッドを読み直して同じ所で失敗する
-        if matches!(surveyed, Err(AppError::InvalidLlmResponse(_))) {
+        if matches!(
+            surveyed,
+            Err(AppError::InvalidLlmResponse(_) | AppError::LlmTimeout(_))
+        ) {
             let numbers: Vec<usize> = digests.iter().map(|d| d.number).collect();
             self.defer_threads(&numbers, threads)?;
         }
@@ -514,7 +517,7 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
     ) -> Result<(), AppError> {
         if !matches!(
             error,
-            AppError::LlmTransient(_) | AppError::InvalidLlmResponse(_)
+            AppError::LlmTransient(_) | AppError::LlmTimeout(_) | AppError::InvalidLlmResponse(_)
         ) {
             return Err(error);
         }
@@ -641,6 +644,10 @@ mod tests {
 
     fn broken() -> Reply {
         Reply::Fail(AppError::InvalidLlmResponse("途中切れ".into()))
+    }
+
+    fn timed_out() -> Reply {
+        Reply::Fail(AppError::LlmTimeout("時間切れ".into()))
     }
 
     type PlaceFn<'a> = dyn Fn(&str) -> (&'static str, f64) + Send + Sync + 'a;
@@ -1302,17 +1309,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_batch_gets_past_threads_whose_survey_keeps_failing() {
-        let f = Fixture::with_threads(12);
-        let llm = StageLlm::undecided().before(|call, _| match call {
-            Call::Survey => broken(),
+        for fail in [broken, timed_out] {
+            let f = Fixture::with_threads(12);
+            let llm = StageLlm::undecided().before(|call, _| match call {
+                Call::Survey => fail(),
+                _ => Reply::Answer,
+            });
+            f.run(&llm).await.unwrap_err();
+            assert_eq!(llm.count(Call::Survey), 2);
+
+            let llm = StageLlm::undecided();
+            f.complete(&llm).await;
+
+            assert_eq!(llm.shown_subjects()[..3], ["t10", "t11", "t0"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_skips_chunk_that_keeps_timing_out() {
+        let f = Fixture::with_threads(11);
+        let llm = StageLlm::undecided().before(|call, nth| match (call, nth) {
+            (Call::Read, 1..=3) => timed_out(),
             _ => Reply::Answer,
         });
-        f.run(&llm).await.unwrap_err();
 
-        let llm = StageLlm::undecided();
-        f.complete(&llm).await;
+        let done = f.complete(&llm).await;
 
-        assert_eq!(llm.shown_subjects()[..3], ["t10", "t11", "t0"]);
+        assert_eq!(done.skipped, 10);
+        assert_eq!(llm.count(Call::Read), 4);
     }
 
     #[tokio::test]
