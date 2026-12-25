@@ -122,7 +122,7 @@ describe("ThreadItem compact（未分類一覧の行）", () => {
         onClick={() => {}}
       />,
     );
-    expect(container.firstElementChild!.className).toContain("bg-gray-100");
+    expect(container.firstElementChild!.className).toContain("bg-gray-200");
   });
 
   it("未読を含むスレッドはグレー背景にしない", () => {
@@ -132,6 +132,6 @@ describe("ThreadItem compact（未分類一覧の行）", () => {
         onClick={() => {}}
       />,
     );
-    expect(container.firstElementChild!.className).not.toContain("bg-gray-100");
+    expect(container.firstElementChild!.className).not.toContain("bg-gray-200");
   });
 });

@@ -6,6 +6,7 @@ import { useProjectStore } from "../../stores/projectStore";
 import { useSelectionStore } from "../../stores/selectionStore";
 import { ClassifyButton } from "./ClassifyButton";
 import { ThreadItem } from "./ThreadItem";
+import { SelectAllCheckbox } from "./SelectAllCheckbox";
 import { BulkActionBar } from "./BulkActionBar";
 import { NewProjectFromSelectionForm } from "./NewProjectFromSelectionForm";
 import { NewProjectProposal } from "../common/NewProjectProposal";
@@ -13,6 +14,13 @@ import { useLoadMore } from "../../hooks/useLoadMore";
 import { useBulkActions } from "../../hooks/useBulkActions";
 import { useCreateProjectFromSelection } from "../../hooks/useCreateProjectFromSelection";
 import { openEmbeddingMapWindow } from "../embedding-map/openMapWindow";
+import type { Thread } from "../../types/mail";
+
+// memo した ThreadItem に渡すため、描画ごとに作り直さない
+const selectRangeTo = (thread: Thread) =>
+  useSelectionStore
+    .getState()
+    .selectRange(useMailStore.getState().unclassifiedThreads, thread);
 
 export function UnclassifiedList() {
   const selectedAccountId = useAccountStore((s) => s.selectedAccountId);
@@ -27,6 +35,7 @@ export function UnclassifiedList() {
   const unclassifiedThreads = useMailStore((s) => s.unclassifiedThreads);
   const fetchUnclassified = useMailStore((s) => s.fetchUnclassified);
   const selectThread = useMailStore((s) => s.selectThread);
+  const selectedThreadId = useMailStore((s) => s.selectedThread?.thread_id);
   const projects = useProjectStore((s) => s.projects);
   const clearSelection = useSelectionStore((s) => s.clear);
   const hasMoreUnclassified = useMailStore((s) => s.hasMoreUnclassified);
@@ -57,7 +66,8 @@ export function UnclassifiedList() {
     if (selectedAccountId) {
       fetchUnclassified(selectedAccountId);
     }
-  }, [selectedAccountId, fetchUnclassified]);
+    clearSelection();
+  }, [selectedAccountId, fetchUnclassified, clearSelection]);
 
   // 分類完了エッジ（classifying: true → false）でのみ再取得する。
   // 初回マウントやアカウント切り替えの取得は上の effect が担うため、
@@ -118,6 +128,12 @@ export function UnclassifiedList() {
         )}
 
         {unclassifiedThreads.length > 0 && (
+          <div className="px-4 pb-2">
+            <SelectAllCheckbox threads={unclassifiedThreads} />
+          </div>
+        )}
+
+        {unclassifiedThreads.length > 0 && (
           <BulkActionBar
             selectedCount={selectedCount}
             projects={projects}
@@ -149,7 +165,9 @@ export function UnclassifiedList() {
               compact
               key={thread.thread_id}
               thread={thread}
+              selected={selectedThreadId === thread.thread_id}
               onClick={selectThread}
+              onSelectRange={selectRangeTo}
             />
           ))}
           {hasMore && (

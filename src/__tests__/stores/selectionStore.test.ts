@@ -60,6 +60,38 @@ describe("selectionStore", () => {
     });
   });
 
+  describe("selectRange", () => {
+    const threads = ["t1", "t2", "t3", "t4"].map((id) => makeThread(id, [`m-${id}`]));
+    const selected = () => [...useSelectionStore.getState().selectedThreadIds].sort();
+    beforeEach(() => useSelectionStore.getState().clear());
+
+    it("起点からクリックした行までを、向きによらず両端を含めて選ぶ", () => {
+      useSelectionStore.getState().setAnchor("t2");
+      useSelectionStore.getState().selectRange(threads, threads[3]);
+      expect(selected()).toEqual(["t2", "t3", "t4"]);
+      useSelectionStore.getState().clear();
+      useSelectionStore.getState().setAnchor("t3");
+      useSelectionStore.getState().selectRange(threads, threads[0]);
+      expect(selected()).toEqual(["t1", "t2", "t3"]);
+    });
+
+    it("すでに選んだ行を残して加える", () => {
+      useSelectionStore.getState().toggleThread(threads[0]);
+      useSelectionStore.getState().toggleThread(threads[2]);
+      useSelectionStore.getState().selectRange(threads, threads[3]);
+      expect(selected()).toEqual(["t1", "t3", "t4"]);
+    });
+
+    it("起点が無いか一覧から消えていれば、クリックした行だけを選ぶ", () => {
+      useSelectionStore.getState().selectRange(threads, threads[2]);
+      expect(selected()).toEqual(["t3"]);
+      useSelectionStore.getState().clear();
+      useSelectionStore.getState().setAnchor("gone");
+      useSelectionStore.getState().selectRange(threads, threads[2]);
+      expect(selected()).toEqual(["t3"]);
+    });
+  });
+
   describe("clear", () => {
     it("empties the selection", () => {
       useSelectionStore.getState().toggleThread(makeThread("t1", ["m1"]));

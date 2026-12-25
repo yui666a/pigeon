@@ -4,7 +4,14 @@ import type { Thread } from "../types/mail";
 interface SelectionState {
   /** 選択中のスレッドID集合。選択粒度はスレッド単位（部分選択なし） */
   selectedThreadIds: Set<string>;
+  /** 範囲選択の起点。最後にクリックしたスレッド */
+  anchorThreadId: string | null;
+  setAnchor: (threadId: string) => void;
   toggleThread: (thread: Thread) => void;
+  /** 起点から thread までを、一覧の並び順で選択に加える。
+   * 起点が一覧に無ければ thread だけを加える */
+  selectRange: (threads: Thread[], thread: Thread) => void;
+  selectAll: (threads: Thread[]) => void;
   clear: () => void;
   isSelected: (threadId: string) => boolean;
   /** 選択中スレッドの全メールIDをフラット化して返す（一括操作の入力用）。
@@ -19,6 +26,9 @@ interface SelectionState {
  */
 export const useSelectionStore = create<SelectionState>((set, get) => ({
   selectedThreadIds: new Set(),
+  anchorThreadId: null,
+
+  setAnchor: (threadId) => set({ anchorThreadId: threadId }),
 
   toggleThread: (thread) => {
     const next = new Set(get().selectedThreadIds);
@@ -27,10 +37,25 @@ export const useSelectionStore = create<SelectionState>((set, get) => ({
     } else {
       next.add(thread.thread_id);
     }
-    set({ selectedThreadIds: next });
+    set({ selectedThreadIds: next, anchorThreadId: thread.thread_id });
   },
 
-  clear: () => set({ selectedThreadIds: new Set() }),
+  selectRange: (threads, thread) => {
+    const ids = threads.map((t) => t.thread_id);
+    const to = ids.indexOf(thread.thread_id);
+    const anchor = ids.indexOf(get().anchorThreadId ?? "");
+    const from = anchor === -1 ? to : anchor;
+    const range = ids.slice(Math.min(from, to), Math.max(from, to) + 1);
+    set({
+      selectedThreadIds: new Set([...get().selectedThreadIds, ...range]),
+      anchorThreadId: thread.thread_id,
+    });
+  },
+
+  selectAll: (threads) =>
+    set({ selectedThreadIds: new Set(threads.map((t) => t.thread_id)) }),
+
+  clear: () => set({ selectedThreadIds: new Set(), anchorThreadId: null }),
 
   isSelected: (threadId) => get().selectedThreadIds.has(threadId),
 

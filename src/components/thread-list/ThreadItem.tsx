@@ -14,6 +14,8 @@ interface ThreadItemProps {
   compact?: boolean;
   /** memo が効くよう、行ごとのクロージャではなく安定した関数を渡す */
   onClick: (thread: Thread) => void;
+  /** Shift+クリック。範囲は一覧の並び順で決まるため、一覧側が選択する */
+  onSelectRange?: (thread: Thread) => void;
 }
 
 export const ThreadItem = memo(function ThreadItem({
@@ -21,17 +23,24 @@ export const ThreadItem = memo(function ThreadItem({
   selected = false,
   compact = false,
   onClick,
+  onSelectRange,
 }: ThreadItemProps) {
+  const toggleThread = useSelectionStore((s) => s.toggleThread);
+  const setAnchor = useSelectionStore((s) => s.setAnchor);
   const open = () => onClick(thread);
   const dateStr = formatShortDate(thread.last_date);
   const mailIds = thread.mails.map((m) => m.id);
-  const { onMouseDown } = useMailDrag(mailIds, thread.subject, open);
+  const { onMouseDown } = useMailDrag(mailIds, thread.subject, (e) => {
+    if (e.shiftKey) return onSelectRange?.(thread);
+    if (e.metaKey || e.ctrlKey) return toggleThread(thread);
+    setAnchor(thread.thread_id);
+    open();
+  });
   const hasUnread = thread.mails.some((m) => !m.is_read);
   const hasFlagged = thread.mails.some((m) => m.is_flagged);
   // 一覧では視認のみ。承認操作は本文側（MailHeader のバッジ）で行う
   const hasUncertain = thread.mails.some(needsConfirmation);
   const isChecked = useSelectionStore((s) => s.isSelected(thread.thread_id));
-  const toggleThread = useSelectionStore((s) => s.toggleThread);
 
   const bgClass = threadBackgroundClass(thread, selected);
 
@@ -41,7 +50,7 @@ export const ThreadItem = memo(function ThreadItem({
       tabIndex={0}
       onKeyDown={activateOnKey(open)}
       onMouseDown={onMouseDown}
-      className={`flex w-full cursor-pointer items-start gap-2 px-4 text-left hover:bg-gray-50 ${
+      className={`flex w-full cursor-pointer items-start gap-2 px-4 text-left ${
         compact ? "border-t py-2" : "border-b py-3"
       } ${bgClass}`}
     >
@@ -51,7 +60,11 @@ export const ThreadItem = memo(function ThreadItem({
         checked={isChecked}
         onClick={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
-        onChange={() => toggleThread(thread)}
+        onChange={(e) => {
+          const { shiftKey } = e.nativeEvent as MouseEvent;
+          if (shiftKey && onSelectRange) onSelectRange(thread);
+          else toggleThread(thread);
+        }}
         className="mt-1 shrink-0"
       />
       <div className="min-w-0 flex-1">
@@ -71,19 +84,19 @@ export const ThreadItem = memo(function ThreadItem({
               </span>
             )}
             <span
-              className={`truncate text-sm ${hasUnread ? "font-bold text-gray-900" : "font-medium"}`}
+              className={`truncate text-sm ${hasUnread ? "font-bold text-gray-900" : "font-medium text-gray-600"}`}
             >
               {thread.subject}
             </span>
           </span>
-          <span className="ml-2 shrink-0 text-xs text-gray-400">{dateStr}</span>
+          <span className="ml-2 shrink-0 text-xs text-gray-500">{dateStr}</span>
         </div>
         <div className="mt-1 flex items-center justify-between">
-          <span className="truncate text-xs text-gray-500">
+          <span className="truncate text-xs text-gray-600">
             {thread.from_addrs.join(", ")}
           </span>
           {thread.mail_count > 1 && (
-            <span className="ml-2 shrink-0 rounded-full bg-gray-200 px-1.5 text-xs">
+            <span className="ml-2 shrink-0 rounded-full bg-gray-300 px-1.5 text-xs">
               {thread.mail_count}
             </span>
           )}
