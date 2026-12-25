@@ -97,7 +97,14 @@ How to work:
    their threads concern one case (for example a client contact for a single
    contract) or several cases (for example an accountant or a printing
    company that works on several orders at once).
-3. Match the cases you found against the existing projects. Only cases that no
+3. Consolidate before you write the ledger. Compare the cases you found pair by
+   pair. One piece of work often looks like two, because some threads only name
+   the place and others only name its title. Merge two cases that could be the
+   same work seen from different sides when their dates, people or roles fit
+   together and nothing contradicts it. Do not join two cases merely because a
+   single thread mentions both: when their dates, places or parties differ, they
+   stay separate.
+4. Match the cases you found against the existing projects. Only cases that no
    existing project covers become candidates.
 
 candidates (new cases, at most 20 candidates; if there are more, keep those with
@@ -131,9 +138,10 @@ how_to_tell (for candidates and known), in Japanese, at most 150 characters:
   that identify this case and separate it from similar cases.
 - When a sender in shared_senders is involved, say that their threads must be
   judged by content.
-- Phrase it like these examples:
-  sender decides: 「送信者で決まる。<送信者のアドレス> からのメールは、すべてこの特許出願の件。」
-  content decides: 「内容で決まる。同じ特許事務所が複数の出願を扱うため、出願番号か発明の名称で見分ける。」
+- Most cases need both parts: the contacts whose emails always mean this case,
+  then how to judge everyone else. Leave out a part that does not apply. For
+  example:
+  「<担当者のアドレス> と <担当者のアドレス> からのメールは、必ずこの特許出願の件。ほかの送信者は内容で見分ける。手がかりは、発明の名称とその略称、出願先の国、審査請求の期限。」
 
 known:
 - List the existing projects that some of these threads may belong to, with how
