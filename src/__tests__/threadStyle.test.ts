@@ -41,25 +41,29 @@ function makeThread(mails: Mail[]): Thread {
 }
 
 describe("threadBackgroundClass", () => {
-  it("returns grey when all mails are read", () => {
-    const thread = makeThread([makeMail("m1"), makeMail("m2")]);
-    expect(threadBackgroundClass(thread)).toBe("bg-gray-100");
+  const read = makeThread([makeMail("m1"), makeMail("m2")]);
+  const unread = makeThread([makeMail("m1"), makeMail("m2", { is_read: false })]);
+
+  it("全メール既読なら濃いグレーにする", () => {
+    expect(threadBackgroundClass(read).split(" ")).toContain("bg-gray-200");
   });
 
-  it("returns empty (default) when the thread has unread mail", () => {
-    const thread = makeThread([makeMail("m1"), makeMail("m2", { is_read: false })]);
-    expect(threadBackgroundClass(thread)).toBe("");
+  it("未読を含むなら背景を付けない", () => {
+    expect(threadBackgroundClass(unread)).not.toMatch(/(^| )bg-/);
   });
 
-  it("returns blue when selected, regardless of read state", () => {
-    const read = makeThread([makeMail("m1")]);
-    const unread = makeThread([makeMail("m1", { is_read: false })]);
-    expect(threadBackgroundClass(read, true)).toBe("bg-blue-50");
-    expect(threadBackgroundClass(unread, true)).toBe("bg-blue-50");
+  it("開いているスレッドは既読・未読によらず青にする", () => {
+    expect(threadBackgroundClass(read, true).split(" ")).toContain("bg-blue-100");
+    expect(threadBackgroundClass(unread, true)).toBe(threadBackgroundClass(read, true));
   });
 
-  it("defaults selected to false", () => {
-    const thread = makeThread([makeMail("m1")]);
-    expect(threadBackgroundClass(thread)).toBe("bg-gray-100");
+  it("マウスを重ねても、既読・未読・開いている行の色が互いに同じにならない", () => {
+    const hover = (c: string) => c.split(" ").find((x) => x.startsWith("hover:"));
+    const colors = [
+      hover(threadBackgroundClass(read)),
+      hover(threadBackgroundClass(unread)),
+      hover(threadBackgroundClass(read, true)),
+    ];
+    expect(new Set(colors).size).toBe(3);
   });
 });

@@ -41,7 +41,7 @@ export const ThreadItem = memo(function ThreadItem({
       tabIndex={0}
       onKeyDown={activateOnKey(open)}
       onMouseDown={onMouseDown}
-      className={`flex w-full cursor-pointer items-start gap-2 px-4 text-left hover:bg-gray-50 ${
+      className={`flex w-full cursor-pointer items-start gap-2 px-4 text-left ${
         compact ? "border-t py-2" : "border-b py-3"
       } ${bgClass}`}
     >
@@ -71,19 +71,19 @@ export const ThreadItem = memo(function ThreadItem({
               </span>
             )}
             <span
-              className={`truncate text-sm ${hasUnread ? "font-bold text-gray-900" : "font-medium"}`}
+              className={`truncate text-sm ${hasUnread ? "font-bold text-gray-900" : "font-medium text-gray-600"}`}
             >
               {thread.subject}
             </span>
           </span>
-          <span className="ml-2 shrink-0 text-xs text-gray-400">{dateStr}</span>
+          <span className="ml-2 shrink-0 text-xs text-gray-500">{dateStr}</span>
         </div>
         <div className="mt-1 flex items-center justify-between">
-          <span className="truncate text-xs text-gray-500">
+          <span className="truncate text-xs text-gray-600">
             {thread.from_addrs.join(", ")}
           </span>
           {thread.mail_count > 1 && (
-            <span className="ml-2 shrink-0 rounded-full bg-gray-200 px-1.5 text-xs">
+            <span className="ml-2 shrink-0 rounded-full bg-gray-300 px-1.5 text-xs">
               {thread.mail_count}
             </span>
           )}

@@ -67,7 +67,7 @@ describe("ThreadItem", () => {
   it("applies selected style", () => {
     const { container } = render(<ThreadItem thread={makeThread()} selected={true} onClick={vi.fn()} />);
     const item = container.firstElementChild!;
-    expect(item.className).toContain("bg-blue-50");
+    expect(item.className).toContain("bg-blue-100");
   });
 
   it("renders subject in bold when thread has unread mail", () => {
@@ -91,7 +91,7 @@ describe("ThreadItem", () => {
     const { container } = render(
       <ThreadItem thread={thread} selected={false} onClick={vi.fn()} />,
     );
-    expect(container.firstElementChild!.className).toContain("bg-gray-100");
+    expect(container.firstElementChild!.className).toContain("bg-gray-200");
   });
 
   it("does not apply the grey background when the thread has unread mail", () => {
@@ -101,7 +101,7 @@ describe("ThreadItem", () => {
     const { container } = render(
       <ThreadItem thread={thread} selected={false} onClick={vi.fn()} />,
     );
-    expect(container.firstElementChild!.className).not.toContain("bg-gray-100");
+    expect(container.firstElementChild!.className).not.toContain("bg-gray-200");
   });
 
   it("prioritizes the selected background over the read-state background", () => {
@@ -109,8 +109,8 @@ describe("ThreadItem", () => {
     const { container } = render(
       <ThreadItem thread={thread} selected={true} onClick={vi.fn()} />,
     );
-    expect(container.firstElementChild!.className).toContain("bg-blue-50");
-    expect(container.firstElementChild!.className).not.toContain("bg-gray-100");
+    expect(container.firstElementChild!.className).toContain("bg-blue-100");
+    expect(container.firstElementChild!.className).not.toContain("bg-gray-200");
   });
 
   it("shows a star when the thread contains a flagged mail", () => {

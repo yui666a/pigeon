@@ -6,6 +6,7 @@ import { useProjectStore } from "../../stores/projectStore";
 import { useSelectionStore } from "../../stores/selectionStore";
 import { projectPathString } from "../../stores/projectTree";
 import { ThreadItem } from "./ThreadItem";
+import { SelectAllCheckbox } from "./SelectAllCheckbox";
 import { BulkActionBar } from "./BulkActionBar";
 import { NewProjectFromSelectionForm } from "./NewProjectFromSelectionForm";
 import { EmptyState } from "../common/EmptyState";
@@ -13,6 +14,11 @@ import { useLoadMore } from "../../hooks/useLoadMore";
 import { useBulkActions } from "../../hooks/useBulkActions";
 import { useCreateProjectFromSelection } from "../../hooks/useCreateProjectFromSelection";
 import { INBOX_FOLDER } from "../../constants/folders";
+import type { Thread } from "../../types/mail";
+
+// memo した ThreadItem に渡すため、描画ごとに作り直さない
+const selectRangeTo = (thread: Thread) =>
+  useSelectionStore.getState().selectRange(useMailStore.getState().threads, thread);
 
 interface ThreadListProps {
   viewMode: "threads" | "project";
@@ -112,25 +118,28 @@ export function ThreadList({ viewMode }: ThreadListProps) {
 
   return (
     <div className="flex h-full flex-col">
-      {inProject && (
-        <div className="flex items-center gap-2 border-b bg-gray-50 px-4 py-1.5 text-xs text-gray-500">
-          <nav aria-label="案件のパンくずリスト" className="min-w-0 flex-1 truncate">
-            {projectPathString(projects, selectedProjectId)}
-          </nav>
-          <button
-            type="button"
-            aria-pressed={unreadOnly}
-            onClick={() => setUnreadOnly(!unreadOnly)}
-            className={`shrink-0 rounded border px-2 py-0.5 ${
-              unreadOnly
-                ? "border-blue-600 bg-blue-600 text-white"
-                : "border-gray-300 bg-white text-gray-600 hover:bg-gray-100"
-            }`}
-          >
-            未読のみ
-          </button>
-        </div>
-      )}
+      <div className="flex items-center gap-2 border-b bg-gray-50 px-4 py-1.5 text-xs text-gray-500">
+        <SelectAllCheckbox threads={threads} />
+        {inProject && (
+          <>
+            <nav aria-label="案件のパンくずリスト" className="min-w-0 flex-1 truncate">
+              {projectPathString(projects, selectedProjectId)}
+            </nav>
+            <button
+              type="button"
+              aria-pressed={unreadOnly}
+              onClick={() => setUnreadOnly(!unreadOnly)}
+              className={`shrink-0 rounded border px-2 py-0.5 ${
+                unreadOnly
+                  ? "border-blue-600 bg-blue-600 text-white"
+                  : "border-gray-300 bg-white text-gray-600 hover:bg-gray-100"
+              }`}
+            >
+              未読のみ
+            </button>
+          </>
+        )}
+      </div>
       <BulkActionBar
         selectedCount={selectedCount}
         projects={projects}
@@ -160,6 +169,7 @@ export function ThreadList({ viewMode }: ThreadListProps) {
             thread={thread}
             selected={selectedThread?.thread_id === thread.thread_id}
             onClick={selectThread}
+            onSelectRange={selectRangeTo}
           />
         ))}
         {hasMore && (

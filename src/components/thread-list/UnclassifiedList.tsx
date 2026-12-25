@@ -27,6 +27,7 @@ export function UnclassifiedList() {
   const unclassifiedThreads = useMailStore((s) => s.unclassifiedThreads);
   const fetchUnclassified = useMailStore((s) => s.fetchUnclassified);
   const selectThread = useMailStore((s) => s.selectThread);
+  const selectedThreadId = useMailStore((s) => s.selectedThread?.thread_id);
   const projects = useProjectStore((s) => s.projects);
   const clearSelection = useSelectionStore((s) => s.clear);
   const hasMoreUnclassified = useMailStore((s) => s.hasMoreUnclassified);
@@ -149,6 +150,7 @@ export function UnclassifiedList() {
               compact
               key={thread.thread_id}
               thread={thread}
+              selected={selectedThreadId === thread.thread_id}
               onClick={selectThread}
             />
           ))}

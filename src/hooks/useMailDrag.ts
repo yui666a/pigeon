@@ -10,7 +10,7 @@ const DRAG_THRESHOLD = 5;
 export function useMailDrag(
   mailIds: string[],
   label: string,
-  onClick: () => void,
+  onClick: (e: MouseEvent) => void,
 ) {
   const startDrag = useDragStore((s) => s.startDrag);
   const updatePosition = useDragStore((s) => s.updatePosition);
@@ -38,11 +38,11 @@ export function useMailDrag(
       }
     };
 
-    const handleMouseUp = () => {
+    const handleMouseUp = (me: MouseEvent) => {
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseup", handleMouseUp);
       if (!isDragging.current) {
-        onClick();
+        onClick(me);
       }
       isDragging.current = false;
     };
