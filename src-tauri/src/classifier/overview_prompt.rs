@@ -89,6 +89,8 @@ Write every description and how_to_tell in Japanese, never in English.
 They are shown to a Japanese user, even though these instructions are in
 English. Only names, addresses and reference numbers keep their original
 spelling.
+Never write field names or keys of this JSON, such as shared_senders or N1, in
+these texts; name the people or companies instead.
 
 How to work:
 1. Compare the threads by what the work is, where and when it happens, and who
@@ -136,8 +138,8 @@ how_to_tell (for candidates and known), in Japanese, at most 150 characters:
 - When the sender decides, give the address of that sender.
 - When the content decides, give the names, spelling variants, places and dates
   that identify this case and separate it from similar cases.
-- When a sender in shared_senders is involved, say that their threads must be
-  judged by content.
+- When a sender who works on several cases is involved, name them and say that
+  their threads must be judged by content.
 - Most cases need both parts: the contacts whose emails always mean this case,
   then how to judge everyone else. Leave out a part that does not apply. For
   example:
@@ -172,6 +174,8 @@ Write every reason in Japanese, never in English.
 They are shown to a Japanese user, even though these instructions are in
 English. Only names, addresses and reference numbers keep their original
 spelling.
+Never write field names or keys of this JSON, such as shared_senders or N1, in
+these texts; name the people or companies instead.
 
 Return exactly one entry for every thread, with "n" set to its thread number.
 
@@ -541,6 +545,13 @@ mod tests {
         assert!(SURVEY_SYSTEM_PROMPT
             .contains("Write every description and how_to_tell in Japanese, never in English"));
         assert!(PLACE_SYSTEM_PROMPT.contains("Write every reason in Japanese, never in English"));
+    }
+
+    #[test]
+    fn test_overview_system_prompts_keep_field_names_out_of_text_shown_to_user() {
+        for system in [SURVEY_SYSTEM_PROMPT, PLACE_SYSTEM_PROMPT] {
+            assert!(system.contains("Never write field names or keys of this JSON"));
+        }
     }
 
     #[test]
