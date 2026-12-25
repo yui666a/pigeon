@@ -10,10 +10,20 @@ use crate::error::AppError;
 // できないモデルがあるため、数十スレッド分の JSON が途中で切れないだけの余裕を取る
 // （Claude の MAX_TOKENS と同じ値）。
 const MAX_OUTPUT_TOKENS: u32 = 8192;
+/// 長く考えさせるときの出力の上限。モデルの上限（65,536）まで上げないのは、
+/// CHAT_TIMEOUT までに生成しきれない長さを許しても、時間切れで応答ごと失うため。
+const DELIBERATE_MAX_OUTPUT_TOKENS: u32 = 32768;
 /// Gemini 2.5 系の思考予算。0 は 2.5 Pro が、512 未満は 2.5 Flash-Lite が受け付けない。
 const THINKING_BUDGET_2_5: u32 = 512;
+const DELIBERATE_THINKING_BUDGET_2_5: u32 = 8192;
 const PUBLISHER: &str = "google";
 const METHOD: &str = "generateContent";
+
+#[derive(Debug, Clone, Copy)]
+enum Effort {
+    Quick,
+    Deliberate,
+}
 
 /// Gemini on Vertex AI（GCP Agent Platform）経由のクラシファイア。
 /// 認証（SA JSON → Bearer トークン）は `ClaudeVertexClassifier` と共通だが、
@@ -62,6 +72,7 @@ impl GeminiVertexClassifier {
         model: &str,
         system_prompt: &str,
         user_prompt: &str,
+        effort: Effort,
     ) -> GenerateContentRequest {
         GenerateContentRequest {
             system_instruction: Some(Content {
@@ -76,7 +87,7 @@ impl GeminiVertexClassifier {
                     text: Some(user_prompt.to_string()),
                 }],
             }],
-            generation_config: GenerationConfig::for_model(model),
+            generation_config: GenerationConfig::new(model, effort),
         }
     }
 
@@ -109,10 +120,15 @@ impl GeminiVertexClassifier {
         Ok(text)
     }
 
-    async fn chat(&self, system_prompt: &str, user_prompt: &str) -> Result<String, AppError> {
+    async fn chat(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        effort: Effort,
+    ) -> Result<String, AppError> {
         let url = self.endpoint_url();
         let token = vertex_common::access_token(&self.service_account).await?;
-        let body = Self::build_request(&self.model, system_prompt, user_prompt);
+        let body = Self::build_request(&self.model, system_prompt, user_prompt, effort);
 
         let response = self
             .client
@@ -172,10 +188,16 @@ struct GenerationConfig {
 }
 
 impl GenerationConfig {
-    fn for_model(model: &str) -> Self {
+    fn new(model: &str, effort: Effort) -> Self {
+        let thinking_config = thinking_config(model, effort);
+        let max_output_tokens = match (effort, &thinking_config) {
+            (Effort::Deliberate, Some(_)) => DELIBERATE_MAX_OUTPUT_TOKENS,
+            // 思考を指定しないモデルでは上げない。そのモデルの出力の上限を確かめられないため
+            _ => MAX_OUTPUT_TOKENS,
+        };
         Self {
-            max_output_tokens: MAX_OUTPUT_TOKENS,
-            thinking_config: thinking_config(model),
+            max_output_tokens,
+            thinking_config,
         }
     }
 }
@@ -188,15 +210,21 @@ enum ThinkingConfig {
     ThinkingBudget(u32),
 }
 
-/// モデル ID の世代から思考量を絞る設定を決める。対応しない指定は 400 になるので、
+/// モデル ID の世代から思考量の設定を決める。対応しない指定は 400 になるので、
 /// 世代を読み取れないモデルと思考を持たない世代には付けない。
 /// MINIMAL は Pro と 3.7 以降が受け付けないため使わない。
-fn thinking_config(model: &str) -> Option<ThinkingConfig> {
+fn thinking_config(model: &str, effort: Effort) -> Option<ThinkingConfig> {
     let version = model.strip_prefix("gemini-")?.split('-').next()?;
     let major: u32 = version.split('.').next()?.parse().ok()?;
     match (major, version) {
-        (3.., _) => Some(ThinkingConfig::ThinkingLevel("LOW")),
-        (_, "2.5") => Some(ThinkingConfig::ThinkingBudget(THINKING_BUDGET_2_5)),
+        (3.., _) => Some(ThinkingConfig::ThinkingLevel(match effort {
+            Effort::Quick => "LOW",
+            Effort::Deliberate => "HIGH",
+        })),
+        (_, "2.5") => Some(ThinkingConfig::ThinkingBudget(match effort {
+            Effort::Quick => THINKING_BUDGET_2_5,
+            Effort::Deliberate => DELIBERATE_THINKING_BUDGET_2_5,
+        })),
         _ => None,
     }
 }
@@ -222,7 +250,16 @@ impl TextGenerator for GeminiVertexClassifier {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, AppError> {
-        self.chat(system_prompt, user_prompt).await
+        self.chat(system_prompt, user_prompt, Effort::Quick).await
+    }
+
+    async fn generate_text_deliberately(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, AppError> {
+        self.chat(system_prompt, user_prompt, Effort::Deliberate)
+            .await
     }
 }
 
@@ -245,7 +282,7 @@ impl LlmClassifier for GeminiVertexClassifier {
                     text: Some("ping".to_string()),
                 }],
             }],
-            generation_config: GenerationConfig::for_model(&self.model),
+            generation_config: GenerationConfig::new(&self.model, Effort::Quick),
         };
         let response = self
             .client
@@ -290,7 +327,8 @@ mod tests {
 
     #[test]
     fn test_build_request_shape() {
-        let req = GeminiVertexClassifier::build_request("gemini-3.5-flash", "sys", "usr");
+        let req =
+            GeminiVertexClassifier::build_request("gemini-3.5-flash", "sys", "usr", Effort::Quick);
         let json = serde_json::to_value(&req).unwrap();
         // system は systemInstruction、user は contents
         assert_eq!(json["systemInstruction"]["parts"][0]["text"], "sys");
@@ -305,7 +343,7 @@ mod tests {
     #[test]
     fn test_request_limits_thinking_by_model_generation() {
         let config = |model| {
-            let req = GeminiVertexClassifier::build_request(model, "sys", "usr");
+            let req = GeminiVertexClassifier::build_request(model, "sys", "usr", Effort::Quick);
             serde_json::to_value(&req).unwrap()["generationConfig"]["thinkingConfig"].clone()
         };
         for model in [
@@ -329,6 +367,43 @@ mod tests {
         }
         for model in ["gemini-2.0-flash", "gemini-flash-latest", "my-tuned-model"] {
             assert!(config(model).is_null(), "{model}");
+        }
+    }
+
+    #[test]
+    fn test_deliberate_request_raises_thinking_and_output_limit() {
+        let config = |model| {
+            let req =
+                GeminiVertexClassifier::build_request(model, "sys", "usr", Effort::Deliberate);
+            serde_json::to_value(&req).unwrap()["generationConfig"].clone()
+        };
+        for model in ["gemini-3.1-pro-preview", "gemini-3.5-flash"] {
+            assert_eq!(
+                config(model),
+                serde_json::json!({
+                    "maxOutputTokens": 32768,
+                    "thinkingConfig": {"thinkingLevel": "HIGH"},
+                }),
+                "{model}"
+            );
+        }
+        for model in ["gemini-2.5-pro", "gemini-2.5-flash-lite"] {
+            assert_eq!(
+                config(model),
+                serde_json::json!({
+                    "maxOutputTokens": 32768,
+                    "thinkingConfig": {"thinkingBudget": 8192},
+                }),
+                "{model}"
+            );
+        }
+        // 思考を指定しないモデルは、出力の上限も上げない
+        for model in ["gemini-2.0-flash", "my-tuned-model"] {
+            assert_eq!(
+                config(model),
+                serde_json::json!({"maxOutputTokens": 8192}),
+                "{model}"
+            );
         }
     }
 

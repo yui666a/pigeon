@@ -78,6 +78,15 @@ pub trait TextGenerator: Send + Sync {
         user_prompt: &str,
     ) -> Result<String, AppError>;
 
+    /// 全体を見比べるような、推論の要る生成。考える量を変えられるプロバイダだけが上書きする。
+    async fn generate_text_deliberately(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, AppError> {
+        self.generate_text(system_prompt, user_prompt).await
+    }
+
     /// 送信先がこのマシンの外か。ADR 0002 の送信境界はこの値だけで判定する。
     /// 設定値（`llm_provider`）ではなく実際に送るインスタンスから導出するので、
     /// 処理中に設定が切り替わっても境界がずれない。既定はクラウド（フェイルクローズ）。

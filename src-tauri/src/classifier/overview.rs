@@ -141,7 +141,7 @@ pub async fn survey(
         dropped.extend(digests.split_off(keep).iter().map(|d| d.number));
 
         let prompt = build_survey_prompt(digests, &projects, &corrections);
-        let ledger = with_retry(|| llm.generate_text(SURVEY_SYSTEM_PROMPT, &prompt))
+        let ledger = with_retry(|| llm.generate_text_deliberately(SURVEY_SYSTEM_PROMPT, &prompt))
             .await
             .and_then(|content| parse_ledger(&content, &project_ids(&projects)));
         match ledger {
@@ -418,6 +418,7 @@ mod tests {
     use super::*;
     use crate::classifier::TextGenerator;
     use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     /// 用意した応答を順に返し、受け取ったプロンプトを記録するスタブ。
@@ -425,6 +426,7 @@ mod tests {
         budget: Option<usize>,
         responses: Mutex<Vec<Result<String, AppError>>>,
         prompts: Mutex<Vec<(String, String)>>,
+        deliberate_calls: AtomicUsize,
     }
 
     impl ScriptedLlm {
@@ -433,6 +435,7 @@ mod tests {
                 budget,
                 responses: Mutex::new(responses),
                 prompts: Mutex::new(vec![]),
+                deliberate_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -445,6 +448,15 @@ mod tests {
                 .unwrap()
                 .push((system.into(), user.into()));
             self.responses.lock().unwrap().remove(0)
+        }
+
+        async fn generate_text_deliberately(
+            &self,
+            system: &str,
+            user: &str,
+        ) -> Result<String, AppError> {
+            self.deliberate_calls.fetch_add(1, Ordering::Relaxed);
+            self.generate_text(system, user).await
         }
     }
 
@@ -1065,5 +1077,27 @@ mod tests {
             ]
         );
         assert_eq!(llm.prompts.lock().unwrap()[0].0, PLACE_SYSTEM_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn test_only_survey_generates_deliberately() {
+        let llm = ScriptedLlm::new(
+            None,
+            vec![
+                Ok(r#"{"threads":[]}"#.into()),
+                Ok(r#"{"placements":[]}"#.into()),
+                Ok(r#"{"candidates":[]}"#.into()),
+            ],
+        );
+        read_chunk(&llm, &[thread(1)]).await.unwrap();
+        place_chunk(&llm, &digests(1), &ledger(&[]), &[])
+            .await
+            .unwrap();
+        assert_eq!(llm.deliberate_calls.load(Ordering::Relaxed), 0);
+
+        survey(&llm, &mut digests(1), || Ok((vec![], vec![])))
+            .await
+            .unwrap();
+        assert_eq!(llm.deliberate_calls.load(Ordering::Relaxed), 1);
     }
 }
