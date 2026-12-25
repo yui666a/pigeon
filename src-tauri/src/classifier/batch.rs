@@ -101,19 +101,23 @@ impl ClassifyBatches {
     /// 後ろへ回したかどうかだけで分けないのは、すべてのスレッドを回し終えた後に、
     /// 新しいスレッドばかりを選び続けるのを防ぐため。
     /// 最新のメールだけで決めるのは、返信が届いたスレッドを前に戻すため。
+    ///
+    /// 後ろへ回していないスレッドの数を返す。並べ替えの後は、先頭からこの数だけが
+    /// まだ読んでいないスレッドになる。
     fn order_for_new_run(
         &self,
         account_id: &str,
         threads: &mut [Vec<String>],
-    ) -> Result<(), AppError> {
+    ) -> Result<usize, AppError> {
         let mut deferred = self.deferred.lock().map_err(AppError::lock_err)?;
         let deferred = deferred.entry(account_id.to_string()).or_default();
         deferred.run += 1;
         let unclassified: HashSet<&String> = threads.iter().flatten().collect();
         deferred.mails.retain(|id, _| unclassified.contains(id));
         // None は Some より前に並ぶ
-        threads.sort_by_key(|ids| ids.last().and_then(|id| deferred.mails.get(id)).copied());
-        Ok(())
+        let deferred_in = |ids: &Vec<String>| ids.last().and_then(|id| deferred.mails.get(id));
+        threads.sort_by_key(|ids| deferred_in(ids).copied());
+        Ok(threads.partition_point(|ids| deferred_in(ids).is_none()))
     }
 }
 
@@ -174,7 +178,9 @@ struct Selection {
     threads: Threads,
     /// 新しい順。後ろへ回すスレッドは末尾
     inputs: Vec<ThreadInput>,
-    remaining: usize,
+    /// まだ読んでいないスレッドの数。対象にしなかったものを含む。
+    /// 番号がこれ以下のスレッドが、まだ読んでいないもの
+    unread: usize,
 }
 
 #[derive(Default)]
@@ -202,8 +208,11 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         let Selection {
             mut threads,
             inputs,
-            mut remaining,
+            unread,
         } = self.select_threads()?;
+        // 前の実行で読んだスレッドは残りに数えない。数えると、すべて読み終えた後も
+        // 続きがあるように見え、費用のかかる実行を繰り返させる
+        let mut remaining = unread.saturating_sub(MAX_THREADS);
         let mut tally = Tally::default();
         let mut candidates = Vec::new();
         let mut candidate_mails = CandidateMails::new();
@@ -216,7 +225,7 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
                 for number in &dropped {
                     threads.remove(number);
                 }
-                remaining += dropped.len();
+                remaining += dropped.iter().filter(|&&number| number <= unread).count();
                 candidate_mails = self.place(digests, &ledger, &threads, &mut tally).await?;
                 candidates = ledger.candidates;
             }
@@ -240,9 +249,9 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
         self.db.with_conn(|conn| {
             let metas = assignments::get_unclassified_thread_metas(conn, self.account_id)?;
             let mut groups = mails::group_mail_ids_into_threads(&metas);
-            self.batches
+            let unread = self
+                .batches
                 .order_for_new_run(self.account_id, &mut groups)?;
-            let remaining = groups.len().saturating_sub(MAX_THREADS);
             groups.truncate(MAX_THREADS);
 
             let mut metas_by_id: HashMap<String, ThreadMailMeta> =
@@ -276,7 +285,7 @@ impl<F: Fn(ClassifyProgress)> BatchRun<'_, F> {
             Ok(Selection {
                 threads: selected.into_iter().collect(),
                 inputs,
-                remaining,
+                unread,
             })
         })
     }
@@ -1032,11 +1041,14 @@ mod tests {
         let count = MAX_THREADS + 50;
         let f = Fixture::with_threads(count);
         let mut runs = Vec::new();
+        let mut remaining = Vec::new();
         for _ in 0..6 {
             let llm = StageLlm::undecided();
-            assert_eq!(f.complete(&llm).await.remaining, 50);
+            remaining.push(f.complete(&llm).await.remaining);
             runs.push(llm.shown_subjects());
         }
+
+        assert_eq!(remaining, [50, 0, 0, 0, 0, 0], "読んだものは残りに数えない");
 
         for (index, pair) in runs.windows(2).enumerate() {
             let read: HashSet<&String> = pair.iter().flatten().collect();
@@ -1547,6 +1559,16 @@ mod tests {
             llm.shown_subjects()[..3],
             ["t10", "t11", "t0"],
             "対象から外した分は後ろへ回さない"
+        );
+
+        let llm = StageLlm {
+            budget: Some(1),
+            ..StageLlm::undecided()
+        };
+        assert_eq!(
+            f.complete(&llm).await.remaining,
+            0,
+            "前に読んだ分は数えない"
         );
     }
 

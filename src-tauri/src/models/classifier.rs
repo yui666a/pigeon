@@ -103,7 +103,7 @@ pub enum ClassifyBatchOutcome {
         unclassified: usize,
         /// LLM の失敗で分類できなかったスレッド数
         skipped_threads: usize,
-        /// 1 回の上限や LLM の入力に収まらず、対象にしなかったスレッド数
+        /// 1 回の上限や LLM の入出力に収まらず、まだ分類を試していないスレッド数
         remaining_threads: usize,
         candidates: Vec<ProjectCandidate>,
     },

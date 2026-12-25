@@ -37,7 +37,8 @@ fn instructions() -> String {
          and assign the mails with bulk_move_mails, or leave the mails unclassified; the user \
          can classify them again in the app after quitting this client. Calling classify_batch \
          again replaces the candidates and continues with other unclassified mails, so handle \
-         the candidates first. remaining_threads is the number of threads not covered yet."
+         the candidates first. remaining_threads is the number of threads not \
+         tried yet; when it is 0, another call only retries threads left unclassified before."
     )
 }
 
