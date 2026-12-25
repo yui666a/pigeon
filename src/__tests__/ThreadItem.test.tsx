@@ -1,5 +1,6 @@
 import { render, screen, fireEvent } from "@testing-library/react";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useSelectionStore } from "../stores/selectionStore";
 import { ThreadItem } from "../components/thread-list/ThreadItem";
 import type { Mail, Thread } from "../types/mail";
 
@@ -171,5 +172,52 @@ describe("ThreadItem の要確認マーク", () => {
     // チェックボックス上のキーは行を開かない
     fireEvent.keyDown(screen.getByRole("checkbox"), { key: " " });
     expect(onClick).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("ThreadItem の複数選択", () => {
+  const thread = makeThread();
+  const row = () => screen.getByRole("button", { name: /テストスレッド/ });
+  const click = (init: MouseEventInit) => {
+    fireEvent.mouseDown(row(), init);
+    fireEvent.mouseUp(window, init);
+  };
+
+  beforeEach(() => useSelectionStore.getState().clear());
+
+  it.each([{ metaKey: true }, { ctrlKey: true }])(
+    "%o のクリックは、開かずに選択を切り替える",
+    (init) => {
+      const onClick = vi.fn();
+      render(<ThreadItem thread={thread} onClick={onClick} />);
+      click(init);
+      expect(screen.getByRole("checkbox")).toBeChecked();
+      click(init);
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+      expect(onClick).not.toHaveBeenCalled();
+    },
+  );
+
+  it("Shift+クリックは、開かずに範囲選択を頼む", () => {
+    const onClick = vi.fn();
+    const onSelectRange = vi.fn();
+    render(<ThreadItem thread={thread} onClick={onClick} onSelectRange={onSelectRange} />);
+    click({ shiftKey: true });
+    expect(onSelectRange).toHaveBeenCalledWith(thread);
+    expect(onClick).not.toHaveBeenCalled();
+  });
+
+  it("チェックボックスの Shift+クリックも範囲選択を頼む", () => {
+    const onSelectRange = vi.fn();
+    render(<ThreadItem thread={thread} onClick={vi.fn()} onSelectRange={onSelectRange} />);
+    fireEvent.click(screen.getByRole("checkbox"), { shiftKey: true });
+    expect(onSelectRange).toHaveBeenCalledWith(thread);
+  });
+
+  it("ふつうのクリックは選択を変えず、範囲選択の起点になる", () => {
+    render(<ThreadItem thread={thread} onClick={vi.fn()} />);
+    click({});
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+    expect(useSelectionStore.getState().anchorThreadId).toBe(thread.thread_id);
   });
 });
