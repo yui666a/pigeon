@@ -87,59 +87,72 @@ pub fn build_user_prompt(
 
     // 案件の件名・送信者・コンテキスト（メール由来の AI 要約を含む）と訂正履歴の
     // 件名は、過去のメールを通じて攻撃者が書ける。分類対象と同じく区切って無害化する
-    let n = neutralize_untrusted;
-    prompt.push_str("\n<untrusted_context>\n## Existing projects\n");
-    if projects.is_empty() {
-        prompt.push_str("(No existing projects)\n");
-    } else {
-        for project in projects {
-            prompt.push_str(&format!(
-                "- id: {}, path: {}{}\n",
-                n(&project.id),
-                n(&project.path),
-                project
-                    .description
-                    .as_deref()
-                    .map(|d| format!(", description: {}", n(d)))
-                    .unwrap_or_default()
-            ));
-            if !project.recent_subjects.is_empty() {
-                prompt.push_str(&format!(
-                    "  Recent subjects: {}\n",
-                    n(&project.recent_subjects.join("; "))
-                ));
-            }
-            if !project.top_senders.is_empty() {
-                prompt.push_str(&format!(
-                    "  Frequent senders: {}\n",
-                    n(&project.top_senders.join("; "))
-                ));
-            }
-            if let Some(context) = project.context.as_deref() {
-                prompt.push_str(&format!(
-                    "  Context: {}\n",
-                    n(&context.replace('\n', " / "))
-                ));
-            }
-        }
-    }
-
-    if !corrections.is_empty() {
-        prompt.push_str("\n## Past corrections (user feedback)\n");
-        for correction in corrections {
-            let from = correction.from_path.as_deref().unwrap_or("(unclassified)");
-            prompt.push_str(&format!(
-                "- \"{}\" was moved from {} to {}\n",
-                n(&correction.mail_subject),
-                n(from),
-                n(&correction.to_path)
-            ));
-        }
-    }
+    prompt.push_str("\n<untrusted_context>\n");
+    prompt.push_str(&format_projects(projects));
+    prompt.push_str(&format_corrections(corrections));
     prompt.push_str("</untrusted_context>\n");
 
     prompt.push_str("\nRespond with ONLY the JSON object.");
     prompt
+}
+
+/// 既存の案件の一覧。値は無害化済みだが、`<untrusted_context>` で囲むのは呼び出し側。
+pub(crate) fn format_projects(projects: &[ProjectSummary]) -> String {
+    let n = neutralize_untrusted;
+    let mut out = String::from("## Existing projects\n");
+    if projects.is_empty() {
+        out.push_str("(No existing projects)\n");
+    }
+    for project in projects {
+        out.push_str(&format!(
+            "- id: {}, path: {}{}\n",
+            n(&project.id),
+            n(&project.path),
+            project
+                .description
+                .as_deref()
+                .map(|d| format!(", description: {}", n(d)))
+                .unwrap_or_default()
+        ));
+        if !project.recent_subjects.is_empty() {
+            out.push_str(&format!(
+                "  Recent subjects: {}\n",
+                n(&project.recent_subjects.join("; "))
+            ));
+        }
+        if !project.top_senders.is_empty() {
+            out.push_str(&format!(
+                "  Frequent senders: {}\n",
+                n(&project.top_senders.join("; "))
+            ));
+        }
+        if let Some(context) = project.context.as_deref() {
+            out.push_str(&format!(
+                "  Context: {}\n",
+                n(&context.replace('\n', " / "))
+            ));
+        }
+    }
+    out
+}
+
+/// 訂正履歴の一覧。履歴が無ければ空文字。囲むのは呼び出し側。
+pub(crate) fn format_corrections(corrections: &[CorrectionEntry]) -> String {
+    let n = neutralize_untrusted;
+    if corrections.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n## Past corrections (user feedback)\n");
+    for correction in corrections {
+        let from = correction.from_path.as_deref().unwrap_or("(unclassified)");
+        out.push_str(&format!(
+            "- \"{}\" was moved from {} to {}\n",
+            n(&correction.mail_subject),
+            n(from),
+            n(&correction.to_path)
+        ));
+    }
+    out
 }
 
 /// 複数メールから案件名を提案するときの system prompt。

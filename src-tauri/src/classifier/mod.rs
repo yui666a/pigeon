@@ -4,6 +4,8 @@ pub mod claude_vertex;
 pub mod factory;
 pub mod gemini_vertex;
 pub mod ollama;
+pub mod overview;
+pub mod overview_prompt;
 pub mod parse;
 pub mod project_summaries;
 pub mod prompt;
@@ -18,10 +20,18 @@ use crate::models::classifier::{
 use async_trait::async_trait;
 use std::time::Duration;
 
-/// 全プロバイダ共通の HTTP クライアント（30秒タイムアウト）を生成する。
+/// 生成 API のタイムアウト。全スレッドのメモを一度に渡す呼び出しは長い応答になり、
+/// Ollama ではモデルのコールドロードも加わるため、30 秒では足りない。
+pub(crate) const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// クラウドの接続確認のタイムアウト。CHAT_TIMEOUT に揃えると、応答しない
+/// プロバイダを利用者に知らせるまで 2 分かかるため、別に短くする。
+pub(crate) const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// クラウドのプロバイダに共通の HTTP クライアントを生成する。
 pub(crate) fn build_http_client() -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(CHAT_TIMEOUT)
         .build()
         .map_err(|e| AppError::HttpRequest(e.to_string()))
 }
@@ -96,6 +106,11 @@ pub trait LlmClassifier: TextGenerator + Send + Sync {
             .await?;
         Ok(parse::parse_classify_result(&content)
             .unwrap_or_else(|_| fallback_unclassified(&content)))
+    }
+
+    /// 1 回の入力（システムプロンプトを含む）に使ってよい文字数。None は上限なし。
+    fn input_char_budget(&self) -> Option<usize> {
+        None
     }
 
     async fn health_check(&self) -> Result<(), AppError>;

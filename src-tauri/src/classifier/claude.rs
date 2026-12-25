@@ -4,7 +4,7 @@ use serde::Serialize;
 use crate::classifier::anthropic_common::{
     extract_text, user_messages, MessageParam, MessagesResponse, MAX_TOKENS,
 };
-use crate::classifier::{build_http_client, LlmClassifier, TextGenerator};
+use crate::classifier::{build_http_client, LlmClassifier, TextGenerator, HEALTH_CHECK_TIMEOUT};
 use crate::error::AppError;
 
 const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -96,6 +96,7 @@ impl LlmClassifier for ClaudeClassifier {
             .get(ANTHROPIC_MODELS_URL)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
+            .timeout(HEALTH_CHECK_TIMEOUT)
             .send()
             .await
             .map_err(|e| AppError::HttpRequest(e.to_string()))?;

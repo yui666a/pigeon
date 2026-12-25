@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::classifier::{LlmClassifier, TextGenerator};
+use crate::classifier::{LlmClassifier, TextGenerator, CHAT_TIMEOUT};
 use crate::error::AppError;
 
 /// 既定の文脈長（トークン）。Ollama の既定（VRAM 24GiB 未満では 4096）のままだと
@@ -21,10 +21,6 @@ pub const MIN_NUM_CTX: u32 = 2048;
 pub(crate) fn prompt_may_be_truncated(prompt_eval_count: u32, num_ctx: u32) -> bool {
     u64::from(prompt_eval_count) * 100 >= u64::from(num_ctx) * 95
 }
-
-/// chat のタイムアウト。モデルのコールドロードと長い入力の評価で 30 秒を超えうる
-/// （埋め込みの 120 秒と揃える）。
-const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct OllamaClassifier {
     endpoint: String,
@@ -208,6 +204,11 @@ impl LlmClassifier for OllamaClassifier {
         format!("ollama:{}", self.model)
     }
 
+    // 文脈長をすべて入力に使わない。文脈長は応答と共有で、日本語はおよそ 1 文字 1 トークンのため
+    fn input_char_budget(&self) -> Option<usize> {
+        Some(self.num_ctx as usize / 2)
+    }
+
     async fn health_check(&self) -> Result<(), AppError> {
         let url = format!("{}/api/tags", self.endpoint);
         let builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
@@ -254,6 +255,14 @@ mod tests {
         let c = c.with_num_ctx(0);
         let req = serde_json::to_value(c.chat_request("s", "u")).unwrap();
         assert_eq!(req["options"]["num_ctx"], DEFAULT_NUM_CTX);
+    }
+
+    #[test]
+    fn test_ollama_input_budget_follows_num_ctx() {
+        let c = OllamaClassifier::new("http://localhost:11434", "llama3.1:8b").unwrap();
+        assert_eq!(c.with_num_ctx(32768).input_char_budget(), Some(16384));
+        let c = OllamaClassifier::new("http://localhost:11434", "llama3.1:8b").unwrap();
+        assert_eq!(c.with_num_ctx(8192).input_char_budget(), Some(4096));
     }
 
     #[test]
