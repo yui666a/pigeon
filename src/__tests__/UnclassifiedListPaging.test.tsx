@@ -70,7 +70,7 @@ describe("UnclassifiedList paging", () => {
       syncProgress: null,
     });
     useClassifyStore.setState({
-      pendingProposal: null,
+      results: {},
       classifying: false,
     });
     useProjectStore.setState({

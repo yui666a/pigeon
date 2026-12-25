@@ -196,6 +196,29 @@ pub fn insert_reply(conn: &Connection, id: &str, parent_id: &str) {
     crate::db::mails::insert_mail(conn, &mail).unwrap();
 }
 
+/// 指定したメールを載せた新規案件の候補。
+pub fn project_candidate(
+    candidate_id: &str,
+    mail_ids: &[&str],
+) -> crate::classifier::candidates::ProjectCandidate {
+    crate::classifier::candidates::ProjectCandidate {
+        candidate_id: candidate_id.into(),
+        name: "候補".into(),
+        description: "説明".into(),
+        parent_project_id: None,
+        mails: mail_ids
+            .iter()
+            .map(|id| crate::classifier::candidates::CandidateMail {
+                mail_id: id.to_string(),
+                subject: "件名".into(),
+                from_addr: "sender@example.com".into(),
+                date: "2026-04-13T10:00:00".into(),
+                uncertain: false,
+            })
+            .collect(),
+    }
+}
+
 /// メールの割り当て先の案件。未分類なら None。
 pub fn assigned_project(conn: &Connection, mail_id: &str) -> Option<String> {
     crate::db::assignments::get_assignment_info(conn, mail_id)

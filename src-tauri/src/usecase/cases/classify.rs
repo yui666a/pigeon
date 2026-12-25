@@ -1,19 +1,21 @@
 //! 未分類メールのバッチ分類の use case。分類器の構築と進捗送出を
 //! ここに集約し、driver（GUI / CLI / MCP）に依存しない形にする。
 //! 進捗は ProgressSink 経由で送るため、イベント名 "classify-progress" と
-//! payload のキー（account_id / current / total / assigned_mail_id）は
+//! payload のキー（account_id / phase / current / total / assigned_mail_ids）は
 //! frontend の `ClassifyProgressEvent` 型（src/types/classifier.ts）と
 //! 一致させること。
 
 use serde::Deserialize;
 
+use crate::classifier::batch::classify_batch;
 use crate::classifier::factory::build_classifier;
 use crate::classifier::service;
 use crate::context::Ctx;
 use crate::db::{accounts, assignments, mails};
 use crate::error::AppError;
 use crate::models::classifier::{
-    ClassifyAction, ClassifyBatchOutcome, ClassifyResponse, MailSummary, ProjectSuggestion,
+    ClassifyAction, ClassifyBatchOutcome, ClassifyProgress, ClassifyResponse, MailSummary,
+    ProjectSuggestion,
 };
 use crate::models::mail::ThreadPage;
 use crate::usecase::cases::mailbox::resolve_page_window;
@@ -31,17 +33,13 @@ pub struct ClassifyBatchUseCase;
 /// キー名は frontend の `ClassifyProgressEvent`（src/types/classifier.ts）が
 /// そのまま読むため、変更すると進捗表示と未分類一覧の即時反映が壊れる。
 /// 純関数に切り出して wire contract をテストで固定している。
-fn classify_progress_payload(
-    account_id: &str,
-    current: usize,
-    total: usize,
-    assigned_mail_id: Option<&str>,
-) -> serde_json::Value {
+fn classify_progress_payload(account_id: &str, progress: &ClassifyProgress) -> serde_json::Value {
     serde_json::json!({
         "account_id": account_id,
-        "current": current,
-        "total": total,
-        "assigned_mail_id": assigned_mail_id,
+        "phase": progress.phase,
+        "current": progress.current,
+        "total": progress.total,
+        "assigned_mail_ids": progress.assigned_mail_ids,
     })
 }
 
@@ -62,40 +60,33 @@ impl UseCase for ClassifyBatchUseCase {
     async fn run(&self, input: Self::Input, ctx: &Ctx) -> Result<Self::Output, AppError> {
         let classifier = build_classifier(ctx.db(), ctx.secure_store()?)?;
         let account_id = input.account_id;
-        let outcome = service::classify_batch(
+        let outcome = classify_batch(
             ctx.db(),
             classifier.as_ref(),
             ctx.pending(),
             ctx.batches(),
             &account_id,
-            |current, total, assigned_mail_id| {
+            |progress| {
                 // 進捗はベストエフォート（送出失敗で分類は止めない）
                 ctx.progress().emit(
                     "classify-progress",
-                    &classify_progress_payload(&account_id, current, total, assigned_mail_id),
+                    &classify_progress_payload(&account_id, &progress),
                 );
             },
         )
         .await;
-        if let Some(except) = mails_kept_out_of_follow(&outcome) {
-            super::follow_threads_except(ctx, &account_id, &except);
+        if should_follow_threads(&outcome) {
+            super::follow_threads(ctx, &account_id);
         }
         outcome
     }
 }
 
-/// 一括分類の後のスレッド追従で、追従させないメール。None なら追従しない。
+/// 一括分類の後にスレッド追従を行うか。完了したときは `classify_batch` が済ませている。
 ///
-/// 成功に限らないのは、中断や失敗の前に済んだ割り当ては確定しているため。新規案件の
-/// 提案で止まったときも追従するのは、止まったまま再開されずに終わる（キャンセル・
-/// 提案だけの却下）ことがあるため。ただし提案中のメールは外す。追従で割り当てると
-/// 提案が消え、承認も却下もできなくなる（却下と新規案件の承認の後に追従する）。
-fn mails_kept_out_of_follow(outcome: &Result<ClassifyBatchOutcome, AppError>) -> Option<Vec<&str>> {
-    match outcome {
-        Ok(ClassifyBatchOutcome::AlreadyRunning) => None,
-        Ok(ClassifyBatchOutcome::Paused { proposal, .. }) => Some(vec![proposal.mail_id.as_str()]),
-        _ => Some(Vec::new()),
-    }
+/// キャンセルや失敗でも行うのは、その前に済んだ割り当ては確定しているため。
+fn should_follow_threads(outcome: &Result<ClassifyBatchOutcome, AppError>) -> bool {
+    matches!(outcome, Ok(ClassifyBatchOutcome::Cancelled) | Err(_))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -381,35 +372,23 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_batch_follows_threads_except_the_proposal_it_paused_on() {
-        let completed = Ok(ClassifyBatchOutcome::Completed {
-            done: 1,
-            total: 1,
-            skipped: 0,
-        });
-        assert_eq!(mails_kept_out_of_follow(&completed), Some(vec![]));
-        let aborted = Err(AppError::LlmTransient("混雑".into()));
-        assert_eq!(mails_kept_out_of_follow(&aborted), Some(vec![]));
-        let cancelled = Ok(ClassifyBatchOutcome::Cancelled { done: 1, total: 2 });
-        assert_eq!(mails_kept_out_of_follow(&cancelled), Some(vec![]));
-        // 別のバッチが進行中で、この呼び出しは何も割り当てていない
-        let already_running = Ok(ClassifyBatchOutcome::AlreadyRunning);
-        assert_eq!(mails_kept_out_of_follow(&already_running), None);
-        // 止まったまま再開されずに終わることもあるので、止まった時点で追従する。
-        // 提案中のメールを追従で割り当てると、提案の承認も却下も壊れるので外す
-        let paused = Ok(ClassifyBatchOutcome::Paused {
-            proposal: ClassifyResponse {
-                mail_id: "m1".into(),
-                result: crate::models::classifier::ClassifyResult {
-                    action: ClassifyAction::Unclassified,
-                    confidence: 0.0,
-                    reason: String::new(),
-                },
-            },
-            done: 1,
-            total: 2,
-        });
-        assert_eq!(mails_kept_out_of_follow(&paused), Some(vec!["m1"]));
+    fn test_threads_are_followed_when_the_batch_did_not_do_it() {
+        assert!(should_follow_threads(&Ok(ClassifyBatchOutcome::Cancelled)));
+        assert!(should_follow_threads(&Err(AppError::LlmTransient(
+            "混雑".into()
+        ))));
+        let completed = ClassifyBatchOutcome::Completed {
+            assigned: 1,
+            unclassified: 0,
+            skipped_threads: 0,
+            remaining_threads: 0,
+            candidates: vec![],
+        };
+        assert!(!should_follow_threads(&Ok(completed)));
+        // 別の一括分類が進行中で、この呼び出しは何も割り当てていない
+        assert!(!should_follow_threads(&Ok(
+            ClassifyBatchOutcome::AlreadyRunning
+        )));
     }
 
     #[tokio::test]
@@ -499,23 +478,22 @@ mod tests {
     fn test_progress_payload_matches_frontend_contract() {
         // キー名は src/types/classifier.ts の ClassifyProgressEvent と一致させる。
         // 変更すると進捗表示と未分類一覧の即時反映が無言で壊れる
-        let payload = classify_progress_payload("acct-1", 2, 5, Some("mail-42"));
+        let progress = ClassifyProgress {
+            phase: crate::models::classifier::ClassifyPhase::Placing,
+            current: 40,
+            total: 200,
+            assigned_mail_ids: vec!["mail-42".into()],
+        };
         assert_eq!(
-            payload,
+            classify_progress_payload("acct-1", &progress),
             serde_json::json!({
                 "account_id": "acct-1",
-                "current": 2,
-                "total": 5,
-                "assigned_mail_id": "mail-42",
+                "phase": "placing",
+                "current": 40,
+                "total": 200,
+                "assigned_mail_ids": ["mail-42"],
             })
         );
-    }
-
-    #[test]
-    fn test_progress_payload_assigned_mail_id_is_null_when_absent() {
-        // フロントは null を「確定割り当てなし」と読む（型は string | null）
-        let payload = classify_progress_payload("acct-1", 1, 3, None);
-        assert!(payload["assigned_mail_id"].is_null());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { render, act } from "@testing-library/react";
+import { render, act, screen } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { UnclassifiedList } from "../components/thread-list/UnclassifiedList";
 import { useAccountStore } from "../stores/accountStore";
@@ -35,7 +35,7 @@ describe("UnclassifiedList fetch triggers", () => {
       syncProgress: null,
     });
     useClassifyStore.setState({
-      pendingProposal: null,
+      results: {},
       classifying: false,
     });
     useProjectStore.setState({ projects: [] });
@@ -81,5 +81,25 @@ describe("UnclassifiedList fetch triggers", () => {
 
     expect(fetchCalls()).toHaveLength(1);
     expect(fetchCalls()[0][1]).toEqual({ accountId: "acc2", limit: 200, offset: 0 });
+  });
+
+  it("選択中のアカウントの、新規案件の候補だけを出す", () => {
+    const resultOf = (name: string) => ({
+      assigned: 0,
+      unclassified: 0,
+      skippedThreads: 0,
+      remainingThreads: 0,
+      candidates: [
+        { candidate_id: name, name, description: "", parent_project_id: null, mails: [] },
+      ],
+    });
+    useClassifyStore.setState({
+      results: { acc1: resultOf("候補 1"), acc2: resultOf("候補 2") },
+    });
+
+    render(<UnclassifiedList />);
+
+    expect(screen.getByRole("group", { name: "候補 1" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "候補 2" })).not.toBeInTheDocument();
   });
 });

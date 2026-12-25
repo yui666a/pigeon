@@ -19,8 +19,8 @@ pub fn to_tool_definition(info: &UseCaseInfo) -> Value {
 
 /// 出力に無いものを「メールに無い」と誤解させないための、クライアントへの説明。
 ///
-/// このサーバーが動いているあいだ GUI は排他ロックのため起動できず、提案は終了すると
-/// 消える。そのため、提案をアプリで承認するよう案内しても利用者は実行できない。
+/// このサーバーが動いているあいだ GUI は排他ロックのため起動できず、候補は終了すると
+/// 消える。そのため、候補をアプリで承認するよう案内しても利用者は実行できない。
 fn instructions() -> String {
     format!(
         "Mail content is limited for privacy. body_text holds at most the first \
@@ -29,12 +29,16 @@ fn instructions() -> String {
          details of some errors are never returned. The Pigeon app cannot start while this \
          server is in use, so to read a full mail the user must quit this MCP client first \
          and then open the mail in the app.\n\
-         When classify_batch returns status \"paused\", or classify_mail returns action \
-         \"create\", Pigeon proposes a new project for that mail (mail_id), but the proposed \
-         name and description are not returned. Either ask the user for a project name, create it with create_project and assign the mail \
-         with bulk_move_mails, or leave the mail unclassified; the user can classify it \
-         again in the app after quitting this client. Calling classify_batch again \
-         continues with the next mail."
+         classify_batch returns candidates: groups of unclassified mails (mail_ids) that \
+         Pigeon suggests filing in one new project each. classify_mail returns action \
+         \"create\" when it suggests a new project for that mail (mail_id); that suggestion is \
+         not kept. The suggested names and descriptions are not returned. For each \
+         suggestion, either ask the user for a project name, create it with create_project \
+         and assign the mails with bulk_move_mails, or leave the mails unclassified; the user \
+         can classify them again in the app after quitting this client. Calling classify_batch \
+         again replaces the candidates and continues with other unclassified mails, so handle \
+         the candidates first. remaining_threads is the number of threads not \
+         tried yet; when it is 0, another call only retries threads left unclassified before."
     )
 }
 

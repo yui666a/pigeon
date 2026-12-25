@@ -12,13 +12,12 @@
 | 対応モデル | Llama 3系列（3.1/3.3）、Qwen3.5 4B/9B（設定で切り替え可能） |
 | 分類タイミング | 手動トリガー（UIボタン） |
 | 通信方式 | REST API、一括JSON応答（非ストリーミング） |
-| 分類単位 | 1通ずつ個別分類 |
+| 分類単位 | 一括分類は未分類メール全体をスレッド単位で見渡す（`2026-12-25-mailbox-wide-classification-design.md`）。`classify_mail` は1通ずつ |
 
 ### 後続Phaseへの申し送り
 
 | 項目 | 対応Phase | 備考 |
 |------|----------|------|
-| バッチ分類（N通まとめて） | Phase 5 | 初回同期時の大量メール分類で必要。コンテキスト超過に注意 |
 | バックグラウンド自動分類 | Phase 3+ | 同期後に自動で分類キューを処理する |
 | ストリーミング応答 | Phase 5 | Claude API対応時に検討 |
 | `llama.cpp` 組み込み | Phase 5-6 | 一般ユーザー向けリリースにはOllamaの別途インストールが不要な形が必須 |
@@ -124,20 +123,19 @@ CREATE TABLE correction_log (
 
 ### インメモリ状態（Tauri State）
 
-LLMが「新規案件を提案」した場合のユーザー承認待ち状態。DBには永続化しない。
-再分類等で複数の `create` 提案が残る場合があるため、`HashMap<mail_id, ClassifyResult>` で管理する。
+一括分類が返した新規案件の候補の、ユーザー承認待ち状態。DBには永続化しない。
+アカウントごとに 1 組を持ち、新しい一括分類を始めると置き換える。
 
 ```rust
-// Tauri State として管理（classifier/service.rs）
-struct PendingClassifications(Mutex<HashMap<String, ClassifyResult>>);
+// Tauri State として管理（classifier/candidates.rs）。キーはアカウント ID
+struct PendingClassifications(Mutex<HashMap<String, Vec<ProjectCandidate>>>);
 ```
 
-`approve_new_project` / `reject_classification` 実行時に該当エントリを削除する
-（そのほか手動割り当て・スレッド追従など、割り当てが確定する全経路で除去する）。
+候補は承認・却下で消す。手動割り当てなど、割り当てが確定する全経路でそのメールを候補から外し、
+メールの無くなった候補も消す。
 
-また、バッチ分類の進行状態（キュー・インデックス・多重実行ガード・キャンセルフラグ）も
-インメモリの Tauri State `ClassifyBatches`（`classifier/service.rs`）で管理する。
-詳細は `2026-07-13-classify-batch-backend-design.md` を参照。
+また、一括分類の多重実行ガード・キャンセルの合図・次の実行で後ろへ回すメールの記録も、
+インメモリの Tauri State `ClassifyBatches`（`classifier/batch.rs`）で管理する。
 
 ---
 
@@ -266,24 +264,23 @@ pub struct ClassifyResponse {
 
 | コマンド | 引数 | 戻り値 | 説明 |
 |---------|------|--------|------|
-| `classify_mail` | mail_id | ClassifyResponse | 1通を分類（手動トリガー） |
-| `classify_batch` | account_id | ClassifyBatchOutcome | 未分類バッチ分類を開始/再開し、次の停止点（create 提案）か完了まで進む。進捗は Tauri events で通知 |
-| `cancel_classification` | account_id | — | 実行中/承認待ちのバッチ分類を中止 |
+| `classify_mail` | mail_id | ClassifyResponse | 1通を分類する。新規案件の提案は応答で返すだけで、保持しない |
+| `classify_batch` | account_id | ClassifyBatchOutcome | 未分類メールを一括分類し、件数と新規案件の候補を返す。進捗は Tauri events で通知 |
+| `cancel_classification` | account_id | — | 実行中の一括分類を中止。実行中でなければ何もしない |
 | `approve_classification` | mail_id, project_id | — | 分類結果を承認または修正。project_id がAI提案と異なる場合は割り当て先を変更 |
-| `approve_new_project` | mail_id, project_name, description? | Project | 新規案件提案を承認。案件を作成し、メールを割り当て |
-| `reject_classification` | mail_id | — | 分類結果を破棄（assignments から削除し未分類に戻す） |
+| `approve_project_candidate` | candidate_id, name, description?, parent_project_id?, excluded_mail_ids | Project | 新規案件の候補を承認。案件を作成し、外さなかったメールを割り当て |
+| `reject_project_candidate` | candidate_id | — | 新規案件の候補を却下。メールは未分類に残る |
+| `reject_classification` | mail_id | — | 分類結果を破棄（assignments から削除し未分類に戻す）。画面に呼び出す操作は無い |
 
-#### `approve_new_project` の処理フロー
+#### `approve_project_candidate` の処理フロー
 
 単一トランザクションで実行し、途中失敗時はロールバックする。
 
-1. BEGIN TRANSACTION
-2. `projects` テーブルに新規案件を INSERT（`account_id` はメールのアカウントから取得）
-3. `mail_project_assignments` にメールと新規案件の紐付けを INSERT
-4. COMMIT
-5. 新規作成した `Project` を返却
-
-いずれかのステップで失敗した場合は ROLLBACK し、エラーを返す。
+1. 候補のメールのうち、いまも未分類のものだけを対象にする（候補を出した後に移動・アーカイブ・削除されたメールには触れない）
+2. `projects` テーブルに新規案件を INSERT
+3. 外さなかったメールを `assigned_by = 'user'` で割り当て、以前の却下によるスレッド追従の除外を解く
+4. 外したメールを `follow_exclusions` に記録する（直後の追従で同じ案件へ入るのを防ぐ）
+5. COMMIT し、候補を消して、新規作成した `Project` を返却
 
 #### `approve_classification` の処理フロー
 
@@ -302,29 +299,36 @@ WHERE mail_id = ?2
 
 #### `classify_batch` のワークフローと進捗通知
 
-バッチ分類ループはバックエンドの `classifier/service.rs::classify_batch` に置く。
-1 回の invoke で「次の停止点（create 提案）または完了/キャンセル」まで進み、
-`ClassifyBatchOutcome`（completed / paused / cancelled / already_running）を返す。
-create 提案の承認・却下後はフロントが再 invoke して続きから再開する。
-バッチ状態（キュー・インデックス・多重実行ガード）はインメモリの
-`ClassifyBatches`（Tauri State）が保持する。
+本体はバックエンドの `classifier/batch.rs::classify_batch` に置く。1 回の invoke で
+「読む → 見渡す → 振り分ける」を最後まで進め、`ClassifyBatchOutcome`
+（completed / cancelled / already_running）を返す。対象は最大 200 スレッドで、
+残りはもう一度実行すると続きを分類する。`completed` は、割り当てた通数、未分類に
+残した通数、飛ばしたスレッド数、残りのスレッド数、新規案件の候補を持つ。
 
-進捗は Tauri events でフロントエンドに通知する。ポーリングは行わない。
+- 既存の案件への割り当ては、40 スレッドごとに書き込む。候補は最後にまとめて `PendingClassifications` に置く
+- 新しい実行を始めると、前の実行の候補は消える。候補のメールは未分類のまま残る
+- 行き先が決まらなかったスレッド、LLM の失敗で飛ばしたスレッド、割り当てたスレッドに残ったメール、却下した候補と前の実行の候補のスレッド、候補の承認で外したメールは、次の実行で後ろへ回す。返信が届いたスレッドは元の順序に戻る
+
+多重実行ガードと後ろへ回すメールの記録は、インメモリの `ClassifyBatches`（Tauri State）が保持する。
+
+進捗は、各段階の始まりと 1 回分の処理が済むたびに、Tauri events でフロントエンドに通知する。ポーリングは行わない。
 
 ```rust
 // 進捗イベント（sync-progress と同様ベストエフォート）
 handle.emit("classify-progress", ClassifyProgressEvent {
     account_id: "...",
-    current: 3,   // 処理済み件数
-    total: 15,    // バッチ開始時のキュー長（再開しても不変）
+    phase: "placing",            // reading / surveying / placing
+    current: 80,                 // この段階で済んだスレッド数
+    total: 200,                  // この段階の対象のスレッド数
+    assigned_mail_ids: ["..."],  // 直前の 1 回分で既存の案件に割り当てたメール
 })?;
 ```
 
 完了イベントは設けない（invoke の戻り値 `Completed` で伝わる）。
-ユーザーが `cancel_classification` を呼ぶと、バッチのキャンセルフラグを立てて
-次のメール処理前にループを中断する（承認待ち停止中ならバッチを即破棄する）。
+ユーザーが `cancel_classification` を呼ぶと、LLM の応答待ち・再試行待ちの途中でも中断する。
+書き込み済みの割り当ては残り、候補は残らない。
 
-詳細は `2026-07-13-classify-batch-backend-design.md` を参照。
+段階ごとの処理と失敗の扱いは `2026-12-25-mailbox-wide-classification-design.md` を参照。
 
 ### メール取得
 
@@ -336,6 +340,8 @@ handle.emit("classify-progress", ClassifyProgressEvent {
 ---
 
 ## 4. LLMプロンプト設計
+
+1 通を分類する `classify_mail` のプロンプトを示す。一括分類の 3 段階のプロンプトは `2026-12-25-mailbox-wide-classification-design.md` §4 に従う。
 
 ### システムプロンプト
 
@@ -404,18 +410,22 @@ Rules:
 | >= 0.7 | assign | `applied` — 自動で割り当て | `mail_project_assignments` に INSERT（`assigned_by = 'ai'`） |
 | 0.4 〜 0.7 | assign | `applied` — 割り当てるが要確認 | 同上（⚠ バッジで視覚的に区別） |
 | < 0.4 | assign / unclassified | `unclassified` — 未分類のまま | INSERT しない |
-| any | create | `pending_proposal` — ユーザー承認待ち | INSERT しない。インメモリの `PendingClassification` に保持 |
+| >= 0.4 | 新規案件の候補（一括分類） | `pending_proposal` — ユーザー承認待ち。0.7 未満のスレッドのメールには ⚠ を付ける | INSERT しない。インメモリの `PendingClassifications` に保持 |
+| < 0.4 | 新規案件の候補（一括分類） | `unclassified` — 候補に載せない | INSERT しない |
+| any | create（`classify_mail`） | `unclassified` — 提案は応答で返すだけ | INSERT しない |
 
 確信度 < 0.4 の assign は永続化しないだけでなく、フロントへ返す応答も
 `unclassified` に正規化する（却下した候補案件と確信度は `reason` に残す）。
 DB に存在しない割り当てを「assign」として見せると、承認時に割り当て不在で
-不整合になるため。保留キュー（`PendingClassifications`）は新規案件提案
-（create）の承認フロー専用であり、低確信度 assign は積まない。
+不整合になるため。`PendingClassifications` は新規案件の候補の承認フロー専用であり、
+低確信度 assign は積まない。
 
 この振り分け（確信度ゲート）の実装は `classifier/service.rs` の
 `apply_result` に集約する（後述 §確信度閾値）。
 
 ### ユーザー操作による状態遷移
+
+`reject_classification` は command だけがあり、画面に呼び出す操作は無い。
 
 ```
 [applied (>= 0.7)]
@@ -427,11 +437,12 @@ DB に存在しない割り当てを「assign」として見せると、承認�
   └─ reject_classification → unclassified（assignments から DELETE）
 
 [pending_proposal]
-  └─ approve_new_project → 案件作成 + applied（assigned_by = 'user'）
-  └─ reject_classification → unclassified（PendingClassification から削除）
+  └─ approve_project_candidate → 案件作成 + confirmed（assigned_by = 'user'）。外したメールは unclassified
+  └─ reject_project_candidate → unclassified（PendingClassifications から削除）
+  └─ classify_batch → unclassified に戻してから再分類
 
 [unclassified]
-  └─ classify_mail → 再分類
+  └─ classify_mail / classify_batch → 再分類
 ```
 
 すべての確信度で `approve_classification` が使用可能。>= 0.7 の自動割り当ても後からユーザーが確認・修正できる。
@@ -464,7 +475,7 @@ pub const CONFIDENCE_UNCERTAIN: f64 = 0.4;
 
 スレッドの案件がアーカイブ済み（祖先がアーカイブ済みの場合を含む）なら追従させず、届いた返信は未分類に残す。終わった案件へ入れると、案件ツリーにも未分類にも出ず、返信が届いたことに気づけない。未分類に残った返信は、通常どおり AI 分類の対象になる（候補はアーカイブ済みでない案件だけ）。
 
-追従は、結果が変わりうる操作の後に、そのアカウントについて行う。メールの取り込み（同期・新着・Sent 同期・バックフィル・送信）と、割り当てか案件の構成の変更（移動・承認・却下・新規案件の承認・AI 分類・案件の削除とマージと親の変更・メールの削除）である。取り込みが 0 件だった同期とバックフィルでは行わない（Sent 同期は途中で失敗すると件数を 0 として返すので、そこまでに取り込んだ分は次の契機で追従する）。一括分類が新規案件の提案で止まったときは、提案中のメールだけを外して追従する。止まったまま再開されずに終わる（キャンセル・提案だけの却下）ことがあるので止まった時点で追従し、提案中のメールは追従で割り当てると提案が消えて承認も却下もできなくなるので外す。外したメールは、提案の却下か新規案件の承認の後に追従する。未分類一覧の取得では行わず、取得は読み取りだけにする（Risk は Read）。取得のたびに追従すると、一覧を開くたびにアカウントの全メールを走査し、書き込みのトランザクションを開くことになる。同期の後の追従は進捗での一覧の再取得より後に終わるため、画面は取り込みのあった同期が終わったときに未分類一覧を取り直す。一括分類のキャンセルも、表示を先に畳んで再取得するので、バッチが終わったときに取り直す。
+追従は、結果が変わりうる操作の後に、そのアカウントについて行う。メールの取り込み（同期・新着・Sent 同期・バックフィル・送信）と、割り当てか案件の構成の変更（移動・承認・却下・新規案件の承認・AI 分類・案件の削除とマージと親の変更・メールの削除）である。取り込みが 0 件だった同期とバックフィルでは行わない（Sent 同期は途中で失敗すると件数を 0 として返すので、そこまでに取り込んだ分は次の契機で追従する）。新規案件の候補に載っているメールは、どの契機の追従からも外す。追従で割り当てると、承認の対象から黙って消えるためである。外したメールは、候補の承認・却下の後に追従する。一括分類は、完了したら候補を置いてから追従し、その後の状態で通数を数える。キャンセルや失敗で終わったときも、書き込み済みの割り当てがあるので追従する。未分類一覧の取得では行わず、取得は読み取りだけにする（Risk は Read）。取得のたびに追従すると、一覧を開くたびにアカウントの全メールを走査し、書き込みのトランザクションを開くことになる。同期の後の追従は進捗での一覧の再取得より後に終わるため、画面は取り込みのあった同期が終わったときに未分類一覧を取り直す。一括分類のキャンセルも、表示を先に畳んで再取得するので、処理が終わったときに取り直す。
 
 ---
 
@@ -504,14 +515,15 @@ pub const CONFIDENCE_UNCERTAIN: f64 = 0.4;
 | `UnclassifiedList` | `components/thread-list/UnclassifiedList.tsx` | 未分類メール一覧 |
 | `ClassifyButton` | `components/thread-list/ClassifyButton.tsx` | 分類実行ボタン + プログレス + キャンセル |
 | `ClassifyResultBadge` | `components/common/ClassifyResultBadge.tsx` | 確信度バッジ（色分け） |
-| `NewProjectProposal` | `components/common/NewProjectProposal.tsx` | 新規案件提案ダイアログ |
+| `ProjectCandidateList` | `components/thread-list/ProjectCandidateList.tsx` | 新規案件の候補の一覧と、一括分類の結果の件数 |
+| `ProjectCandidateCard` | `components/thread-list/ProjectCandidateCard.tsx` | 候補 1 件の編集・承認・却下 |
 
 ### Zustand ストア
 
 | ストア | 説明 |
 |-------|------|
 | `projectStore.ts` | 案件一覧、選択中の案件、CRUD操作 |
-| `classifyStore.ts` | 分類状態（実行中/結果/ペンディング提案/キャンセル） |
+| `classifyStore.ts` | 分類状態（実行中/結果/新規案件の候補/キャンセル） |
 
 ### インタラクション
 
@@ -520,9 +532,9 @@ pub const CONFIDENCE_UNCERTAIN: f64 = 0.4;
 | アカウント切替 | 案件ツリーが選択アカウントの案件に切り替わる |
 | 案件クリック | 中央ペインにその案件のスレッド一覧を表示 |
 | 「未分類」クリック | 中央ペインに未分類メール一覧を表示 |
-| 「分類する」ボタン | 未分類メール全件をLLMで分類。プログレスバー + キャンセルボタン表示 |
+| 「分類する」ボタン | 未分類メールをLLMで一括分類（1 回に最大 200 スレッド）。段階ごとの進捗 + キャンセルボタン表示。候補が残っている間は押せない |
 | ⚠ バッジクリック | 「正しい / 修正する」の選択肢を表示 |
-| 新規案件提案ダイアログ | 案件名を編集可能。「作成」で案件作成+メール割り当て |
+| 新規案件の候補 | 名前・説明・親案件を編集でき、メールを 1 通ずつ外せる。承認で案件作成+メール割り当て、却下でメールは未分類のまま |
 | 「＋ 案件を作成」 | 案件名・説明・色を入力するフォーム |
 
 ---
@@ -564,16 +576,16 @@ ProjectNotFound(String),
 
 ### Ollama未起動時
 
-分類実行前に `GET /api/tags` でヘルスチェックを行う。一括分類では開始・再開のたびに 1 回だけで、メールごとには行わない（クラウドでは実際の補完リクエストになるプロバイダがあるため）。接続できない場合は
+分類実行前に `GET /api/tags` でヘルスチェックを行う。一括分類では開始時に 1 回だけで、LLM の呼び出しごとには行わない（クラウドでは実際の補完リクエストになるプロバイダがあるため）。接続できない場合は
 「Ollamaが起動していません。`ollama serve` を実行してください」
 というエラーメッセージをUIに表示する。
 
 ### LLMレスポンス不正時
 
-JSONパースに失敗した場合は `ClassifyAction::Unclassified`（confidence: 0.0）にフォールバックする。リトライは行わない。
+`classify_mail` では、JSONパースに失敗した場合は `ClassifyAction::Unclassified`（confidence: 0.0）にフォールバックする。リトライは行わない。一括分類での扱いは次節に示す。
 
 ### 一時的な失敗とタイムアウト
 
-生成 API のレート制限（429）・サーバーの混雑（5xx、Anthropic の 529。Ollama も同じ）・生成中のタイムアウトは一時的な失敗（`AppError::LlmTransient`）として区別し、1 通につき間隔を空けて 2 回まで再試行する。それでも通らない 1 通と、壊れた応答（本文が空・出力上限での途中切れ）の 1 通は、未分類のまま飛ばして次のメールへ進む。ただし 3 通続けて飛ばしたら、1 通の問題ではない（クォータ切れ・モデルの設定など）とみなして一括分類を止め、処理した件数・分類できなかった件数・理由を添えたエラーを返す。飛ばしたメールは、アプリを終了するまで次の一括分類のキューの後ろへ回す（毎回失敗するメールが先頭に並んでも、後ろのメールに届くようにするため）。完了時には飛ばした件数を利用者に知らせる。一括分類のキャンセルは、応答待ち・再試行待ちの途中でも効く。それ以外の失敗（ヘルスチェックの失敗、Ollama に接続できない、4xx など）は続けても通らないので、その場で止める。生成のタイムアウトは Ollama・クラウドとも 120 秒。接続確認はクラウドが 30 秒、Ollama が 5 秒。
+生成 API のレート制限（429）・サーバーの混雑（5xx、Anthropic の 529。Ollama も同じ）は `AppError::LlmTransient`、生成中のタイムアウトは `AppError::LlmTimeout` として区別し、どちらも 1 回の呼び出しにつき間隔を空けて 2 回まで再試行する（一括分類の「見渡す」のタイムアウトは除く）。一括分類の「読む」「振り分ける」で、それでも通らない 1 回分と、応答が壊れている（本文が空・出力上限での途中切れなど）1 回分のスレッドは、未分類のまま飛ばして次へ進む。ただし「読む」と「振り分ける」を通して 3 回続けて飛ばしたら、そのスレッドの問題ではない（クォータ切れ・モデルの設定など）とみなして一括分類を止め、振り分けたスレッド数・分類できなかったスレッド数・理由を添えたエラーを返す。「見渡す」は後の段階の前提になるので飛ばせない。応答が壊れているかタイムアウトしたら、同じ入力は送り直さずに対象のスレッドを半分に減らしてやり直し、10 スレッドでも同じなら止める。それ以外の失敗はその場で止める。飛ばしたスレッドは、アプリを終了するまで次の一括分類の後ろへ回す（毎回失敗するスレッドが先頭に並んでも、後ろのスレッドに届くようにするため）。完了時には飛ばしたスレッド数を利用者に知らせる。一括分類のキャンセルは、応答待ち・再試行待ちの途中でも効く。それ以外の失敗（ヘルスチェックの失敗、Ollama に接続できない、4xx など）は続けても通らないので、その場で止める。生成のタイムアウトは Ollama・クラウドとも 120 秒。接続確認はクラウドが 30 秒、Ollama が 5 秒。
 
-Gemini は思考トークンも出力上限に数えるので、思考量を絞って本文の途中切れを防ぐ（3 系以降は `thinkingLevel: LOW`、2.5 系は `thinkingBudget: 512`。[対応表](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)）。世代を読み取れないモデル ID には指定しない。
+Gemini は思考トークンも出力上限に数えるので、思考量を絞って本文の途中切れを防ぐ（3 系以降は `thinkingLevel: LOW`、2.5 系は `thinkingBudget: 512`。[対応表](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)）。一括分類の「見渡す」段階だけは、全スレッドを見比べる推論が要るので長く考えさせ（3 系以降は `HIGH`、2.5 系は `8192`）、出力上限も 8192 から 32768 トークンに上げる。世代を読み取れないモデル ID には思考を指定せず、出力上限も上げない。

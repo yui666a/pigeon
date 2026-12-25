@@ -74,11 +74,12 @@
 | コマンド | 引数 | 戻り値 | 用途 |
 |---------|------|--------|------|
 | `classify_mail` | mail_id | ClassifyResponse | 単一メールのAI分類 |
-| `classify_unassigned` | account_id | — | 未分類メール一括分類（イベント通知） |
-| `cancel_classification` | — | — | 分類キャンセル |
+| `classify_batch` | account_id | ClassifyBatchOutcome | 未分類メールの一括分類。件数と新規プロジェクトの候補を返す（進捗はイベント通知） |
+| `cancel_classification` | account_id | — | 一括分類のキャンセル |
 | `approve_classification` | mail_id, project_id | — | AI分類承認 |
-| `approve_new_project` | mail_id, project_name, description? | Project | 新規プロジェクト提案を承認 |
-| `reject_classification` | mail_id | — | AI分類却下 |
+| `approve_project_candidate` | candidate_id, name, description?, parent_project_id?, excluded_mail_ids | Project | 新規プロジェクトの候補を承認し、外さなかったメールを割り当てる |
+| `reject_project_candidate` | candidate_id | — | 新規プロジェクトの候補を却下（メールは未分類に残る） |
+| `reject_classification` | mail_id | — | AI分類却下（画面に呼び出す操作は無い） |
 | `get_unclassified_threads` | account_id | Thread[] | 未分類メール一覧取得（スレッド単位） |
 | `get_threads_by_project` | project_id | Thread[] | プロジェクト別メール取得（スレッド単位・子案件を含む） |
 | `bulk_move_mails` | mail_ids, project_id | BulkResult | メールを案件へ移動（単件も1要素で呼ぶ。ADR 0004 D12） |
@@ -106,20 +107,19 @@ sync_account コマンド呼び出し (account_id のみ)
 ### AI分類フロー（Phase 2 実装済）
 
 ```
-classify_unassigned コマンド呼び出し (account_id)
-  → 未分類メール一覧取得 (assignments テーブル非存在メール)
-  → Ollama ヘルスチェック
-  → 各メールに対してループ:
-    → プロジェクト一覧を再取得（新規作成を反映）
-    → MailSummary 生成（件名・送信者・本文冒頭1000文字）
-    → LLM 分類実行 → ClassifyResult 取得
-    → 結果に応じて分岐:
-        Assign（確信度 >= 閾値）: mail_project_assignments に保存
-        Create: PendingClassifications に追加（ユーザー確認待ち）
-        Unclassified: スキップ
-    → classify-progress イベント送信
-  → classify-complete イベント送信
-  → フロントエンドで自動リフレッシュ（プロジェクト一覧・未分類一覧）
+classify_batch コマンド呼び出し (account_id)
+  → 未分類メールをスレッドにまとめ、新しい順に最大 200 スレッドを選ぶ
+  → LLM のヘルスチェック
+  → 読む: 10 スレッドずつ、代表メール（最古と最新）の件名・送信者・日付・本文冒頭1000文字からメモを作る
+  → 見渡す: 全スレッドのメモと既存プロジェクト・訂正履歴から、新規プロジェクトの候補と見分け方を作る
+  → 振り分ける: 40 スレッドずつ、既存プロジェクト・候補・判断できない のどれかに決める
+      既存プロジェクト（確信度 >= 閾値）: 代表メールを mail_project_assignments に保存
+      候補（確信度 >= 閾値）: スレッドの未分類メールをすべて候補に載せる
+      それ以外: 未分類に残す
+  → 候補を PendingClassifications に置き（ユーザー確認待ち）、スレッド追従を行う
+  → 件数と候補をフロントエンドに返却
+
+各段階の始まりと、1 回分の処理が済むたびに classify-progress イベントを送信する。
 ```
 
 ### 手動修正 → フィードバック

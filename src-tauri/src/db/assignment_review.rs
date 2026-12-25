@@ -100,7 +100,7 @@ pub(crate) fn reassign_with_correction(
 pub fn reject_classification(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     // 割り当て解除と除外トゥームストーンの記録を原子的に行う
     let tx = conn.unchecked_transaction()?;
-    // 却下できるのは AI の割り当てだけ。却下ボタンは提案の表示が古いまま押せるので、
+    // 却下できるのは AI の割り当てだけ。呼び出し側が割り当ての変更を知らずに却下しても、
     // その間に手で振り分けた割り当てを消さない
     let affected = tx.execute(
         "DELETE FROM mail_project_assignments WHERE mail_id = ?1 AND assigned_by = 'ai'",
@@ -115,7 +115,7 @@ pub fn reject_classification(conn: &Connection, mail_id: &str) -> Result<(), App
 }
 
 /// スレッド追従の除外トゥームストーンにメールを記録する（冪等）。
-fn add_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
+pub(crate) fn add_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     conn.execute(
         "INSERT OR IGNORE INTO follow_exclusions (mail_id) VALUES (?1)",
         params![mail_id],
@@ -125,7 +125,7 @@ fn add_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError
 
 /// スレッド追従の除外トゥームストーンからメールを取り除く（冪等）。
 /// ユーザーが手動で割り当て直したときに「意思を変えた」として除外を解く。
-fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
+pub(crate) fn remove_follow_exclusion(conn: &Connection, mail_id: &str) -> Result<(), AppError> {
     conn.execute(
         "DELETE FROM follow_exclusions WHERE mail_id = ?1",
         params![mail_id],
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn test_reject_does_not_remove_manual_assignment() {
-        // 提案が出たまま手で振り分けたメールを却下しても、手動の割り当ては消さない
+        // AI の割り当てを手で直した後に却下しても、手動の割り当ては消さない
         let conn = setup_db();
         create_project(&conn, "proj1", "acc1", "Project Alpha");
         insert_mail(

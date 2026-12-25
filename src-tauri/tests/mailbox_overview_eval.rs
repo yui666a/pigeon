@@ -4,8 +4,11 @@
 //!   - Gemini: `PIGEON_VERTEX_PROJECT`（リポジトリ直下の `secrets/pigeon-vertex-sa.json` も要る）
 //!   - Ollama: `PIGEON_EVAL_OLLAMA_MODEL`（値を出すだけで、合否には使わない）
 //!
-//! 実行例:
-//!   PIGEON_VERTEX_PROJECT=your-project cargo test --test mailbox_overview_eval live_ -- --nocapture
+//! 合否の判定:
+//!   PIGEON_VERTEX_PROJECT=your-project cargo test --test mailbox_overview_eval live_overview_beats -- --nocapture
+//!
+//! 合否を付けず、全体を見渡す分類だけを `PIGEON_EVAL_RUNS` 回走らせて、ばらつきを見る:
+//!   PIGEON_VERTEX_PROJECT=your-project PIGEON_EVAL_RUNS=10 cargo test --test mailbox_overview_eval live_overview_only -- --nocapture
 
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
@@ -29,6 +32,7 @@ use std::time::Duration;
 const SINGLE_MAIL: &str = "1 通ずつ";
 const OVERVIEW_RUNS: usize = 3;
 const CONCURRENT_REQUESTS: usize = 4;
+const CONCURRENT_RUNS: usize = 2;
 /// `LlmClassifier::classify` が、読めない応答を未分類に置き換えたときの理由の書き出し。
 const UNPARSED_REASON: &str = "LLMの応答を解析できませんでした";
 
@@ -222,6 +226,61 @@ fn score(threads: &[FixtureThread], placements: &Placements) -> Score {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct Spread {
+    mean: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Spread {
+    fn of(values: &[f64]) -> Self {
+        Self {
+            mean: values.iter().sum::<f64>() / values.len() as f64,
+            min: values.iter().copied().fold(f64::INFINITY, f64::min),
+            max: values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Summary {
+    correct_rate: Spread,
+    sound_mixed_rate: Spread,
+    /// 全回の合計
+    automated_only_candidates: usize,
+    /// 1 回でも間違えたスレッドの番号と、間違えた回数（多い順、同数なら番号順）
+    misses: Vec<(usize, usize)>,
+}
+
+/// `runs` は 1 回以上。
+fn summarize(threads: &[FixtureThread], runs: &[Placements]) -> Summary {
+    let scores: Vec<Score> = runs.iter().map(|run| score(threads, run)).collect();
+    let spread = |value: fn(&Score) -> f64| {
+        let values: Vec<f64> = scores.iter().map(value).collect();
+        Spread::of(&values)
+    };
+
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for run in runs {
+        let candidates = match_candidates(threads, run);
+        for thread in threads {
+            if !is_correct(thread, target_of(run, thread.n), &candidates) {
+                *counts.entry(thread.n).or_default() += 1;
+            }
+        }
+    }
+    let mut misses: Vec<_> = counts.into_iter().collect();
+    misses.sort_by_key(|&(_, count)| Reverse(count));
+
+    Summary {
+        correct_rate: spread(|s| s.correct_rate),
+        sound_mixed_rate: spread(|s| s.sound_mixed_rate),
+        automated_only_candidates: scores.iter().map(|s| s.automated_only_candidates).sum(),
+        misses,
+    }
+}
+
 fn target_of(placements: &Placements, number: usize) -> &Target {
     placements.get(&number).unwrap_or(&Target::Undecided)
 }
@@ -273,7 +332,10 @@ async fn run_overview(llm: &dyn LlmClassifier, mailbox: &Mailbox, label: &str) -
     }
     digests.sort_by(|a, b| b.date.cmp(&a.date));
 
-    let (ledger, dropped) = or_invalid(label, survey(llm, &mut digests, &projects, &[]).await);
+    let (ledger, dropped) = or_invalid(
+        label,
+        survey(llm, &mut digests, || Ok((projects.clone(), vec![]))).await,
+    );
     eprintln!(
         "[{label}] 候補 {} 件、入力に収まらず外したスレッド {} 件",
         ledger.candidates.len(),
@@ -561,6 +623,61 @@ async fn live_overview_beats_single_mail_classification() {
 }
 
 #[tokio::test]
+async fn live_overview_only_reports_score() {
+    let Ok(runs) = std::env::var("PIGEON_EVAL_RUNS") else {
+        eprintln!("skip: PIGEON_EVAL_RUNS が無いため評価をスキップ");
+        return;
+    };
+    let runs: usize = runs
+        .parse()
+        .ok()
+        .filter(|&runs| runs > 0)
+        .expect("PIGEON_EVAL_RUNS は 1 以上の数");
+    let Some(llm) = live_gemini() else {
+        eprintln!("skip: PIGEON_VERTEX_PROJECT が無いため評価をスキップ");
+        return;
+    };
+    llm.health_check().await.expect("LLM に接続できる");
+    let mailbox = load_mailbox();
+
+    let (llm, mailbox) = (&llm, &mailbox);
+    let placements: Vec<Placements> = stream::iter(1..=runs)
+        .map(|run| async move {
+            let label = format!("全体 {run} 回目");
+            let outcome = run_overview(llm, mailbox, &label).await;
+            report(&label, llm, mailbox, &outcome);
+            outcome.placements
+        })
+        .buffer_unordered(CONCURRENT_RUNS)
+        .collect()
+        .await;
+
+    let summary = summarize(&mailbox.threads, &placements);
+    eprintln!("\n===== {runs} 回のまとめ（{}） =====", llm.model_id());
+    for (name, spread) in [
+        ("correct_rate", &summary.correct_rate),
+        ("sound_mixed_rate", &summary.sound_mixed_rate),
+    ] {
+        eprintln!(
+            "{name}: 平均 {:.3} 最小 {:.3} 最大 {:.3}",
+            spread.mean, spread.min, spread.max
+        );
+    }
+    eprintln!(
+        "automated_only_candidates: 合計 {}",
+        summary.automated_only_candidates
+    );
+    for (number, count) in &summary.misses {
+        for thread in mailbox.threads.iter().filter(|t| t.n == *number) {
+            eprintln!(
+                "不正解 {count}/{runs} 回 #{number} 正解 {}: {}",
+                thread.truth, thread.mails[0].subject
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn live_overview_with_ollama_reports_score() {
     let Ok(model) = std::env::var("PIGEON_EVAL_OLLAMA_MODEL") else {
         eprintln!("skip: PIGEON_EVAL_OLLAMA_MODEL が無いため評価をスキップ");
@@ -743,6 +860,45 @@ fn score_counts_candidates_made_only_of_automated_mail() {
     let result = score(&threads, &placements);
     assert_eq!(result.automated_only_candidates, 1);
     assert_eq!(result.correct_rate, 0.25);
+}
+
+#[test]
+fn summary_shows_the_spread_and_the_most_missed_threads_first() {
+    let threads = [
+        thread(1, "new:a", "sound"),
+        thread(2, "none", "other"),
+        thread(3, "new:a", "sound"),
+        thread(4, "existing:p1", "other"),
+    ];
+    let p1 = || Target::Project("p1".into());
+    let runs = [
+        HashMap::from([(1, candidate("N1")), (3, candidate("N1")), (4, p1())]),
+        HashMap::from([
+            (1, candidate("N1")),
+            (2, candidate("N2")),
+            (3, p1()),
+            (4, p1()),
+        ]),
+        HashMap::from([(1, candidate("N1")), (2, candidate("N2")), (4, p1())]),
+        HashMap::from([(2, candidate("N2")), (3, candidate("N1")), (4, p1())]),
+    ];
+    assert_eq!(
+        summarize(&threads, &runs),
+        Summary {
+            correct_rate: Spread {
+                mean: 0.625,
+                min: 0.5,
+                max: 1.0,
+            },
+            sound_mixed_rate: Spread {
+                mean: 0.125,
+                min: 0.0,
+                max: 0.5,
+            },
+            automated_only_candidates: 3,
+            misses: vec![(2, 3), (3, 2), (1, 1)],
+        }
+    );
 }
 
 #[test]

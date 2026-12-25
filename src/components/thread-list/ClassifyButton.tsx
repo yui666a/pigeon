@@ -1,18 +1,36 @@
+import { useId } from "react";
 import { useClassifyStore } from "../../stores/classifyStore";
+import type { ClassifyProgress } from "../../types/classifier";
 
 interface ClassifyButtonProps {
   accountId: string;
 }
 
+function progressText({ phase, current, total }: ClassifyProgress): string {
+  switch (phase) {
+    case "reading":
+      return `メールを読んでいます ${current} / ${total}`;
+    case "surveying":
+      return "全体を見渡しています";
+    case "placing":
+      return `振り分けています ${current} / ${total}`;
+  }
+}
+
 export function ClassifyButton({ accountId }: ClassifyButtonProps) {
   const classifying = useClassifyStore((s) => s.classifying);
+  const runningHere = useClassifyStore((s) => s.classifying && s._accountId === accountId);
   const progress = useClassifyStore((s) => s.progress);
+  const hasCandidates = useClassifyStore(
+    (s) => (s.results[accountId]?.candidates.length ?? 0) > 0,
+  );
   const classifyAll = useClassifyStore((s) => s.classifyAll);
   const cancelClassification = useClassifyStore(
     (s) => s.cancelClassification,
   );
+  const reasonId = useId();
 
-  if (classifying) {
+  if (runningHere) {
     return (
       <div className="flex items-center gap-2 px-4 py-2">
         <div className="flex-1">
@@ -28,7 +46,7 @@ export function ClassifyButton({ accountId }: ClassifyButtonProps) {
           </div>
           {progress && (
             <span className="mt-0.5 block text-xs text-gray-500">
-              {progress.current} / {progress.total}
+              {progressText(progress)}
             </span>
           )}
         </div>
@@ -42,14 +60,27 @@ export function ClassifyButton({ accountId }: ClassifyButtonProps) {
     );
   }
 
+  const disabledReason = hasCandidates
+    ? "新しい案件の候補を確認すると、続きを分類できます"
+    : classifying
+      ? "別のアカウントを分類しています。終わると分類できます"
+      : null;
+
   return (
     <div className="px-4 py-2">
       <button
         onClick={() => classifyAll(accountId)}
-        className="w-full rounded bg-blue-500 px-3 py-1.5 text-sm text-white hover:bg-blue-600"
+        disabled={disabledReason !== null}
+        aria-describedby={disabledReason ? reasonId : undefined}
+        className="w-full rounded bg-blue-500 px-3 py-1.5 text-sm text-white hover:bg-blue-600 disabled:opacity-50"
       >
         分類する
       </button>
+      {disabledReason && (
+        <p id={reasonId} className="mt-1 text-xs text-gray-500">
+          {disabledReason}
+        </p>
+      )}
     </div>
   );
 }

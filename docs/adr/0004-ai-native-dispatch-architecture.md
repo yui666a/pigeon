@@ -216,7 +216,7 @@ Risk は UI 専用の use case にも付ける。監査に残り、後で公開�
 | UI 専用の command | Risk | UI 専用にする理由 |
 |---|---|---|
 | `approve_classification` `reject_classification` | Reversible | 「人が確かめた」という記録なので、LLM に付けさせない |
-| `approve_new_project` | Reversible | 提案がプロセス内のメモリにある。MCP では `create_project` と `bulk_move_mails` で足りる |
+| `approve_project_candidate` `reject_project_candidate` | Reversible | 候補がプロセス内のメモリにある。候補からの案件の作成は必ず人が確かめる。MCP では `create_project` と `bulk_move_mails` で足りる |
 | `suggest_project_from_mails` | Reversible | 人がまだ見ていない LLM の出力を返す（ADR 0002 §6） |
 | `set_cloud_rule` | 拒否の設定は Reversible、許可の設定とルールの削除は Sensitive | クラウドへ送れる範囲を変える。拒否のルールを消すと、上位のフォルダの許可が効いて範囲が広がりうる |
 | `set_allow_cloud_context` | 許可は Sensitive、不許可は Reversible | クラウドへ送れる範囲を変える |

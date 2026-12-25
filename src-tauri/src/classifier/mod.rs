@@ -1,4 +1,6 @@
 pub mod anthropic_common;
+pub mod batch;
+pub mod candidates;
 pub mod claude;
 pub mod claude_vertex;
 pub mod factory;
@@ -47,10 +49,10 @@ pub(crate) fn status_error(provider: &str, status: reqwest::StatusCode) -> AppEr
     }
 }
 
-/// 生成 API への送信の失敗を AppError にする。タイムアウトは一時的な失敗。
+/// 生成 API への送信の失敗を AppError にする。
 pub(crate) fn send_error(e: reqwest::Error) -> AppError {
     if e.is_timeout() {
-        AppError::LlmTransient(e.to_string())
+        AppError::LlmTimeout(e.to_string())
     } else {
         AppError::HttpRequest(e.to_string())
     }
@@ -75,6 +77,15 @@ pub trait TextGenerator: Send + Sync {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<String, AppError>;
+
+    /// 全体を見比べるような、推論の要る生成。考える量を変えられるプロバイダだけが上書きする。
+    async fn generate_text_deliberately(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<String, AppError> {
+        self.generate_text(system_prompt, user_prompt).await
+    }
 
     /// 送信先がこのマシンの外か。ADR 0002 の送信境界はこの値だけで判定する。
     /// 設定値（`llm_provider`）ではなく実際に送るインスタンスから導出するので、
@@ -258,6 +269,24 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_send_error_distinguishes_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = client
+            .get(&url)
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(send_error(error), AppError::LlmTimeout(_)));
+
+        drop(listener);
+        let error = client.get(&url).send().await.unwrap_err();
+        assert!(matches!(send_error(error), AppError::HttpRequest(_)));
     }
 
     #[test]

@@ -20,14 +20,13 @@ pub async fn classify_mail(app: AppHandle, mail_id: String) -> Result<ClassifyRe
     bus::dispatch(&app, "classify_mail", json!({ "mail_id": mail_id })).await
 }
 
-/// 未分類メールのバッチ分類を開始/再開する。
+/// 未分類メールを一括分類する。1 invoke で最後まで進み、新規案件の候補をまとめて返す。
 ///
-/// 1 invoke で「次の停止点（create 提案）または完了/キャンセル」まで進む。
 /// 本体は `usecase::cases::classify::ClassifyBatchUseCase` にあり、ここでは
 /// Tauri の State を Ctx へ束ねて dispatch へ渡すだけ。
 ///
-/// classify-progress イベントの payload（account_id / current / total /
-/// assigned_mail_id）は use case 側で組み立てる。frontend の
+/// classify-progress イベントの payload（account_id / phase / current / total /
+/// assigned_mail_ids）は use case 側で組み立てる。frontend の
 /// `ClassifyProgressEvent` 型（src/types/classifier.ts）との対応はそちらを参照。
 #[allow(clippy::too_many_arguments)] // Tauri の State 注入が引数の大半を占める
 #[tauri::command]
@@ -54,9 +53,7 @@ pub async fn classify_batch(
         .map_err(|e| AppError::Validation(format!("unexpected classify_batch output: {e}")))
 }
 
-/// 実行中/承認待ちのバッチ分類を中止する。
-/// 実行中ならフラグを立てて（LLM の応答待ちの途中でも）中断させ、
-/// 承認待ちで停止中ならバッチを即破棄する。
+/// 実行中の一括分類を、LLM の応答待ちの途中でも中断させる。
 #[tauri::command]
 pub fn cancel_classification(
     batches: State<ClassifyBatches>,
@@ -65,7 +62,7 @@ pub fn cancel_classification(
     batches.cancel(&account_id)
 }
 
-/// AI の分類を承認する。処理本体は usecase/cases/classification_review.rs（下の 2 つも同じ）。
+/// AI の分類を承認する。処理本体は usecase/cases/classification_review.rs（下の 3 つも同じ）。
 #[tauri::command]
 pub async fn approve_classification(
     app: AppHandle,
@@ -76,25 +73,37 @@ pub async fn approve_classification(
     bus::dispatch(&app, "approve_classification", input).await
 }
 
-/// 新規案件の提案を承認し、作成した案件を返す。
+/// 新規案件の候補を承認し、作成した案件を返す。
 #[tauri::command]
-pub async fn approve_new_project(
+pub async fn approve_project_candidate(
     app: AppHandle,
-    mail_id: String,
-    project_name: String,
+    candidate_id: String,
+    name: String,
     description: Option<String>,
     parent_project_id: Option<String>,
+    excluded_mail_ids: Vec<String>,
 ) -> Result<Project, AppError> {
     let input = json!({
-        "mail_id": mail_id,
-        "project_name": project_name,
+        "candidate_id": candidate_id,
+        "name": name,
         "description": description,
         "parent_project_id": parent_project_id,
+        "excluded_mail_ids": excluded_mail_ids,
     });
-    bus::dispatch(&app, "approve_new_project", input).await
+    bus::dispatch(&app, "approve_project_candidate", input).await
 }
 
-/// AI の分類、または新規案件の提案を却下する。
+/// 新規案件の候補を却下する。メールは未分類に残る。
+#[tauri::command]
+pub async fn reject_project_candidate(
+    app: AppHandle,
+    candidate_id: String,
+) -> Result<(), AppError> {
+    let input = json!({ "candidate_id": candidate_id });
+    bus::dispatch(&app, "reject_project_candidate", input).await
+}
+
+/// AI の分類を却下する。
 #[tauri::command]
 pub async fn reject_classification(app: AppHandle, mail_id: String) -> Result<(), AppError> {
     bus::dispatch(&app, "reject_classification", json!({ "mail_id": mail_id })).await
