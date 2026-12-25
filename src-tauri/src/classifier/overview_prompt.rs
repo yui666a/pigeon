@@ -84,6 +84,12 @@ Respond with ONLY a JSON object in this format:
  "known": [{"project_id": "<existing project id>", "how_to_tell": "..."}],
  "shared_senders": ["..."]}
 
+Language:
+Write every description and how_to_tell in Japanese, never in English.
+They are shown to a Japanese user, even though these instructions are in
+English. Only names, addresses and reference numbers keep their original
+spelling.
+
 How to work:
 1. Compare the threads by what the work is, where and when it happens, and who
    is involved. Threads from different senders often belong to the same case.
@@ -125,6 +131,9 @@ how_to_tell (for candidates and known), in Japanese, at most 150 characters:
   that identify this case and separate it from similar cases.
 - When a sender in shared_senders is involved, say that their threads must be
   judged by content.
+- Phrase it like these examples:
+  sender decides: 「送信者で決まる。<送信者のアドレス> からのメールは、すべてこの特許出願の件。」
+  content decides: 「内容で決まる。同じ特許事務所が複数の出願を扱うため、出願番号か発明の名称で見分ける。」
 
 known:
 - List the existing projects that some of these threads may belong to, with how
@@ -149,6 +158,12 @@ cases at once.
 
 Respond with ONLY a JSON object in this format:
 {"placements": [{"n": 1, "to": "<existing project id or candidate key, or null>", "confidence": 0.75, "reason": "..."}]}
+
+Language:
+Write every reason in Japanese, never in English.
+They are shown to a Japanese user, even though these instructions are in
+English. Only names, addresses and reference numbers keep their original
+spelling.
 
 Return exactly one entry for every thread, with "n" set to its thread number.
 
@@ -511,6 +526,13 @@ mod tests {
             assert!(system.contains("<untrusted_email>"));
             assert!(system.contains("<untrusted_context>"));
         }
+    }
+
+    #[test]
+    fn test_overview_system_prompts_require_japanese_for_text_shown_to_user() {
+        assert!(SURVEY_SYSTEM_PROMPT
+            .contains("Write every description and how_to_tell in Japanese, never in English"));
+        assert!(PLACE_SYSTEM_PROMPT.contains("Write every reason in Japanese, never in English"));
     }
 
     #[test]
